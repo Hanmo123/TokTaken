@@ -646,6 +646,21 @@ export async function stopRelayService(options: {
   return stopped
 }
 
+/** Stops an existing relay after a plugin change leaves no installed plugins. */
+export async function stopRelayIfNoPluginsInstalled(options: {
+  registry: HarnessRegistry
+  paths: ReporterPaths
+  targetDir?: string
+}): Promise<boolean> {
+  const statuses = await Promise.all(
+    options.registry.listPlugins().map((adapter) =>
+      adapter.getStatus(options.targetDir ? { targetDir: options.targetDir } : undefined)
+    )
+  )
+  if (statuses.some((status) => status.installed)) return false
+  return new RelayClient({ socketPath: options.paths.relaySocketPath }).stop()
+}
+
 async function countJsonFiles(dirPath: string): Promise<number> {
   try {
     const entries = await readdir(dirPath)

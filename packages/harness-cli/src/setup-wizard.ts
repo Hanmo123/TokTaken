@@ -23,6 +23,7 @@ import {
   getOutdatedHarnessStatuses,
   renderOutdatedPluginsCallout,
 } from './plugin-updates.js'
+import { stopRelayIfNoPluginsInstalled } from './commands.js'
 import { PromptCancelledError, type PromptAdapter } from './prompts.js'
 import {
   isSyncCapableAdapter,
@@ -435,6 +436,8 @@ export async function runHarnessConfigurationStep(
       }
     }
   }
+
+  await stopRelayIfNoPluginsInstalled({ registry, paths })
 
   if (activationHints.length > 0) {
     writeOut(`${ui.railLine()}\n`)

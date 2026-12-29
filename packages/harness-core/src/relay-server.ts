@@ -28,6 +28,9 @@ import {
 const DEFAULT_COALESCE_MS = 2_000
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000
 const DEFAULT_CONFIG_CHECK_INTERVAL_MS = 5_000
+const DEFAULT_STOP_DRAIN_TIMEOUT_MS = 4_000
+const DEFAULT_SOCKET_CLOSE_GRACE_MS = 250
+const IPC_STOP_REPLY_WINDOW_MS = 25
 const PROBE_TIMEOUT_MS = 300
 
 export type RelayIpcRequest =
@@ -98,6 +101,10 @@ export interface RelayServerOptions {
   keepAliveIntervalMs?: number
   /** Upstream WS keep-alive pong deadline override (default: 10,000ms). */
   keepAliveTimeoutMs?: number
+  /** Maximum time to drain queued real-time batches and active durable spool flushes (default: 4,000ms). */
+  stopDrainTimeoutMs?: number
+  /** Grace period before destroying IPC sockets during shutdown (default: 250ms). */
+  socketCloseGraceMs?: number
   /** Custom fetch implementation passed to HTTP fallback clients. */
   fetchImpl?: typeof fetch
   /** Optional custom factory for constructing per-upstream WebSocket clients (e.g. in tests). */
@@ -131,6 +138,8 @@ export class RelayServer {
   private readonly configCheckIntervalMs: number
   private readonly keepAliveIntervalMs: number | undefined
   private readonly keepAliveTimeoutMs: number | undefined
+  private readonly stopDrainTimeoutMs: number
+  private readonly socketCloseGraceMs: number
   private readonly fetchImpl: typeof fetch | undefined
   private readonly wsClientFactory: (
     options: UpstreamWsIngestClientOptions
@@ -163,6 +172,9 @@ export class RelayServer {
 
   private idleTimer: NodeJS.Timeout | null = null
   private stoppingPromise: Promise<void> | null = null
+  private socketCloseStartTimer: NodeJS.Timeout | null = null
+  private socketCloseTimer: NodeJS.Timeout | null = null
+  private readonly stopReplySockets = new Set<net.Socket>()
   private stopped = false
   private resolveStopped!: () => void
   private readonly stoppedPromise: Promise<void>
@@ -176,6 +188,8 @@ export class RelayServer {
       options.configCheckIntervalMs ?? DEFAULT_CONFIG_CHECK_INTERVAL_MS
     this.keepAliveIntervalMs = options.keepAliveIntervalMs
     this.keepAliveTimeoutMs = options.keepAliveTimeoutMs
+    this.stopDrainTimeoutMs = resolveStopTimeoutMs(options.stopDrainTimeoutMs, DEFAULT_STOP_DRAIN_TIMEOUT_MS)
+    this.socketCloseGraceMs = resolveStopTimeoutMs(options.socketCloseGraceMs, DEFAULT_SOCKET_CLOSE_GRACE_MS)
     this.fetchImpl = options.fetchImpl
     this.wsClientFactory =
       options.wsClientFactory ?? ((wsOpts) => new UpstreamWsIngestClient(wsOpts))
@@ -271,13 +285,23 @@ export class RelayServer {
   }
 
   async stop(reason: 'ipc' | 'idle' | 'signal' | 'manual' = 'manual'): Promise<void> {
+    return this.beginStop(reason)
+  }
+
+  private beginStop(
+    reason: 'ipc' | 'idle' | 'signal' | 'manual',
+    replySocket?: net.Socket
+  ): Promise<void> {
+    if (replySocket) this.stopReplySockets.add(replySocket)
     if (this.stoppingPromise) {
       return this.stoppingPromise
     }
     if (this.stopped) {
-      return
+      return Promise.resolve()
     }
 
+    // Mark stopping and close the listener before the first await. This prevents
+    // new work from entering while existing buffers are being drained.
     this.stoppingPromise = (async () => {
       if (this.idleTimer) {
         clearTimeout(this.idleTimer)
@@ -291,29 +315,36 @@ export class RelayServer {
       // Stop accepting new IPC connections before draining in-flight buffers.
       const netServer = this.server
       this.server = null
-      if (netServer) {
-        await new Promise<void>((resolve) => {
-          netServer.close(() => resolve())
-        })
-      }
+      const serverClosed = netServer
+        ? new Promise<void>((resolve) => {
+            netServer.close(() => resolve())
+          })
+        : Promise.resolve()
 
-      for (const sock of this.activeSockets) {
-        try {
-          sock.end()
-        } catch {
-          // Ignore socket end error.
-        }
-      }
-      this.activeSockets.clear()
+      this.socketCloseStartTimer = setTimeout(() => {
+        this.socketCloseStartTimer = null
+        this.closeIpcSockets()
+      }, IPC_STOP_REPLY_WINDOW_MS)
+      this.socketCloseStartTimer.unref?.()
 
       // Drain any pending coalesced realtime micro-batches and active spool flushes.
-      await this.flushRealtimeBuffer()
-      if (this.activeRealtimeFlushes.size > 0) {
+      const drain = (async () => {
+        await this.flushRealtimeBuffer()
         await Promise.allSettled(Array.from(this.activeRealtimeFlushes))
-      }
-      await this.flushChain.catch(() => undefined)
+        await this.flushChain.catch(() => undefined)
+      })()
+      await settleWithin(drain, this.stopDrainTimeoutMs)
 
-      await this.closeAllUpstreams()
+      await settleWithin(this.closeAllUpstreams(), this.socketCloseGraceMs + 500)
+      await settleWithin(serverClosed, this.socketCloseGraceMs + 100)
+      if (this.socketCloseStartTimer) {
+        clearTimeout(this.socketCloseStartTimer)
+        this.socketCloseStartTimer = null
+      }
+      if (this.socketCloseTimer) {
+        clearTimeout(this.socketCloseTimer)
+        this.socketCloseTimer = null
+      }
 
       if (process.platform !== 'win32') {
         await unlink(this.paths.relaySocketPath).catch(() => undefined)
@@ -350,15 +381,17 @@ export class RelayServer {
 
     socket.on('error', () => {
       this.activeSockets.delete(socket)
+      this.clearSocketCloseTimerIfIdle()
     })
 
     socket.on('close', () => {
       this.activeSockets.delete(socket)
+      this.clearSocketCloseTimerIfIdle()
     })
   }
 
   private async dispatchLine(socket: net.Socket, rawLine: string): Promise<void> {
-    this.resetIdleTimer()
+    if (!this.stoppingPromise) this.resetIdleTimer()
 
     let req: RelayIpcRequest
     try {
@@ -370,6 +403,11 @@ export class RelayServer {
 
     if (!req || typeof req !== 'object' || typeof req.type !== 'string') {
       writeJsonLine(socket, { ok: false, error: 'Malformed IPC request' })
+      return
+    }
+
+    if (this.stoppingPromise && req.type !== 'stop' && req.type !== 'ping') {
+      writeJsonLine(socket, { ok: false, error: 'Relay is stopping' })
       return
     }
 
@@ -426,9 +464,10 @@ export class RelayServer {
       }
 
       case 'stop': {
-        await this.flushRealtimeBuffer()
+        void this.beginStop('ipc', socket)
         writeJsonLine(socket, { ok: true }, () => {
-          void this.stop('ipc')
+          this.stopReplySockets.delete(socket)
+          if (!socket.destroyed) socket.end()
         })
         return
       }
@@ -674,6 +713,41 @@ export class RelayServer {
     await Promise.allSettled(clients.map((client) => client.close()))
   }
 
+  private closeIpcSockets(): void {
+    const sockets = Array.from(this.activeSockets)
+    for (const socket of sockets) {
+      if (socket.destroyed || this.stopReplySockets.has(socket)) continue
+      try {
+        socket.end()
+      } catch {
+        socket.destroy()
+      }
+    }
+
+    if (sockets.length === 0 || this.socketCloseGraceMs === 0) {
+      for (const socket of sockets) {
+        if (!this.stopReplySockets.has(socket)) socket.destroy()
+      }
+      return
+    }
+
+    if (this.socketCloseTimer) clearTimeout(this.socketCloseTimer)
+    this.socketCloseTimer = setTimeout(() => {
+      this.socketCloseTimer = null
+      for (const socket of sockets) {
+        if (!socket.destroyed) socket.destroy()
+      }
+    }, this.socketCloseGraceMs)
+    this.socketCloseTimer.unref?.()
+  }
+
+  private clearSocketCloseTimerIfIdle(): void {
+    if (this.activeSockets.size === 0 && this.socketCloseTimer) {
+      clearTimeout(this.socketCloseTimer)
+      this.socketCloseTimer = null
+    }
+  }
+
   private listUpstreamStatuses(): RelayUpstreamStatus[] {
     return Array.from(this.upstreamClients.values()).map(({ upstream, client }) => ({
       name: upstream.name,
@@ -766,6 +840,26 @@ function resolveIdleTimeoutMs(explicit: number | undefined, env: NodeJS.ProcessE
     }
   }
   return DEFAULT_IDLE_TIMEOUT_MS
+}
+
+function resolveStopTimeoutMs(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return fallback
+  return Math.round(value)
+}
+
+async function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 function listenOnSocket(server: net.Server, socketPath: string): Promise<void> {

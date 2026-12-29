@@ -1,15 +1,11 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
-import {
-  readStoredConfig,
-  resolveReporterPaths,
-  updateStoredConfig,
-} from '@toktaken/harness-core'
+import { readStoredConfig, RelayServer, resolveReporterPaths, updateStoredConfig } from '@toktaken/harness-core'
 import type { TelemetryTurnIngestInput } from '@toktaken/shared'
 import {
   buildSurfacePaletteFromBgRgb,
@@ -98,14 +94,7 @@ function createScriptedPrompts(script: ScriptedPromptOptions) {
   return { adapter, seenSelectOptions, seenMultiSelectOptions }
 }
 
-type MockPollStep =
-  | 'pending'
-  | 'approved'
-  | 'denied'
-  | 'expired'
-  | 'exchanged'
-  | 'network-error'
-  | 'server-503'
+type MockPollStep = 'pending' | 'approved' | 'denied' | 'expired' | 'exchanged' | 'network-error' | 'server-503'
 
 function createMockDeviceAuthAndIngestFetch(options: {
   deviceKey: string
@@ -130,7 +119,9 @@ function createMockDeviceAuthAndIngestFetch(options: {
 
     if (url.endsWith('/api/v1/health')) {
       return new Response(
-        JSON.stringify({ data: { service: 'toktaken-api', telemetryDriver: 'postgres' } }),
+        JSON.stringify({
+          data: { service: 'toktaken-api', telemetryDriver: 'postgres' },
+        }),
         { status: 200, headers: { 'content-type': 'application/json' } }
       )
     }
@@ -140,8 +131,7 @@ function createMockDeviceAuthAndIngestFetch(options: {
       savedChallenge = String(body.codeChallenge ?? '')
       savedToken = `tok_session_${sessionCount}_1234567890abcdef`
       savedPollToken = `tt_poll_secret_${sessionCount}_1234567890abcdef`
-      const configuredSequence =
-        options.sessionPollSequences?.[sessionCount - 1] ??
+      const configuredSequence = options.sessionPollSequences?.[sessionCount - 1] ??
         options.pollSequence ?? ['pending', 'approved']
       currentPollQueue = [...configuredSequence]
       return new Response(
@@ -289,15 +279,7 @@ function createMockDeviceAuthAndIngestFetch(options: {
 async function seedHistoricalSessions(homeDir: string): Promise<void> {
   // 1. Seed an Antigravity CLI transcript
   const convId = 'aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb'
-  const agyLogsDir = path.join(
-    homeDir,
-    '.gemini',
-    'antigravity-cli',
-    'brain',
-    convId,
-    '.system_generated',
-    'logs'
-  )
+  const agyLogsDir = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'logs')
   await mkdir(agyLogsDir, { recursive: true })
   await writeFile(
     path.join(agyLogsDir, 'transcript.jsonl'),
@@ -355,6 +337,86 @@ async function seedHistoricalSessions(homeDir: string): Promise<void> {
 }
 
 describe('toktaken interactive OAuth setup wizard, historical sync & Main Control Hub', () => {
+  it('stops a running relay when the Interactive Hub disables reporting', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-hub-disable-relay-'))
+    const env = {
+      TOKTAKEN_CONFIG_DIR: path.join(tmpDir, 'config'),
+      TOKTAKEN_STATE_DIR: path.join(tmpDir, 'state'),
+    }
+    const paths = resolveReporterPaths({ env })
+    const registry = createDefaultHarnessRegistry({ homeDir: tmpDir })
+    const relay = new RelayServer({ paths, env, idleTimeoutMs: 60_000 })
+    try {
+      await updateStoredConfig(
+        {
+          apiUrl: 'http://127.0.0.1:3333',
+          deviceKey: 'tt_dev_hub_disable_test_key',
+        },
+        paths
+      )
+      await relay.start()
+      const { adapter: prompts } = createScriptedPrompts({
+        selects: ['config', 'toggle-disabled', 'back', 'exit'],
+      })
+      assert.equal(
+        await runCli({
+          argv: [],
+          registry,
+          paths,
+          env,
+          prompts,
+          stdout: () => {},
+        }),
+        0
+      )
+      await relay.waitUntilStopped()
+      assert.equal((await readStoredConfig(paths)).disabled, true)
+      await assert.rejects(access(paths.relaySocketPath))
+    } finally {
+      await relay.stop()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('stops the running relay when the Hub removes the last installed plugin', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-hub-uninstall-relay-'))
+    const env = {
+      TOKTAKEN_CONFIG_DIR: path.join(tmpDir, 'config'),
+      TOKTAKEN_STATE_DIR: path.join(tmpDir, 'state'),
+    }
+    const paths = resolveReporterPaths({ env })
+    const registry = createDefaultHarnessRegistry({ homeDir: tmpDir })
+    const relay = new RelayServer({ paths, env, idleTimeoutMs: 60_000 })
+    try {
+      await registry.require('claude-code').install({
+        nodePath: process.execPath,
+        cliEntryPath: path.join(tmpDir, 'fake-bin.js'),
+      })
+      await relay.start()
+      const { adapter: prompts } = createScriptedPrompts({
+        selects: ['harnesses', 'exit'],
+        multiSelects: [[]],
+      })
+      assert.equal(
+        await runCli({
+          argv: [],
+          registry,
+          paths,
+          env,
+          prompts,
+          stdout: () => {},
+        }),
+        0
+      )
+      await relay.waitUntilStopped()
+      assert.equal((await registry.require('claude-code').getStatus()).installed, false)
+      await assert.rejects(access(paths.relaySocketPath))
+    } finally {
+      await relay.stop()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   it('first-time `toktaken setup` polls pending -> pending -> approved automatically, invokes openBrowser, and defaults historical sync to "all"', async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-wizard-first-'))
     try {
@@ -401,13 +463,8 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
 
       assert.equal(exitCode, 0)
       assert.equal(stderr, '')
-      assert.deepEqual(openedUrls, [
-        'http://localhost:3000/authorize/device/tok_session_1_1234567890abcdef',
-      ])
-      assert.match(
-        stdout,
-        /http:\/\/localhost:3000\/authorize\/device\/tok_session_1_1234567890abcdef/
-      )
+      assert.deepEqual(openedUrls, ['http://localhost:3000/authorize/device/tok_session_1_1234567890abcdef'])
+      assert.match(stdout, /http:\/\/localhost:3000\/authorize\/device\/tok_session_1_1234567890abcdef/)
       assert.match(stdout, /已尝试在默认浏览器打开授权页面/)
       assert.match(stdout, /正在等待浏览器确认授权/)
       assert.match(stdout, /My Dev Box/)
@@ -427,10 +484,7 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
       )
 
       // Both antigravity-cli and claude-code historical turns were uploaded
-      assert.deepEqual(
-        mock.ingestedTurns.map((t) => t.harness).sort(),
-        ['antigravity-cli', 'claude-code']
-      )
+      assert.deepEqual(mock.ingestedTurns.map((t) => t.harness).sort(), ['antigravity-cli', 'claude-code'])
 
       const saved = await readStoredConfig(paths)
       assert.equal(saved.apiUrl, 'http://127.0.0.1:3333')
@@ -471,13 +525,15 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
       })
 
       // Answer "No" (false) to replacing credentials, uncheck antigravity-cli, enable claude-code, choose 'none'
-      const { adapter: prompts, seenSelectOptions, seenMultiSelectOptions } = createScriptedPrompts(
-        {
-          confirms: [false],
-          multiSelects: [['claude-code']],
-          selects: ['none'],
-        }
-      )
+      const {
+        adapter: prompts,
+        seenSelectOptions,
+        seenMultiSelectOptions,
+      } = createScriptedPrompts({
+        confirms: [false],
+        multiSelects: [['claude-code']],
+        selects: ['none'],
+      })
 
       let stdout = ''
       const exitCode = await runCli({
@@ -536,14 +592,16 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
         pollSequence: ['pending', 'approved'],
       })
 
-      const { adapter: prompts, seenSelectOptions, seenMultiSelectOptions } = createScriptedPrompts(
-        {
-          // 1st multiSelect: install both antigravity-cli and claude-code
-          // 2nd multiSelect (partial historical sync): pick ONLY claude-code
-          multiSelects: [['antigravity-cli', 'claude-code'], ['claude-code']],
-          selects: ['partial'],
-        }
-      )
+      const {
+        adapter: prompts,
+        seenSelectOptions,
+        seenMultiSelectOptions,
+      } = createScriptedPrompts({
+        // 1st multiSelect: install both antigravity-cli and claude-code
+        // 2nd multiSelect (partial historical sync): pick ONLY claude-code
+        multiSelects: [['antigravity-cli', 'claude-code'], ['claude-code']],
+        selects: ['partial'],
+      })
 
       let stdout = ''
       const exitCode = await runCli({
@@ -718,7 +776,9 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
       }
       const paths = resolveReporterPaths({ env })
       const registry = createDefaultHarnessRegistry({ homeDir: tmpDir })
-      const { adapter: prompts } = createScriptedPrompts({ isInteractive: false })
+      const { adapter: prompts } = createScriptedPrompts({
+        isInteractive: false,
+      })
 
       let stdout = ''
       const exitCode = await runCli({
@@ -965,15 +1025,9 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
 
     // Opt-out env vars
     assert.equal(tryOpenBrowser(url, { DISPLAY: ':0', CI: 'true' }, 'linux', fakeSpawn), false)
-    assert.equal(
-      tryOpenBrowser(url, { DISPLAY: ':0', TOKTAKEN_NO_BROWSER: '1' }, 'linux', fakeSpawn),
-      false
-    )
+    assert.equal(tryOpenBrowser(url, { DISPLAY: ':0', TOKTAKEN_NO_BROWSER: '1' }, 'linux', fakeSpawn), false)
     assert.equal(tryOpenBrowser(url, { DISPLAY: ':0', BROWSER: 'none' }, 'linux', fakeSpawn), false)
-    assert.equal(
-      tryOpenBrowser(url, { DISPLAY: ':0', NODE_ENV: 'test' }, 'linux', fakeSpawn),
-      false
-    )
+    assert.equal(tryOpenBrowser(url, { DISPLAY: ':0', NODE_ENV: 'test' }, 'linux', fakeSpawn), false)
     assert.equal(spawned.length, 0)
 
     // Linux desktop with DISPLAY
@@ -982,7 +1036,10 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
 
     // WSL
     assert.equal(tryOpenBrowser(url, { WSL_DISTRO_NAME: 'Ubuntu' }, 'linux', fakeSpawn), true)
-    assert.deepEqual(spawned.at(-1), { command: 'cmd.exe', args: ['/c', 'start', '', url] })
+    assert.deepEqual(spawned.at(-1), {
+      command: 'cmd.exe',
+      args: ['/c', 'start', '', url],
+    })
 
     // macOS
     assert.equal(tryOpenBrowser(url, {}, 'darwin', fakeSpawn), true)
@@ -990,7 +1047,10 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
 
     // Windows
     assert.equal(tryOpenBrowser(url, {}, 'win32', fakeSpawn), true)
-    assert.deepEqual(spawned.at(-1), { command: 'cmd', args: ['/c', 'start', '', url] })
+    assert.deepEqual(spawned.at(-1), {
+      command: 'cmd',
+      args: ['/c', 'start', '', url],
+    })
   })
 
   it('renders 3-row background-tinted prompt/section banners without horizontal crossbars and aligns every right border column', async () => {
@@ -1014,7 +1074,11 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
         [
           { key: '上报地址', value: 'https://token.nullatom.com' },
           { key: '上报状态', value: ui.green('● 正常') },
-          { key: '插件状态', value: '已启用2个 / 共5个 Harness', spacerBefore: true },
+          {
+            key: '插件状态',
+            value: '已启用2个 / 共5个 Harness',
+            spacerBefore: true,
+          },
           { key: 'WebSocket', value: '无积压数据 · 已连接' },
         ],
         { sep: '', minKeyWidth: 9 }
@@ -1067,7 +1131,11 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
       }
     })
 
-    await probeTerminalSurfaceTheme({ input: input1, output: output1, env: {} })
+    await probeTerminalSurfaceTheme({
+      input: input1,
+      output: output1,
+      env: {},
+    })
     assert.equal(getActiveSurfacePalette().mode, 'dark')
     assert.equal(input1.isRaw, false)
     // Nothing remains unread in input1 buffer!
@@ -1092,7 +1160,12 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
     })
 
     const t0 = Date.now()
-    await probeTerminalSurfaceTheme({ input: input2, output: output2, env: {}, timeoutMs: 800 })
+    await probeTerminalSurfaceTheme({
+      input: input2,
+      output: output2,
+      env: {},
+      timeoutMs: 800,
+    })
     const elapsed = Date.now() - t0
     // Should resolve right when DA1 arrives (~10ms), not wait for the 800ms timeout
     assert.ok(elapsed < 300, `Expected DA1 fence to resolve early, took ${elapsed}ms`)
@@ -1156,9 +1229,7 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
         false
       )
 
-      const updatedStatus = await registry
-        .require('antigravity-cli')
-        .getStatus({ expectedPluginVersion: CLI_VERSION })
+      const updatedStatus = await registry.require('antigravity-cli').getStatus({ expectedPluginVersion: CLI_VERSION })
       assert.equal(updatedStatus.installedPluginVersion, CLI_VERSION)
       assert.equal(updatedStatus.pluginUpdateAvailable, false)
     } finally {

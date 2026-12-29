@@ -1239,9 +1239,15 @@ async function runHubConfigFlow(options: {
     if (subAction === 'toggle-disabled') {
       const nextDisabled = !config.disabled
       await updateStoredConfig({ disabled: nextDisabled }, paths)
+      const relayStopped = nextDisabled
+        ? await stopRelayService({ paths, writeOut, ui, quiet: true })
+        : false
       const msg = nextDisabled ? '已暂停数据上报。' : '已恢复数据上报。'
       if (viewport.enabled) {
-        notice = { tone: 'success', text: msg }
+        notice = {
+          tone: 'success',
+          text: relayStopped ? `${msg} 已停止本地中继。` : msg,
+        }
       } else {
         writeOut(`${ui.statusLine('success', msg)}\n`)
       }
