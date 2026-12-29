@@ -1,5 +1,6 @@
 import {
   REALTIME_WS_INGEST_PATH,
+  REALTIME_WS_MAX_PAYLOAD_BYTES,
   TOKTAKEN_CLIENT_VERSION_HEADER,
   normalizeClientVersion,
   type TelemetryIngestWsClientMessage,
@@ -332,6 +333,12 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
       turns: [...turns],
     }
 
+    const json = JSON.stringify(frame)
+    if (Buffer.byteLength(json) > REALTIME_WS_MAX_PAYLOAD_BYTES) {
+      // Keep the socket usable for pulses and smaller turns.
+      return this.fallbackHttpTurnsBatch(turns)
+    }
+
     return new Promise<TelemetryTurnBatchIngestResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingTurns.delete(seq)
@@ -348,7 +355,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
 
       this.pendingTurns.set(seq, { resolve, reject, timer })
 
-      socket.send(JSON.stringify(frame), (err) => {
+      socket.send(json, (err) => {
         if (err) {
           const pending = this.pendingTurns.get(seq)
           if (pending) {

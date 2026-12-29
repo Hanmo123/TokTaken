@@ -1,3 +1,8 @@
+import { gzipSync } from 'node:zlib'
+import { HttpContextFactory } from '@adonisjs/core/factories/http'
+import router from '@adonisjs/core/services/router'
+import BodyParserMiddleware, { parseTurnBody } from '#middleware/body_parser_middleware'
+import { ingestTurnBatchValidator, ingestTurnValidator } from '#validators/telemetry'
 import { test } from '@japa/runner'
 import type { TelemetryConfig } from '#config/telemetry'
 import type { AuthenticatedDeviceContext } from '#dtos/device_dto'
@@ -196,6 +201,71 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     const manager = new TelemetryManager(sampleConfig)
 
     assert.throws(() => manager.use('clickhouse'), TelemetryDriverNotFoundException)
+  })
+
+  test('validates a compressed long turn and counts every request once across batch retries', async ({
+    assert,
+  }) => {
+    const store = new InMemoryTelemetryStore()
+    const pricing = new ModelPricingService()
+    const realtime = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
+    const service = new TelemetryIngestService(store, pricing, realtime)
+    const count = 6000
+    const payload = {
+      sessionId: 'session',
+      turnId: 'turn',
+      harness: 'codex-cli',
+      endedAt: '2026-12-24T04:00:10.000Z',
+      durationMs: 12345,
+      requests: Array.from({ length: count }, (_, sequence) => ({
+        requestId: `req-${sequence}`,
+        sequence,
+        model: 'gpt-5',
+        type: 'main',
+        durationMs: 10,
+        usage: {
+          inputTokens: 10,
+          outputTokens: 2,
+          cacheReadTokens: 8,
+          reasoningTokens: 1,
+          cacheWriteTokens: 0,
+        },
+      })),
+    }
+    const json = JSON.stringify(payload)
+    assert.isAbove(Buffer.byteLength(json), 1024 * 1024)
+    const body = gzipSync(json)
+    const ctx = new HttpContextFactory().merge({ method: 'POST' }).create()
+    router.commit()
+    ctx.route = router.findOrFail('ingest.turns.store')
+    const req = ctx.request.request
+    req.headers = {
+      'content-type': 'application/json',
+      'content-encoding': 'gzip',
+      'content-length': String(body.length),
+    }
+    req.push(body)
+    req.push(null)
+    await new BodyParserMiddleware().handle(ctx, async () => {
+      assert.isUndefined(ctx.request.bodyType)
+      ctx.authenticatedDevice = sampleDeviceContext
+      await parseTurnBody(ctx, async () => {})
+    })
+    const validated = await ingestTurnValidator.validate(ctx.request.body())
+    const response = await service.ingestTurn(validated, sampleDeviceContext)
+    assert.equal(response.acceptedRequests, count)
+    const retry = await ingestTurnBatchValidator.validate({ turns: [payload] })
+    const duplicate = await service.ingestTurnBatch(retry, sampleDeviceContext)
+    assert.equal(duplicate.duplicateTurns, 1)
+    assert.equal(duplicate.acceptedRequests, 0)
+    assert.lengthOf(store.ingestedTurns, 1)
+    const { turn, requests } = store.ingestedTurns[0]!
+    assert.equal(turn.requestCount, count)
+    assert.equal(turn.durationMs, payload.durationMs)
+    assert.equal(turn.usage.totalTokens, count * 20)
+    assert.equal(turn.usage.reasoningTokens, count)
+    assert.equal(requests.at(-1)?.requestId, 'req-5999')
+    assert.equal(turn.costNanoUsd, requests[0]!.costNanoUsd * count)
   })
 
   test('normalizes multi-request turn, merges Anthropic TTL tiers, derives cacheWriteTokens, and does not double-count reasoningTokens', async ({

@@ -10,6 +10,7 @@ import type { ResolvedSessionConfig } from '@adonisjs/session/types'
 import {
   REALTIME_WS_DASHBOARD_PATH,
   REALTIME_WS_INGEST_PATH,
+  REALTIME_WS_MAX_PAYLOAD_BYTES,
   TOKTAKEN_CLIENT_VERSION_HEADER,
   type TelemetryIngestWsServerMessage,
   type TelemetryRealtimeWsServerMessage,
@@ -29,7 +30,6 @@ import type { TelemetryStoreContract } from '#telemetry/contracts/telemetry_stor
 import type { RealtimeTelemetryStoreContract } from '#telemetry/realtime/realtime_store_contract'
 import { ingestRealtimeValidator, ingestTurnBatchValidator } from '#validators/telemetry'
 
-const WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 const DIRTY_PUSH_DEBOUNCE_MS = 200
 const DEVICE_REVOKED_WS_CLOSE_CODE = 4001
 
@@ -82,11 +82,11 @@ export default class RealtimeWsGateway {
     this.#pushDebounceMs = options.pushDebounceMs ?? DIRTY_PUSH_DEBOUNCE_MS
     this.#ingestWss = new WebSocketServer({
       noServer: true,
-      maxPayload: WS_MAX_PAYLOAD_BYTES,
+      maxPayload: REALTIME_WS_MAX_PAYLOAD_BYTES,
     })
     this.#dashboardWss = new WebSocketServer({
       noServer: true,
-      maxPayload: WS_MAX_PAYLOAD_BYTES,
+      maxPayload: REALTIME_WS_MAX_PAYLOAD_BYTES,
     })
 
     this.#unsubscribeDeviceInvalidation = this.deviceAuthService.onDeviceInvalidated(

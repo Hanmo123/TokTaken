@@ -1049,3 +1049,52 @@ it('splits by UTF-8 body bytes and bisects a 413 without replaying accepted turn
   assert.ok(lengths.every((n) => n <= 512 * 1024))
   assert.equal(new Set(seen).size, 12)
 })
+
+it('recovers an old queued prefix and retains the whole turn across 422 and 413', async (t) => {
+  const homeDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-prefix-'))
+  t.after(() => rm(homeDir, { recursive: true, force: true }))
+  const paths = resolveReporterPaths({ homeDir, env: {} })
+  const config = await loadReporterConfig({
+    paths,
+    env: { TOKTAKEN_API_URL: 'http://127.0.0.1:9', TOKTAKEN_DEVICE_KEY: 'tt_dev_synthetic_key' },
+  })
+  const spool = new DiskSpoolStore(paths)
+  const requests = Array.from({ length: 501 }, (_, sequence) => ({
+    ...sampleTurn().requests[0]!,
+    requestId: 'id' + sequence,
+    sequence,
+  }))
+  const turn = sampleTurn({ requests })
+  const attempts: number[] = []
+  const reporter = new TelemetryReporter({
+    config,
+    spool,
+    logger: createReporterLogger({ logFile: paths.logFile }),
+    fetchImpl: async (_, init) => {
+      const body = JSON.parse(String(init?.body))
+      attempts.push(body.requests.length)
+      if (attempts.length === 1) return new Response(null, { status: 422 })
+      if (attempts.length === 2) return new Response(null, { status: 413 })
+      return Response.json({
+        data: {
+          sessionId: body.sessionId,
+          turnId: body.turnId,
+          acceptedRequests: body.requests.length,
+          duplicate: false,
+          driver: 'postgres',
+          deviceId: 'device',
+        },
+      })
+    },
+  })
+  await reporter.enqueueTurns([{ ...turn, requests: requests.slice(0, 500) }])
+  assert.equal((await reporter.reportTurnSync(turn)).status, 'spooled')
+  assert.equal((await spool.list())[0]?.payload.requests.length, 501)
+  const deferred = await reporter.flush()
+  assert.equal(deferred.deferred, 1)
+  assert.equal(deferred.remaining, 1)
+  assert.equal(deferred.dropped, 0)
+  assert.equal((await reporter.flush()).sent, 1)
+  assert.equal(await spool.count(), 0)
+  assert.deepEqual(attempts, [501, 501, 501])
+})

@@ -2,6 +2,7 @@ import {
   createReporterLogger,
   DiskSpoolStore,
   FileCursorStore,
+  LEGACY_TURN_REQUEST_LIMIT,
   loadReporterConfig,
   TelemetryReporter,
   type FlushSummary,
@@ -10,7 +11,7 @@ import {
   type SessionCursor,
   type UpstreamFlushSummary,
 } from '@toktaken/harness-core'
-import type { TelemetryTurnIngestInput } from '@toktaken/shared'
+import type { TelemetryRequestInput, TelemetryTurnIngestInput } from '@toktaken/shared'
 import { SyncProgressRenderer } from './progress.js'
 import { CLI_VERSION, createCliUi, type CliUi } from './ui.js'
 
@@ -63,6 +64,12 @@ interface HarnessSyncBatch {
   harnessId: string
   turns: TelemetryTurnIngestInput[]
   cursorUpdates: SessionCursor[]
+}
+
+function countTokens({ usage }: TelemetryRequestInput): number {
+  const writes =
+    usage.cacheWriteTokens ?? usage.cacheWriteTiers?.reduce((sum, t) => sum + t.tokens, 0) ?? 0
+  return usage.inputTokens + (usage.cacheReadTokens ?? 0) + writes + usage.outputTokens
 }
 
 export function isSyncCapableAdapter(adapter: HarnessAdapter): boolean {
@@ -179,16 +186,25 @@ export async function runHistoricalSync(
       )
 
       if (options.dryRun && collected.turns.length > 0) {
+        let longTurns = 0
+        let tailRequests = 0
+        let tailTokens = 0
+        for (const { requests } of collected.turns) {
+          if (requests.length <= LEGACY_TURN_REQUEST_LIMIT) continue
+          longTurns++
+          tailRequests += requests.length - LEGACY_TURN_REQUEST_LIMIT
+          for (let i = LEGACY_TURN_REQUEST_LIMIT; i < requests.length; i++) {
+            tailTokens += countTokens(requests[i]!)
+          }
+        }
+        writeOut(
+          `${ui.statusLine(
+            longTurns ? 'warn' : 'info',
+            `[${adapter.id}] 每回合超过 ${LEGACY_TURN_REQUEST_LIMIT} 条的部分（本地估算，未核对服务端）`
+          )}\n${ui.railLine(`    turns=${longTurns}  requests=${tailRequests}  tokens=${tailTokens}`, 6)}\n`
+        )
         for (const turn of collected.turns.slice(0, 10)) {
-          const tokens = turn.requests.reduce(
-            (sum, req) =>
-              sum +
-              req.usage.inputTokens +
-              (req.usage.cacheReadTokens ?? 0) +
-              (req.usage.cacheWriteTokens ?? 0) +
-              req.usage.outputTokens,
-            0
-          )
+          const tokens = turn.requests.reduce((sum, req) => sum + countTokens(req), 0)
           writeOut(
             `${ui.railLine(`    • ${turn.turnId}  ${turn.endedAt}  project=${turn.projectKey ?? '-'}  reqs=${turn.requests.length}  tokens=${tokens}`, 6)}\n`
           )
@@ -288,7 +304,7 @@ export async function runHistoricalSync(
       writeOut(
         `${ui.statusLine(
           'warn',
-          '同步因上游连接或鉴权失败提前中断；已完成会话已保存进度，恢复后重新运行 `toktaken sync` 即可续传剩余数据。'
+          '同步提前中断，请检查上游连接、鉴权、服务端版本和请求体大小限制。恢复后重新运行 `toktaken sync` 即可续传剩余数据。'
         )}\n`
       )
     }

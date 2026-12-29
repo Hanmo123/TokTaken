@@ -3,10 +3,11 @@ import type { TelemetryTurnIngestInput } from '@toktaken/shared'
 import {
   IngestHttpError,
   TokTakenIngestClient,
+  TURN_BATCH_BODY_BYTES,
   type TokTakenTransportClient,
 } from './client.js'
 import { DEFAULT_UPSTREAM_NAME, normalizeUpstreamName } from './config.js'
-import { sanitizeTurnPayload } from './normalizer.js'
+import { LEGACY_TURN_REQUEST_LIMIT, sanitizeTurnPayload } from './normalizer.js'
 import { DiskSpoolStore, isPendingForUpstream } from './spool.js'
 import type {
   FlushProgress,
@@ -22,7 +23,6 @@ import type {
 
 const MAX_RETRY_ATTEMPTS = 20
 const BATCH_FLUSH_SIZE = 50
-const BATCH_BODY_BYTES = 512 * 1024
 
 /** Bound UTF-8 JSON for {turns:[...]}, keeping a single oversized turn intact. */
 function* splitByBodySize(items: PreparedFlushItem[]): Generator<PreparedFlushItem[]> {
@@ -31,7 +31,7 @@ function* splitByBodySize(items: PreparedFlushItem[]): Generator<PreparedFlushIt
   let batch: PreparedFlushItem[] = []
   for (const item of items) {
     const size = Buffer.byteLength(JSON.stringify(item.entry.payload))
-    if (batch.length && bytes + 1 + size > BATCH_BODY_BYTES) {
+    if (batch.length && bytes + 1 + size > TURN_BATCH_BODY_BYTES) {
       yield batch
       batch = []
       bytes = overhead
@@ -40,6 +40,17 @@ function* splitByBodySize(items: PreparedFlushItem[]): Generator<PreparedFlushIt
     batch.push(item)
   }
   if (batch.length) yield batch
+}
+
+// A proxy body limit or an older server's array validator can reject a complete turn.
+// Keep it recoverable without splitting the logical turn or blocking unrelated spool items.
+function isTurnSizeRejection(error: IngestHttpError, turn: TelemetryTurnIngestInput): boolean {
+  if (error.status === 413) return true
+  return (
+    error.status === 422 &&
+    turn.requests.length > LEGACY_TURN_REQUEST_LIMIT &&
+    (error.code === 'HTTP_422' || error.code === 'E_VALIDATION_ERROR')
+  )
 }
 
 interface PreparedFlushItem {
@@ -258,7 +269,11 @@ export class TelemetryReporter {
           const message = error instanceof Error ? error.message : String(error)
           firstError ??= message
 
-          if (error instanceof IngestHttpError && !error.retryable) {
+          if (
+            error instanceof IngestHttpError &&
+            !error.retryable &&
+            !isTurnSizeRejection(error, sanitized)
+          ) {
             deliveries[upstream.name] = {
               status: 'dropped',
               attempts: 1,
@@ -743,6 +758,23 @@ export class TelemetryReporter {
       item.latestError = message.slice(0, 500)
 
       if (error instanceof IngestHttpError) {
+        if (isTurnSizeRejection(error, item.entry.payload)) {
+          item.deliveries[upstream.name] = {
+            status: 'pending',
+            attempts: nextAttempts,
+            lastAttemptAt: nowIso,
+            lastError: `${error.code}: ${message}`.slice(0, 500),
+          }
+          item.mutated = true
+          stats.deferred += 1
+          this.logger.warn('Kept rejected turn in spool. Check upstream version and body limit.', {
+            upstream: upstream.name,
+            spoolId: item.entry.id,
+            requests: item.entry.payload.requests.length,
+            status: error.status,
+          })
+          return
+        }
         if (!error.retryable) {
           const reason = `${error.code}: ${error.message}`
           await this.spool.writeDeadLetterForUpstream(

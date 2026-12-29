@@ -1714,3 +1714,76 @@ function createSyntheticSyncAdapter(
     },
   }
 }
+
+it('estimates the legacy cutoff across a Codex rollout and uploads the whole turn', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-long-turn-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const env = {
+    TOKTAKEN_CONFIG_DIR: path.join(dir, 'config'),
+    TOKTAKEN_STATE_DIR: path.join(dir, 'state'),
+    TOKTAKEN_API_URL: 'http://127.0.0.1:9',
+    TOKTAKEN_DEVICE_KEY: 'tt_dev_synthetic_key',
+  }
+  const paths = resolveReporterPaths({ env })
+  const registry = createDefaultHarnessRegistry({ homeDir: dir })
+  const timestamp = '2026-12-24T04:00:00.000Z'
+  const lines = [
+    { type: 'session_meta', payload: { id: 'session', source: 'cli' } },
+    { type: 'turn_context', payload: { turn_id: 'turn', model: 'gpt-5' } },
+    ...Array.from({ length: 1201 }, (_, i) => ({
+      type: 'token_usage_record',
+      payload: {
+        turn_id: 'turn',
+        response_id: `resp-${i}`,
+        usage: {
+          input_tokens: 18,
+          cached_input_tokens: 8,
+          output_tokens: 2,
+          reasoning_output_tokens: 1,
+        },
+      },
+    })),
+    { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn' } },
+  ]
+  await writeFile(
+    path.join(dir, 'rollout-long.jsonl'),
+    lines.map((line) => JSON.stringify({ timestamp, ...line })).join('\n') + '\n'
+  )
+  const turns: TelemetryTurnIngestInput[] = []
+  let output = ''
+  const sync = (...flags: string[]) =>
+    runCli({
+      argv: ['sync', 'codex', '--data-dir', dir, ...flags],
+      paths,
+      registry,
+      env,
+      stdout: (s) => {
+        output += s
+      },
+      fetchImpl: async (_, init) => {
+        const turn = JSON.parse(String(init?.body))
+        turns.push(turn)
+        return Response.json({
+          data: {
+            sessionId: turn.sessionId,
+            turnId: turn.turnId,
+            deviceId: 'dev',
+            acceptedRequests: turn.requests.length,
+            duplicate: false,
+            driver: 'postgres',
+          },
+        })
+      },
+    })
+  assert.equal(await sync('--include-reported', '--dry-run'), 0)
+  assert.match(output, /turns=1\s+requests=701\s+tokens=14020/)
+  assert.match(output, /reqs=1201\s+tokens=24020/)
+  assert.equal(turns.length, 0)
+  assert.equal(await sync(), 0)
+  assert.equal(await sync(), 0)
+  assert.equal(turns.length, 1)
+  assert.equal(turns[0]!.turnId, 'session:turn')
+  assert.equal(turns[0]!.requests.length, 1201)
+  assert.equal(turns[0]!.requests.at(-1)?.requestId, 'session:resp-1200')
+  assert.equal(turns[0]!.requests.at(-1)?.sequence, 1200)
+})

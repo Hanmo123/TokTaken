@@ -7,6 +7,7 @@ import type {
 export const REALTIME_WINDOW_MINUTES = 30
 export const REALTIME_RETENTION_MINUTES = 35
 export const REALTIME_MAX_REQUESTS_PER_BATCH = 100
+export const REALTIME_WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 export const REALTIME_WS_INGEST_PATH = '/api/v1/ws/ingest'
 export const REALTIME_WS_DASHBOARD_PATH = '/api/v1/ws/realtime'
 export const REALTIME_HTTP_INGEST_PATH = '/api/v1/ingest/realtime'

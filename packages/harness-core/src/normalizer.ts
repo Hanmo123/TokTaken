@@ -7,6 +7,9 @@ import type {
   TelemetryTurnIngestInput,
 } from '@toktaken/shared'
 
+// For diagnostics and recovery of payloads from older reporters only.
+export const LEGACY_TURN_REQUEST_LIMIT = 500
+
 const EFFORT_SUFFIXES = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
 
 export interface NormalizedModelInfo {
@@ -239,7 +242,7 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
   const seenRequestIds = new Set<string>()
   const requests: TelemetryRequestInput[] = []
 
-  for (const [index, rawReq] of input.requests.slice(0, 500).entries()) {
+  for (const [index, rawReq] of input.requests.entries()) {
     const sequence = rawReq.sequence !== undefined ? toNonNegativeInt(rawReq.sequence) : index
     const baseRequestId = rawReq.requestId?.trim()
       ? boundIdentifier(rawReq.requestId.trim(), 128)

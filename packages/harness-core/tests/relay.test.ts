@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
+import { gunzipSync } from 'node:zlib'
 import {
   REALTIME_HTTP_INGEST_PATH,
   REALTIME_MAX_REQUESTS_PER_BATCH,
@@ -27,6 +28,7 @@ import {
   resolveReporterPaths,
   updateStoredConfig,
   upsertUpstreamConfig,
+  UpstreamWsIngestClient,
 } from '../src/index.js'
 
 function sampleTurn(turnId: string): TelemetryTurnIngestInput {
@@ -177,7 +179,8 @@ async function startMockIngestServer(options: MockIngestServerOptions = {}) {
     for await (const chunk of req) {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
     }
-    const rawBody = Buffer.concat(chunks).toString('utf8')
+    const body = Buffer.concat(chunks)
+    const rawBody = (req.headers['content-encoding'] === 'gzip' ? gunzipSync(body) : body).toString('utf8')
 
     if (req.method === 'POST' && req.url === REALTIME_HTTP_INGEST_PATH) {
       httpRealtimePayloads.push(JSON.parse(rawBody) as TelemetryRealtimeIngestInput)
@@ -793,4 +796,28 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       await rm(tmpDir, { recursive: true, force: true })
     }
   })
+})
+
+it('sends a turn larger than a WS frame via gzip HTTP and reuses the socket', async (t) => {
+  const server = await startMockIngestServer()
+  const client = new UpstreamWsIngestClient({ apiUrl: server.baseUrl, deviceKey: 'tt_dev_synthetic' })
+  t.after(async () => {
+    await client.close()
+    await server.close()
+  })
+  const turn = sampleTurn('long')
+  const request = turn.requests[0]!
+  turn.requests = Array.from({ length: 6000 }, (_, sequence) => ({
+    ...request,
+    model: '模'.repeat(100),
+    requestId: 'id' + sequence,
+    sequence,
+  }))
+  assert.ok(Buffer.byteLength(JSON.stringify(turn)) > 2 * 1024 * 1024)
+  assert.equal((await client.ingestTurn(turn)).acceptedRequests, 6000)
+  const next = { ...turn, turnId: 'next', requests: turn.requests.slice(0, 501) }
+  assert.equal((await client.ingestTurn(next)).acceptedRequests, 501)
+  assert.equal(server.wsConnections, 1)
+  assert.deepEqual(server.wsTurnBatches, [[next]])
+  assert.deepEqual(server.httpTurnBatches, [[turn]])
 })

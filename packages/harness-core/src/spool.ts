@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { TelemetryTurnIngestInput } from '@toktaken/shared'
+import { LEGACY_TURN_REQUEST_LIMIT } from './normalizer.js'
 import type { SpoolEntry, SpoolTargetDelivery } from './types.js'
 
 export const DEFAULT_MAX_SPOOL_FILES = 50_000
@@ -88,25 +89,31 @@ export class DiskSpoolStore {
       if (existingFilename) {
         const existing = await this.readEntryFile(existingFilename)
         if (existing) {
+          // A rescan can recover the missing tail before an old queued turn is sent.
+          const previous = existing.payload
+          let changed = false
+          if (
+            previous.requests.length === LEGACY_TURN_REQUEST_LIMIT &&
+            payload.requests.length > previous.requests.length &&
+            previous.harness === payload.harness &&
+            previous.sessionId === payload.sessionId &&
+            previous.turnId === payload.turnId &&
+            previous.requests.every(
+              (req, i) => req.requestId && req.requestId === payload.requests[i]?.requestId
+            )
+          ) {
+            existing.payload = payload
+            changed = true
+          }
           if (initialDeliveries && existing.deliveries) {
-            let mergedChanged = false
-            const mergedDeliveries: Record<string, SpoolTargetDelivery> = {
-              ...existing.deliveries,
-            }
             for (const [name, state] of Object.entries(initialDeliveries)) {
-              if (!mergedDeliveries[name]) {
-                mergedDeliveries[name] = state
-                mergedChanged = true
+              if (!existing.deliveries[name]) {
+                existing.deliveries[name] = state
+                changed = true
               }
             }
-            if (mergedChanged) {
-              const updated: SpoolEntry = { ...existing, deliveries: mergedDeliveries }
-              await this.writeAtomic(path.join(this.spoolDir, `${existing.id}.json`), updated)
-              results.push(updated)
-              emitBatchProgress(options.onProgress, idx + 1, total)
-              continue
-            }
           }
+          if (changed) await this.updateEntry(existing)
           results.push(existing)
           emitBatchProgress(options.onProgress, idx + 1, total)
           continue

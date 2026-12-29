@@ -86,7 +86,8 @@ const createTelemetryTurnProperties = () => ({
   startedAt: vine.string().trim().maxLength(64).optional(),
   endedAt: vine.string().trim().minLength(1).maxLength(64),
   durationMs: vine.number().min(0).withoutDecimals(),
-  requests: vine.array(createTelemetryRequestSchema()).minLength(1).maxLength(500),
+  // The JSON body / WS frame bounds the whole turn, including every request.
+  requests: vine.array(createTelemetryRequestSchema()).minLength(1),
   tags: vine.record(vine.string().maxLength(256)).optional(),
 })
 

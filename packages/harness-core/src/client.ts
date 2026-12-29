@@ -1,3 +1,5 @@
+import { promisify } from 'node:util'
+import { gzip } from 'node:zlib'
 import {
   CLI_VERSION_ENDPOINT_PATH,
   REALTIME_HTTP_INGEST_PATH,
@@ -12,6 +14,9 @@ import {
   type TelemetryTurnIngestResponse,
 } from '@toktaken/shared'
 import { REPORTER_VERSION } from './version.js'
+
+const gzipJson = promisify(gzip)
+export const TURN_BATCH_BODY_BYTES = 512 * 1024
 
 export interface HealthCheckResult {
   ok: boolean
@@ -285,15 +290,18 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
 
     try {
+      const json = JSON.stringify(payload)
+      const compress = Buffer.byteLength(json) > TURN_BATCH_BODY_BYTES
       const response = await this.fetchImpl(`${this.apiUrl}${endpointPath}`, {
         method: 'POST',
         headers: {
+          ...(compress ? { 'content-encoding': 'gzip' } : {}),
           'content-type': 'application/json',
           authorization: `Bearer ${this.deviceKey}`,
           'user-agent': `toktaken-harness-reporter/${this.clientVersion}`,
           [TOKTAKEN_CLIENT_VERSION_HEADER]: this.clientVersion,
         },
-        body: JSON.stringify(payload),
+        body: compress ? await gzipJson(json) : json,
         signal: controller.signal,
       })
 

@@ -518,4 +518,60 @@ test.group('POST /api/v1/ingest/turns (PostgreSQL functional)', (group) => {
     assert.equal(hourlySeries[1]?.totalCostUsd, 0.9)
     assert.equal(hourlySeries[1]?.cacheSavingsUsd, 0.45)
   })
+
+  test('persists a long Codex turn in one transaction without duplicating usage on replay', async ({
+    client,
+    assert,
+  }) => {
+    const sessionId = randomUUID()
+    const count = 6000
+    const turn = {
+      sessionId,
+      turnId: 'long',
+      harness: 'codex-cli',
+      endedAt: '2026-12-24T04:00:10.000Z',
+      durationMs: 12345,
+      requests: Array.from({ length: count }, (_, sequence) => ({
+        requestId: `request-${sequence}`,
+        sequence,
+        model: 'gpt-5',
+        type: 'main' as const,
+        durationMs: 10,
+        usage: {
+          inputTokens: 10,
+          outputTokens: 2,
+          cacheReadTokens: 8,
+          reasoningTokens: 1,
+          cacheWriteTokens: 0,
+        },
+      })),
+    }
+    assert.isAbove(Buffer.byteLength(JSON.stringify(turn)), 1024 * 1024)
+    const batch = await client
+      .post('/api/v1/ingest/turns/batch')
+      .header('Authorization', `Bearer ${activeDeviceKey}`)
+      .json({ turns: [turn] })
+    batch.assertStatus(201)
+    batch.assertBodyContains({ data: { acceptedTurns: 1, acceptedRequests: count } })
+    const retry = await client
+      .post('/api/v1/ingest/turns')
+      .header('Authorization', `Bearer ${activeDeviceKey}`)
+      .json(turn)
+    retry.assertStatus(200)
+    retry.assertBodyContains({ data: { duplicate: true, acceptedRequests: 0 } })
+    const scope = { device_id: activeDeviceId, session_id: sessionId }
+    const rows = await db.from('telemetry_turns').where(scope)
+    assert.lengthOf(rows, 1)
+    assert.equal(Number(rows[0].request_count), count)
+    assert.equal(Number(rows[0].total_tokens), count * 20)
+    assert.equal(Number(rows[0].duration_ms), turn.durationMs)
+    const totals = await db
+      .from('telemetry_requests')
+      .where(scope)
+      .count('* as requests')
+      .sum('total_tokens as tokens')
+      .first()
+    assert.equal(Number(totals.requests), count)
+    assert.equal(Number(totals.tokens), count * 20)
+  }).timeout(30000)
 })

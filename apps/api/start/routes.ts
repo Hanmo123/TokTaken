@@ -7,6 +7,7 @@
 |
 */
 
+import { parseTurnBody } from '#middleware/body_parser_middleware'
 import { middleware } from '#start/kernel'
 import router from '@adonisjs/core/services/router'
 import { controllers } from '#generated/controllers'
@@ -204,6 +205,6 @@ router
       })
       .prefix('ingest')
       .as('ingest')
-      .use(middleware.deviceAuth())
+      .use([middleware.deviceAuth(), parseTurnBody])
   })
   .prefix('/api/v1')
