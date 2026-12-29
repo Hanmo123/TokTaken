@@ -511,3 +511,37 @@ test('the upstream isolation budget is shared by all staging chunks of a run', a
   assert.equal((await f.dead()).length, 0)
   assert.equal((await reporter.flush()).sent, 4)
 })
+
+test('trims non-NUL whitespace IDs to match API validation while keeping NUL IDs distinct', () => {
+  const padded = sanitizeTurnPayload({
+    ...turns(1)[0]!,
+    sessionId: '  sess-1  ',
+    turnId: '  turn-1  ',
+    parentTurnId: '  parent-1  ',
+    requests: [{ ...turns(1)[0]!.requests[0]!, requestId: '  req-1  ' }],
+  })
+  assert.equal(padded.sessionId, 'sess-1')
+  assert.equal(padded.turnId, 'turn-1')
+  assert.equal(padded.parentTurnId, 'parent-1')
+  assert.equal(padded.requests[0]?.requestId, 'req-1')
+
+  const blank = sanitizeTurnPayload({
+    ...turns(1)[0]!,
+    sessionId: '   ',
+    turnId: '   ',
+    parentTurnId: '   ',
+    requests: [{ ...turns(1)[0]!.requests[0]!, requestId: '   ' }],
+  })
+  assert.equal(blank.sessionId, 'unknown-session')
+  assert.equal(blank.turnId, 'unknown-session:turn')
+  assert.equal(blank.parentTurnId, undefined)
+  assert.equal(blank.requests[0]?.requestId, 'unknown-session:turn:0')
+
+  const nulOnly = sanitizeTurnPayload({
+    ...turns(1)[0]!,
+    sessionId: ' \0 ',
+    turnId: '\0',
+  })
+  assert.ok(nulOnly.sessionId.startsWith(':h:') && !nulOnly.sessionId.includes('\0'))
+  assert.ok(nulOnly.turnId.startsWith(':h:') && nulOnly.turnId !== nulOnly.sessionId)
+})

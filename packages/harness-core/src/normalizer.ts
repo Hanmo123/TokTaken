@@ -230,9 +230,14 @@ function description(value: string | undefined, maxLength: number): string {
   return truncateString(value?.replaceAll('\0', '').trim() ?? '', maxLength)
 }
 
+function normalizeIdentifier(value: string | undefined): string {
+  if (!value) return ''
+  return value.includes('\0') ? value : value.trim()
+}
+
 export function sanitizedTurnIdentity(input: TelemetryTurnIngestInput) {
-  const sessionId = boundIdentifier(input.sessionId || 'unknown-session', 128)
-  const turnId = boundIdentifier(input.turnId || `${sessionId}:turn`, 128)
+  const sessionId = boundIdentifier(normalizeIdentifier(input.sessionId) || 'unknown-session', 128)
+  const turnId = boundIdentifier(normalizeIdentifier(input.turnId) || `${sessionId}:turn`, 128)
   const harness = description(input.harness, 64) || 'unknown'
   return { sessionId, turnId, harness }
 }
@@ -258,8 +263,9 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
       rawReq.sequence !== undefined && rawReq.sequence <= 2_147_483_647
         ? toNonNegativeInt(rawReq.sequence)
         : index
-    const baseRequestId = rawReq.requestId
-      ? boundIdentifier(rawReq.requestId, 128)
+    const rawRequestId = normalizeIdentifier(rawReq.requestId)
+    const baseRequestId = rawRequestId
+      ? boundIdentifier(rawRequestId, 128)
       : boundIdentifier(`${turnId}:${sequence}`, 128)
     let requestId = baseRequestId
     let dedupAttempt = 0
@@ -337,6 +343,7 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
   }
 
   const turnTags = sanitizeTags(input.tags)
+  const rawParentTurnId = normalizeIdentifier(input.parentTurnId)
   return {
     sessionId,
     turnId,
@@ -347,7 +354,7 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
       ? { durationSource: durationMs ? input.durationSource : 'unknown' }
       : {}),
     requests,
-    ...(input.parentTurnId ? { parentTurnId: boundIdentifier(input.parentTurnId, 128) } : {}),
+    ...(rawParentTurnId ? { parentTurnId: boundIdentifier(rawParentTurnId, 128) } : {}),
     ...(harnessVersion ? { harnessVersion } : {}),
     ...(projectKey ? { projectKey } : {}),
     ...(input.status ? { status: input.status } : {}),
