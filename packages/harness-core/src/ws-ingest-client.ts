@@ -91,7 +91,9 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
   private readonly webSocketFactory: (url: string, options: ClientOptions) => WebSocket
 
   private ws: WebSocket | null = null
+  private connectingSocket: WebSocket | null = null
   private connectPromise: Promise<WebSocket> | null = null
+  private readonly closeAbortController = new AbortController()
   private keepAliveTimer: NodeJS.Timeout | null = null
   private keepAliveDeadlineTimer: NodeJS.Timeout | null = null
   private nextSeq = 1
@@ -120,7 +122,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         deviceKey: this.deviceKey,
         timeoutMs: this.timeoutMs,
         clientVersion: this.clientVersion,
-        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        fetchImpl: createCloseAwareFetch(options.fetchImpl ?? globalThis.fetch, this.closeAbortController.signal),
       })
     this.webSocketFactory =
       options.webSocketFactory ??
@@ -248,6 +250,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.closeAbortController.abort()
     this.clearKeepAliveTimers()
 
     const currentConnect = this.connectPromise
@@ -264,6 +267,15 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
 
     const socket = this.ws
     this.ws = null
+    const connectingSocket = this.connectingSocket
+    this.connectingSocket = null
+    if (connectingSocket && connectingSocket.readyState !== WebSocket.CLOSED) {
+      try {
+        connectingSocket.terminate()
+      } catch {
+        // Ignore termination errors during shutdown.
+      }
+    }
 
     if (socket) {
       await closeSocketGracefully(socket)
@@ -404,6 +416,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         },
         handshakeTimeout: this.timeoutMs,
       })
+      this.connectingSocket = socket
 
       // Permanent error listener prevents Node EventEmitter uncaught error throws when `ws`
       // aborts a CONNECTING socket asynchronously after `unexpected-response` or timeout.
@@ -513,6 +526,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
       }
 
       const cleanupHandshakeListeners = () => {
+        if (this.connectingSocket === socket) this.connectingSocket = null
         socket.removeListener('open', onOpen)
         socket.removeListener('unexpected-response', onUnexpectedResponse)
         socket.removeListener('close', onClose)
@@ -712,6 +726,33 @@ function sendFrame(socket: WebSocket, serialized: string): Promise<void> {
       }
     })
   })
+}
+
+function createCloseAwareFetch(fetchImpl: typeof fetch, closeSignal: AbortSignal): typeof fetch {
+  return (input, init = {}) => {
+    const controller = new AbortController()
+    const signals = [init.signal, closeSignal].filter((signal): signal is AbortSignal => Boolean(signal))
+    const listeners = new Map<AbortSignal, () => void>()
+    const abortFrom = (signal: AbortSignal) => {
+      if (!controller.signal.aborted) controller.abort(signal.reason)
+    }
+
+    for (const signal of signals) {
+      if (signal.aborted) {
+        abortFrom(signal)
+      } else {
+        const listener = () => abortFrom(signal)
+        listeners.set(signal, listener)
+        signal.addEventListener('abort', listener, { once: true })
+      }
+    }
+
+    return Promise.resolve()
+      .then(() => fetchImpl(input, { ...init, signal: controller.signal }))
+      .finally(() => {
+        for (const [signal, listener] of listeners) signal.removeEventListener('abort', listener)
+      })
+  }
 }
 
 function closeSocketGracefully(socket: WebSocket): Promise<void> {

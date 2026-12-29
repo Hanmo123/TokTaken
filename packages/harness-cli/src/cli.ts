@@ -28,6 +28,7 @@ import {
   renderRelayStatus,
   renderStatusReport,
   renderUpstreamList,
+  stopRelayIfNoPluginsInstalled,
   stopRelayService,
 } from './commands.js'
 import { prepareHookRuntime } from './runtime.js'
@@ -218,7 +219,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       case 'update':
         return await handleUpdate(rest, registry, cliEntryPath, writeOut, ui)
       case 'uninstall':
-        return await handleUninstall(rest, registry, writeOut, writeErr, ui)
+        return await handleUninstall(rest, registry, paths, writeOut, writeErr, ui)
       case 'status':
         await handleStatus(rest, registry, paths, env, writeOut, ui, options.fetchImpl)
         return 0
@@ -389,6 +390,8 @@ async function handleConfig(
     }
 
     await updateStoredConfig(patch, paths)
+    const relayStopped =
+      patch.disabled === true ? await stopRelayService({ paths, writeOut, ui, quiet: true }) : false
     const next = await loadReporterConfig({ paths, env })
     writeOut(`${ui.statusLine('success', `Updated ${paths.configFile}`)}\n`)
     writeOut(
@@ -403,6 +406,9 @@ async function handleConfig(
         { sep: '=' }
       )}\n`
     )
+    if (patch.disabled === true && relayStopped) {
+      writeOut(`${ui.statusLine('info', 'Stopped the local relay because reporting is disabled.')}\n`)
+    }
     return 0
   }
 
@@ -771,6 +777,7 @@ async function handleUpdate(
 async function handleUninstall(
   args: string[],
   registry: HarnessRegistry,
+  paths: ReporterPaths,
   writeOut: (s: string) => void,
   writeErr: (s: string) => void,
   ui: CliUi
@@ -800,6 +807,7 @@ async function handleUninstall(
       )}\n`
     )
   }
+  await stopRelayIfNoPluginsInstalled({ registry, paths, ...(targetDir ? { targetDir } : {}) })
   writeOut(`${ui.railLine()}\n${ui.footer(`Removed ${removedCount} harness(es)`)}\n`)
   return 0
 }

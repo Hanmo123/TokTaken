@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
-import type { AddressInfo } from 'node:net'
+import net, { type AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
@@ -171,7 +171,11 @@ async function startMockIngestServer(options: MockIngestServerOptions = {}) {
     const token = auth?.startsWith('Bearer ') ? auth.slice('Bearer '.length) : ''
     if (options.expectedDeviceKeys && !options.expectedDeviceKeys.has(token)) {
       res.writeHead(401, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: { code: 'E_UNAUTHORIZED', message: 'Bad key' } }))
+      res.end(
+        JSON.stringify({
+          error: { code: 'E_UNAUTHORIZED', message: 'Bad key' },
+        })
+      )
       return
     }
 
@@ -190,7 +194,9 @@ async function startMockIngestServer(options: MockIngestServerOptions = {}) {
     }
 
     if (req.method === 'POST' && req.url === '/api/v1/ingest/turns/batch') {
-      const parsed = JSON.parse(rawBody) as { turns: TelemetryTurnIngestInput[] }
+      const parsed = JSON.parse(rawBody) as {
+        turns: TelemetryTurnIngestInput[]
+      }
       httpTurnBatches.push(parsed.turns)
       res.writeHead(201, { 'content-type': 'application/json' })
       res.end(
@@ -316,11 +322,7 @@ async function startMockIngestServer(options: MockIngestServerOptions = {}) {
   }
 }
 
-function waitFor(
-  predicate: () => boolean | Promise<boolean>,
-  timeoutMs = 3_000,
-  stepMs = 15
-): Promise<void> {
+function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 3_000, stepMs = 15): Promise<void> {
   const deadline = Date.now() + timeoutMs
   return new Promise((resolve, reject) => {
     const tick = async () => {
@@ -366,7 +368,11 @@ describe('resolveRelaySocketPath & readIncrementalJsonlLines', () => {
       const turnCursorStore = new FileCursorStore(path.join(tmpDir, 'turn-cursors'))
 
       await turnCursorStore.setSessions('claude-code', [
-        { sessionId: 's1', lastStepIndex: 3, updatedAt: '2026-12-28T00:00:00.000Z' },
+        {
+          sessionId: 's1',
+          lastStepIndex: 3,
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
       ])
 
       // 1. Write 1 complete line + 1 incomplete trailing line (no '\n').
@@ -375,7 +381,11 @@ describe('resolveRelaySocketPath & readIncrementalJsonlLines', () => {
       const first = await readIncrementalJsonlLines(jsonlFile, null)
       assert.deepEqual(first.lines, ['{"step":1}'])
       await rtStore.setMany('claude-code', [
-        { key: 's1', byteOffset: first.nextByteOffset, updatedAt: new Date().toISOString() },
+        {
+          key: 's1',
+          byteOffset: first.nextByteOffset,
+          updatedAt: new Date().toISOString(),
+        },
       ])
 
       // Re-reading before partial line finishes yields 0 lines and keeps offset unchanged.
@@ -390,7 +400,11 @@ describe('resolveRelaySocketPath & readIncrementalJsonlLines', () => {
       assert.deepEqual(second.lines, ['{"step":2,"partial":true}', '{"step":3}'])
 
       await rtStore.setMany('claude-code', [
-        { key: 's1', byteOffset: second.nextByteOffset, updatedAt: new Date().toISOString() },
+        {
+          key: 's1',
+          byteOffset: second.nextByteOffset,
+          updatedAt: new Date().toISOString(),
+        },
       ])
 
       // 3. Truncate/replace file with smaller content -> automatically resets offset to 0.
@@ -409,10 +423,240 @@ describe('resolveRelaySocketPath & readIncrementalJsonlLines', () => {
 })
 
 describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
-  it('multiplexes coalesced/chunked realtime pulses and serialized spool flushes over 1 persistent WebSocket', async () => {
-    const tmpDir = await mkdtemp(
-      path.join(os.tmpdir(), `toktaken-relay-mux-${'deep-'.repeat(16)}`)
+  it('answers IPC stop promptly and closes half-open clients without waiting for net.Server.close', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-relay-stop-ipc-'))
+    const paths = resolveReporterPaths({
+      env: {
+        TOKTAKEN_CONFIG_DIR: path.join(tmpDir, 'config'),
+        TOKTAKEN_STATE_DIR: path.join(tmpDir, 'state'),
+      },
+    })
+    const relay = new RelayServer({
+      paths,
+      env: {},
+      idleTimeoutMs: 60_000,
+      socketCloseGraceMs: 50,
+    })
+    try {
+      await relay.start()
+      const idleSocket = net.createConnection(paths.relaySocketPath)
+      await new Promise<void>((resolve, reject) => {
+        idleSocket.once('connect', resolve)
+        idleSocket.once('error', reject)
+      })
+
+      const beganAt = Date.now()
+      const stopResponse = await new RelayClient({
+        socketPath: paths.relaySocketPath,
+      }).stop(500)
+      assert.equal(stopResponse, true)
+      await relay.waitUntilStopped()
+      assert.ok(Date.now() - beganAt < 1_000)
+      await assert.rejects(access(paths.relaySocketPath))
+      assert.equal(idleSocket.destroyed, true)
+    } finally {
+      await relay.stop()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('makes repeated and concurrent IPC stop requests idempotent', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-relay-stop-duplicates-'))
+    const paths = resolveReporterPaths({
+      env: {
+        TOKTAKEN_CONFIG_DIR: path.join(tmpDir, 'config'),
+        TOKTAKEN_STATE_DIR: path.join(tmpDir, 'state'),
+      },
+    })
+    const relay = new RelayServer({ paths, env: {}, idleTimeoutMs: 60_000 })
+    try {
+      await relay.start()
+      const sockets = [net.createConnection(paths.relaySocketPath), net.createConnection(paths.relaySocketPath)]
+      await Promise.all(
+        sockets.map(
+          (socket) =>
+            new Promise<void>((resolve, reject) => {
+              socket.once('connect', resolve)
+              socket.once('error', reject)
+            })
+        )
+      )
+      const readStopReply = (socket: net.Socket) =>
+        new Promise<boolean>((resolve, reject) => {
+          socket.setEncoding('utf8')
+          let data = ''
+          socket.on('data', (chunk: string) => {
+            data += chunk
+            const idx = data.indexOf('\n')
+            if (idx >= 0) {
+              try {
+                resolve((JSON.parse(data.slice(0, idx)) as { ok?: boolean }).ok === true)
+              } catch (error) {
+                reject(error)
+              }
+            }
+          })
+          socket.write('{"type":"stop"}\n')
+        })
+      const replies = await Promise.all(sockets.map(readStopReply))
+      await Promise.all([relay.stop('manual'), relay.stop('signal')])
+      await relay.waitUntilStopped()
+      assert.deepEqual(replies, [true, true])
+      await assert.rejects(access(paths.relaySocketPath))
+    } finally {
+      await relay.stop()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('stops on a signal with an idle IPC client still connected', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-relay-stop-signal-'))
+    const paths = resolveReporterPaths({
+      env: {
+        TOKTAKEN_CONFIG_DIR: path.join(tmpDir, 'config'),
+        TOKTAKEN_STATE_DIR: path.join(tmpDir, 'state'),
+      },
+    })
+    const relay = new RelayServer({ paths, env: {}, idleTimeoutMs: 60_000 })
+    try {
+      await relay.start()
+      const socket = net.createConnection(paths.relaySocketPath)
+      await new Promise<void>((resolve, reject) => {
+        socket.once('connect', resolve)
+        socket.once('error', reject)
+      })
+      await relay.stop('signal')
+      await relay.waitUntilStopped()
+      assert.equal(socket.destroyed, true)
+      await assert.rejects(access(paths.relaySocketPath))
+    } finally {
+      await relay.stop()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('bounds a stalled spool drain and leaves unconfirmed durable turns on disk', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-relay-stop-drain-'))
+    const paths = resolveReporterPaths({
+      env: {
+        TOKTAKEN_CONFIG_DIR: path.join(tmpDir, 'config'),
+        TOKTAKEN_STATE_DIR: path.join(tmpDir, 'state'),
+      },
+    })
+    await updateStoredConfig(
+      {
+        apiUrl: 'http://127.0.0.1:1',
+        deviceKey: 'tt_dev_stalled_drain',
+        timeoutMs: 250,
+      },
+      paths
     )
+    const spool = new DiskSpoolStore({
+      spoolDir: paths.spoolDir,
+      deadLetterDir: paths.deadLetterDir,
+    })
+    await spool.enqueue(sampleTurn('stop:durable:pending'))
+    const relay = new RelayServer({
+      paths,
+      env: {},
+      idleTimeoutMs: 60_000,
+      stopDrainTimeoutMs: 30,
+      fetchImpl: ((_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('fetch aborted')), { once: true })
+        })) as typeof fetch,
+    })
+    try {
+      await relay.start()
+      const idleSocket = net.createConnection(paths.relaySocketPath)
+      await new Promise<void>((resolve, reject) => {
+        idleSocket.once('connect', resolve)
+        idleSocket.once('error', reject)
+      })
+      const client = new RelayClient({ socketPath: paths.relaySocketPath })
+      const scheduled = await client.requestFlush({ wait: false })
+      assert.equal(scheduled.scheduled, true)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+
+      const beganAt = Date.now()
+      await relay.stop('manual')
+      await relay.waitUntilStopped()
+      assert.ok(Date.now() - beganAt < 800)
+      assert.equal(await spool.count(), 1)
+      assert.equal((await spool.list())[0]?.payload.turnId, 'stop:durable:pending')
+      assert.equal(idleSocket.destroyed, true)
+      await assert.rejects(access(paths.relaySocketPath))
+    } finally {
+      await relay.stop()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('auto-stops after idle with an upstream socket open and preserves queued durable turns', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-relay-stop-idle-'))
+    const upstream = await startMockIngestServer({
+      expectedDeviceKeys: new Set(['tt_dev_idle_stop']),
+    })
+    const paths = resolveReporterPaths({
+      env: {
+        TOKTAKEN_CONFIG_DIR: path.join(tmpDir, 'config'),
+        TOKTAKEN_STATE_DIR: path.join(tmpDir, 'state'),
+      },
+    })
+    await updateStoredConfig({ apiUrl: upstream.baseUrl, deviceKey: 'tt_dev_idle_stop' }, paths)
+    const spool = new DiskSpoolStore({
+      spoolDir: paths.spoolDir,
+      deadLetterDir: paths.deadLetterDir,
+    })
+    await spool.enqueue(sampleTurn('idle:durable:pending'))
+    const relay = new RelayServer({
+      paths,
+      env: {},
+      coalesceMs: 10,
+      idleTimeoutMs: 100,
+    })
+    try {
+      await relay.start()
+      const idleSocket = net.createConnection(paths.relaySocketPath)
+      await new Promise<void>((resolve, reject) => {
+        idleSocket.once('connect', resolve)
+        idleSocket.once('error', reject)
+      })
+      const client = new RelayClient({ socketPath: paths.relaySocketPath })
+      assert.equal(
+        await client.sendRealtime([
+          {
+            harness: 'codex',
+            requests: [
+              {
+                requestId: 'idle:r1',
+                model: 'gpt-5.4',
+                inputTokens: 4,
+                outputTokens: 2,
+              },
+            ],
+          },
+        ]),
+        true
+      )
+      await waitFor(() => upstream.wsRealtimePayloads.length === 1)
+      await waitFor(() => upstream.wsConnections === 1)
+
+      await relay.waitUntilStopped()
+      assert.ok(upstream.wsConnections >= 1)
+      assert.equal(idleSocket.destroyed, true)
+      assert.equal(await spool.count(), 1)
+      assert.equal((await spool.list())[0]?.payload.turnId, 'idle:durable:pending')
+      await assert.rejects(access(paths.relaySocketPath))
+    } finally {
+      await relay.stop()
+      await upstream.close()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('multiplexes coalesced/chunked realtime pulses and serialized spool flushes over 1 persistent WebSocket', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), `toktaken-relay-mux-${'deep-'.repeat(16)}`))
     const mockServer = await startMockIngestServer({
       expectedDeviceKeys: new Set(['tt_dev_ws_mux_key_123456']),
     })
@@ -428,10 +672,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       // Verify deep temp path triggered sun_path shortening automatically!
       assert.ok(Buffer.byteLength(paths.relaySocketPath, 'utf8') <= 100)
 
-      await updateStoredConfig(
-        { apiUrl: mockServer.baseUrl, deviceKey: 'tt_dev_ws_mux_key_123456' },
-        paths
-      )
+      await updateStoredConfig({ apiUrl: mockServer.baseUrl, deviceKey: 'tt_dev_ws_mux_key_123456' }, paths)
 
       relay = new RelayServer({
         paths,
@@ -467,7 +708,12 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
             harness: 'claude-code',
             projectKey: 'TokTaken',
             requests: [
-              { requestId: 'sess:req-1', model: 'claude-opus-4-6', inputTokens: 5, outputTokens: 1 },
+              {
+                requestId: 'sess:req-1',
+                model: 'claude-opus-4-6',
+                inputTokens: 5,
+                outputTokens: 1,
+              },
             ],
           },
         ]),
@@ -517,9 +763,35 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       assert.equal(mockServer.httpRealtimePayloads.length, 0)
       assert.equal(mockServer.httpTurnBatches.length, 0)
 
+      // Stop drains a newly queued realtime micro-batch and a scheduled durable flush.
+      await client.sendRealtime([
+        {
+          harness: 'claude-code',
+          projectKey: 'TokTaken',
+          requests: [
+            {
+              requestId: 'shutdown:req:1',
+              model: 'claude-opus-4-6',
+              inputTokens: 7,
+              outputTokens: 3,
+            },
+          ],
+        },
+      ])
+      await spool.enqueue(sampleTurn('mux:turn:3'))
+      assert.equal((await client.requestFlush({ wait: false })).scheduled, true)
+
       assert.equal(await client.stop(), true)
       await relay.waitUntilStopped()
       relay = null
+      assert.equal(await spool.count(), 0)
+      assert.equal(mockServer.wsTurnBatches.flat().length, 3)
+      assert.equal(
+        mockServer.wsRealtimePayloads
+          .flatMap((batch) => batch.requests)
+          .some((req) => req.requestId === 'shutdown:req:1'),
+        true
+      )
     } finally {
       await relay?.stop()
       await mockServer.close()
@@ -546,10 +818,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       })
 
       // Configure prod with valid key and staging with an expired/bad key initially.
-      await updateStoredConfig(
-        { apiUrl: prodServer.baseUrl, deviceKey: 'tt_dev_prod_ok' },
-        paths
-      )
+      await updateStoredConfig({ apiUrl: prodServer.baseUrl, deviceKey: 'tt_dev_prod_ok' }, paths)
       await upsertUpstreamConfig(
         {
           name: 'staging',
@@ -578,7 +847,14 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
         {
           harness: 'codex-app',
           projectKey: 'Demo',
-          requests: [{ requestId: 'r1', model: 'gpt-5.4', inputTokens: 100, outputTokens: 25 }],
+          requests: [
+            {
+              requestId: 'r1',
+              model: 'gpt-5.4',
+              inputTokens: 100,
+              outputTokens: 25,
+            },
+          ],
         },
       ])
       await waitFor(() => prodServer.wsRealtimePayloads.length === 1)
@@ -629,10 +905,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
           TOKTAKEN_STATE_DIR: path.join(tmpDir, 'state'),
         },
       })
-      await updateStoredConfig(
-        { apiUrl: httpOnlyServer.baseUrl, deviceKey: 'tt_dev_http_fallback' },
-        paths
-      )
+      await updateStoredConfig({ apiUrl: httpOnlyServer.baseUrl, deviceKey: 'tt_dev_http_fallback' }, paths)
 
       relay = new RelayServer({
         paths,
@@ -648,7 +921,12 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
           harness: 'antigravity-cli',
           projectKey: 'TokTaken',
           requests: [
-            { requestId: 'conv:step:1', model: 'gemini-4-neon', inputTokens: 300, outputTokens: 60 },
+            {
+              requestId: 'conv:step:1',
+              model: 'gemini-4-neon',
+              inputTokens: 300,
+              outputTokens: 60,
+            },
           ],
         },
       ])
@@ -707,7 +985,14 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       await client.sendRealtime([
         {
           harness: 'pi',
-          requests: [{ requestId: 'ka:1', model: 'gpt-5.4', inputTokens: 10, outputTokens: 5 }],
+          requests: [
+            {
+              requestId: 'ka:1',
+              model: 'gpt-5.4',
+              inputTokens: 10,
+              outputTokens: 5,
+            },
+          ],
         },
       ])
       await waitFor(() => server.wsConnections === 1 && server.pingFrames >= 1)
@@ -770,7 +1055,12 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
             harness: 'claude-code',
             projectKey: 'AutoSpawn',
             requests: [
-              { requestId: 'as:1', model: 'claude-opus-4-6', inputTokens: 80, outputTokens: 20 },
+              {
+                requestId: 'as:1',
+                model: 'claude-opus-4-6',
+                inputTokens: 80,
+                outputTokens: 20,
+              },
             ],
           },
         ],
@@ -800,7 +1090,10 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
 
 it('sends a turn larger than a WS frame via gzip HTTP and reuses the socket', async (t) => {
   const server = await startMockIngestServer()
-  const client = new UpstreamWsIngestClient({ apiUrl: server.baseUrl, deviceKey: 'tt_dev_synthetic' })
+  const client = new UpstreamWsIngestClient({
+    apiUrl: server.baseUrl,
+    deviceKey: 'tt_dev_synthetic',
+  })
   t.after(async () => {
     await client.close()
     await server.close()
@@ -815,7 +1108,11 @@ it('sends a turn larger than a WS frame via gzip HTTP and reuses the socket', as
   }))
   assert.ok(Buffer.byteLength(JSON.stringify(turn)) > 2 * 1024 * 1024)
   assert.equal((await client.ingestTurn(turn)).acceptedRequests, 6000)
-  const next = { ...turn, turnId: 'next', requests: turn.requests.slice(0, 501) }
+  const next = {
+    ...turn,
+    turnId: 'next',
+    requests: turn.requests.slice(0, 501),
+  }
   assert.equal((await client.ingestTurn(next)).acceptedRequests, 501)
   assert.equal(server.wsConnections, 1)
   assert.deepEqual(server.wsTurnBatches, [[next]])
