@@ -502,7 +502,7 @@ async function runHubSyncFlow(options: {
         return {
           value: adapter.id,
           label: `${adapter.displayName} (${adapter.id})`,
-          hint: installed
+          hint: adapter.syncOnly ? '仅历史同步' : installed
             ? '● 已启用'
             : detected
               ? '• 未启用'

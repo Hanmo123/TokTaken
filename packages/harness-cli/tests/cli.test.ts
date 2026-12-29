@@ -261,7 +261,8 @@ describe('toktaken CLI', () => {
 
       // Verify registry canonical IDs and Codex aliases
       const ids = registry.list().map((adapter) => adapter.id)
-      assert.deepEqual(ids, ['antigravity-cli', 'claude-code', 'codex', 'pi', 'opencode'])
+      assert.deepEqual(ids, ['antigravity-cli', 'claude-code', 'codex', 'pi', 'opencode', 'deepseek-harness'])
+      assert.equal(registry.get('dsh')?.id, 'deepseek-harness')
       assert.equal(registry.get('codex-cli')?.id, 'codex')
       assert.equal(registry.get('codex-app')?.id, 'codex')
       assert.equal(registry.get('pi')?.id, 'pi')

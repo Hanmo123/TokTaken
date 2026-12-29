@@ -345,7 +345,7 @@ export async function runHarnessConfigurationStep(
   const { registry, paths, env, cliEntryPath, prompts, writeOut } = options
   const ui = options.ui ?? createCliUi({ useColor: false })
 
-  const adapters = registry.list()
+  const adapters = registry.listPlugins()
   const statuses = await collectHarnessStatuses(registry)
   const statusMap = new Map<string, HarnessStatusInfo>(
     statuses.map((status) => [status.harness, status])

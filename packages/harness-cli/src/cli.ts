@@ -82,6 +82,18 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   })
 
   const [command, ...rest] = options.argv
+  if (['install', 'update', 'uninstall', 'hook'].includes(command ?? '')) {
+    const target = parseSimpleFlags(rest).positionals[0]
+    const adapter = target && registry.get(target)
+    if (adapter && adapter.syncOnly) {
+      if (command === 'hook') {
+        writeOut('{}\n')
+        return 0
+      }
+      writeErr(adapter.description + '\n')
+      return 1
+    }
+  }
   const mayInstall =
     (!command && prompts.isInteractive) ||
     (command === 'config' && !rest.length && prompts.isInteractive) ||
@@ -648,12 +660,14 @@ async function handleInstall(
         ...(hasCustomStdout ? { hasCustomStdout: true } : {}),
       })
     }
-    const names = registry.list().map((item) => item.id).join(' | ')
+    const names = registry.listPlugins().map((item) => item.id).join(' | ')
     writeErr(`Usage: toktaken install <${names} | all> [--dir <pluginsDir>]\n`)
     return 1
   }
 
-  const adapters = target === 'all' ? registry.list() : [registry.require(target)]
+  const adapters = target === 'all'
+    ? registry.listPlugins()
+    : [registry.require(target)]
   const targetDir = typeof parsed.flags.dir === 'string' ? parsed.flags.dir : undefined
   const verbose = Boolean(parsed.flags.verbose)
 
@@ -693,7 +707,7 @@ async function handleUpdate(
   const force = Boolean(parsed.flags.force)
   const verbose = Boolean(parsed.flags.verbose)
 
-  const candidates = !target || target === 'all' ? registry.list() : [registry.require(target)]
+  const candidates = !target || target === 'all' ? registry.listPlugins() : [registry.require(target)]
   const pairs = await Promise.all(
     candidates.map(async (adapter) => ({
       adapter,
@@ -764,12 +778,14 @@ async function handleUninstall(
   const parsed = parseSimpleFlags(args)
   const target = parsed.positionals[0]
   if (!target) {
-    const names = registry.list().map((item) => item.id).join(' | ')
+    const names = registry.listPlugins().map((item) => item.id).join(' | ')
     writeErr(`Usage: toktaken uninstall <${names} | all> [--dir <pluginsDir>]\n`)
     return 1
   }
 
-  const adapters = target === 'all' ? registry.list() : [registry.require(target)]
+  const adapters = target === 'all'
+    ? registry.listPlugins()
+    : [registry.require(target)]
   const targetDir = typeof parsed.flags.dir === 'string' ? parsed.flags.dir : undefined
 
   writeOut(`\n${ui.banner(`TokTaken CLI v${CLI_VERSION} · Uninstall Harness Plugins`)}\n${ui.railLine()}\n`)
