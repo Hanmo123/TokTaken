@@ -34,6 +34,9 @@ export default await Env.create(new URL('../', import.meta.url), {
 
   // Session
   SESSION_DRIVER: Env.schema.enum(['cookie', 'memory', 'database'] as const),
+  SESSION_AGE: Env.schema.string.optional(),
+  REMEMBER_ME_TOKEN_AGE: Env.schema.string.optional(),
+  REMEMBER_ME_ROTATION_GRACE_SECONDS: Env.schema.number.optional(),
 
   // Control-Plane Database (PostgreSQL)
   DB_HOST: Env.schema.string({ format: 'host' }),

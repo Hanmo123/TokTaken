@@ -606,6 +606,28 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     }
   })
 
+  test('dashboard upgrades accept a remember cookie read-only and reject invalid or expired tokens', async ({
+    assert,
+  }) => {
+    const url = (await resolveWsBaseUrl()) + REALTIME_WS_DASHBOARD_PATH
+    const encryption = await app.container.make('encryption')
+    const cookies = new CookieClient(encryption.use())
+    const headers = (value: string) => ({
+      Cookie: 'remember_web=' + encodeURIComponent(cookies.encrypt('remember_web', value)!),
+    })
+    const token = await User.rememberMeTokens.create(owner, '30d')
+    const rows = () => db.from('remember_me_tokens').where('tokenable_id', owner.id)
+    const before = await rows()
+    const socket = await connectWs(url, headers(token.value!.release()))
+    await socket.close()
+    assert.deepEqual(await rows(), before)
+    assert.equal(await expectUpgradeStatus(url, headers('invalid')), 401)
+    await rows()
+      .where('id', Number(token.identifier))
+      .update({ expires_at: new Date(0) })
+    assert.equal(await expectUpgradeStatus(url, headers(token.value!.release())), 401)
+  })
+
   test('WS /api/v1/ws/realtime authenticates session cookie, pushes coalesced personal snapshots, and supports dynamic org subscribe/unsubscribe', async ({
     assert,
   }) => {

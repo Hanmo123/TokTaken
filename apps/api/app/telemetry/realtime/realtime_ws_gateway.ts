@@ -17,12 +17,14 @@ import {
 } from '@toktaken/shared'
 import { errors as vineErrors } from '@vinejs/vine'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
+import { readBrowserUserId } from '#auth/session/browser_session'
 import type { AuthenticatedDeviceContext } from '#dtos/device_dto'
 import { InvalidDeviceKeyException } from '#exceptions/device_exception'
 import DomainException from '#exceptions/domain_exception'
 import { OrganizationNotFoundException } from '#exceptions/organization_exception'
 import { TelemetryPayloadValidationException } from '#exceptions/telemetry_exception'
 import type OrganizationRepository from '#repositories/organization_repository'
+import UserRepository from '#repositories/user_repository'
 import type DeviceAuthService from '#services/device_auth_service'
 import type TelemetryAnalyticsService from '#services/telemetry_analytics_service'
 import type TelemetryIngestService from '#services/telemetry_ingest_service'
@@ -398,11 +400,12 @@ export default class RealtimeWsGateway {
   }
 
   async #authenticateWebSessionUserId(req: IncomingMessage): Promise<number> {
-    const [server, emitter, authManager, sessionConfig] = await Promise.all([
+    const [server, emitter, authManager, sessionConfig, users] = await Promise.all([
       this.app.container.make('server'),
       this.app.container.make('emitter'),
       this.app.container.make('auth.manager'),
       this.#getResolvedSessionConfig(),
+      this.app.container.make(UserRepository),
     ])
 
     const dummyRes = new ServerResponse(req)
@@ -423,8 +426,7 @@ export default class RealtimeWsGateway {
     }
 
     ctx.auth = authManager.createAuthenticator(ctx)
-    const user = await ctx.auth.use('web').authenticate()
-    return user.id
+    return readBrowserUserId(ctx, users)
   }
 
   async #getResolvedSessionConfig(): Promise<ResolvedSessionConfig | null> {

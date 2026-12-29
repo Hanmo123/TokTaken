@@ -175,6 +175,29 @@ export class OrganizationSchema extends BaseModel {
   declare updatedAt: DateTime | null
 }
 
+export class RememberMeTokenSchema extends BaseModel {
+  static $columns = ['createdAt', 'expiresAt', 'familyId', 'graceExpiresAt', 'hash', 'id', 'rotatedAt', 'tokenableId', 'updatedAt'] as const
+  $columns = RememberMeTokenSchema.$columns
+  @column.dateTime({ autoCreate: true })
+  declare createdAt: DateTime
+  @column.dateTime()
+  declare expiresAt: DateTime
+  @column()
+  declare familyId: string
+  @column.dateTime()
+  declare graceExpiresAt: DateTime | null
+  @column()
+  declare hash: string
+  @column({ isPrimary: true })
+  declare id: number
+  @column.dateTime()
+  declare rotatedAt: DateTime | null
+  @column()
+  declare tokenableId: number
+  @column.dateTime({ autoCreate: true, autoUpdate: true })
+  declare updatedAt: DateTime
+}
+
 export class TelemetryDirtyBucketSchema extends BaseModel {
   static $columns = ['bucketStart', 'firstDirtyAt', 'lastDirtyAt', 'ownerUserId', 'revision'] as const
   $columns = TelemetryDirtyBucketSchema.$columns
