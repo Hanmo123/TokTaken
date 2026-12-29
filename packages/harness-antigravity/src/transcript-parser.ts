@@ -46,6 +46,7 @@ export interface ExtractedTurnsResult {
   turns: TelemetryTurnIngestInput[]
   highestStepIndex: number
   highestReportedStepIndex: number | null
+  pending?: boolean
 }
 
 interface RawTurnSegment {
@@ -99,9 +100,11 @@ export function extractTurnsFromSteps(
   let highestReportedStepIndex: number | null = null
 
   const lastSegmentIndex = segments.length - 1
+  let pending = false
 
   for (const [segmentIdx, segment] of segments.entries()) {
     if (segment.plannerSteps.length === 0) {
+      if (segmentIdx === lastSegmentIndex) pending = true
       continue
     }
 
@@ -137,8 +140,10 @@ export function extractTurnsFromSteps(
       isLatestSegment &&
       (options.deferLatest ||
         (!latestEndedAtIso && (lastStep?.status === 'RUNNING' || awaitingTool)))
-    )
+    ) {
+      pending = true
       continue
+    }
 
     const activity = new TurnActivity()
     const requests = buildRequestsForSegment(effectiveSegment, options, activity, latestEndedAtIso)
@@ -192,6 +197,7 @@ export function extractTurnsFromSteps(
     turns,
     highestStepIndex,
     highestReportedStepIndex,
+    ...(pending ? { pending } : {}),
   }
 }
 

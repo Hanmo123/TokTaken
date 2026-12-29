@@ -40,6 +40,26 @@ export class FileCursorStore implements CursorStoreLike {
     return state.sessions[sessionId] ?? null
   }
 
+  /** Read one coherent snapshot when checking many cached files or database sessions. */
+  async snapshot(harness: HarnessId): Promise<Readonly<Record<string, SessionCursor>>> {
+    return (await this.readStateFromDisk(harness)).sessions
+  }
+
+  /** Discard stale file offsets without undoing a newer concurrent hook commit. */
+  async resetSessions(harness: HarnessId, stale: readonly SessionCursor[]): Promise<void> {
+    if (!stale.length) return
+    const state = await this.readStateFromDisk(harness)
+    let changed = false
+    for (const cursor of stale) {
+      const live = state.sessions[cursor.sessionId]
+      if (live?.lastStepIndex !== cursor.lastStepIndex || live.updatedAt !== cursor.updatedAt)
+        continue
+      delete state.sessions[cursor.sessionId]
+      changed = true
+    }
+    if (changed) await this.writeState(harness, state)
+  }
+
   async setSessions(harness: HarnessId, cursors: readonly SessionCursor[]): Promise<void> {
     if (cursors.length === 0) return
     // Always read fresh from disk before read-modify-write so concurrent hook processes never lose updates.

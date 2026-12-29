@@ -5,6 +5,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import {
+  scanDigest,
+  sqliteFiles,
+  type ScannedSession,
   evaluatePluginVersionStatus,
   extractPluginVersionFromContent,
   identifyHookRuntime,
@@ -308,6 +311,17 @@ export class OpenCodeHarnessAdapter implements HarnessAdapter {
       return { turns: [], scannedSessions: 0, cursorUpdates: [] }
     }
 
+    const scan = await options.scanState?.inspect(dbPath, sqliteFiles(dbPath).slice(1), 'sqlite')
+    if (scan?.mode === 'skip') {
+      const known = scan.previous!.cursors
+      const scannedSessions = options.sessionId
+        ? Number(known.some((mark) => mark.sessionId === options.sessionId))
+        : known.length
+      return { turns: [], scannedSessions, cursorUpdates: [] }
+    }
+    const previous = new Map(scan?.previous?.cursors.map((mark) => [mark.sessionId, mark]))
+    const marks: ScannedSession[] = []
+    let pending = false
     const now = new Date()
     const version = await this.detectBinaryVersion()
     const sessions = await readOpenCodeSessions(dbPath, {
@@ -325,9 +339,29 @@ export class OpenCodeHarnessAdapter implements HarnessAdapter {
 
     for (const [idx, { session, messages }] of sessions.entries()) {
       scannedSessions += 1
+      // A checkpoint can rewrite database pages without changing any logical
+      // messages. Validate the settled prefix per session before reusing its seq.
+      const prefix = (seq: number) =>
+        scanDigest(
+          JSON.stringify([
+            session.id,
+            session.timeCreated,
+            session.parentId,
+            session.directory,
+            session.agent,
+            session.model,
+            session.version,
+            messages.filter((msg) => msg.seq <= seq),
+          ])
+        )
+      const prior = previous.get(session.id)
+      const changed = Boolean(
+        prior?.prefix && prior.step !== null && prefix(prior.step) !== prior.prefix
+      )
       const cursor = options.includeReported
         ? null
-        : await deps.cursorStore.getSession(this.id, session.id)
+        : await (scan?.cursor(session.id, changed) ??
+            deps.cursorStore.getSession(this.id, session.id))
 
       const extracted = extractTurnsFromOpenCodeSession(session, messages, {
         harness: this.id,
@@ -352,6 +386,18 @@ export class OpenCodeHarnessAdapter implements HarnessAdapter {
         })
       }
 
+      if (scan) {
+        const update = extracted.turns.length ? cursorUpdates.at(-1) : undefined
+        const step = (update ?? cursor)?.lastStepIndex
+        marks.push({
+          sessionId: session.id,
+          cursor,
+          update,
+          ...(step !== undefined ? { prefix: prefix(step) } : {}),
+        })
+        pending ||= extracted.pendingTurns > 0
+      }
+
       options.onProgress?.({
         completed: idx + 1,
         total: totalSessions,
@@ -359,6 +405,8 @@ export class OpenCodeHarnessAdapter implements HarnessAdapter {
       })
     }
 
+    // A session-filtered query never represents the complete DB.
+    if (!options.sessionId) await scan?.stage(marks, pending)
     deps.logger.debug('Collected OpenCode turns during sync', {
       harness: this.id,
       scannedSessions,

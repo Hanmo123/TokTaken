@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -9,6 +9,7 @@ import {
   DiskSpoolStore,
   FileCursorStore,
   resolveReporterPaths,
+  sanitizeTurnPayload,
   updateStoredConfig,
   upsertUpstreamConfig,
   type HarnessAdapter,
@@ -319,7 +320,7 @@ test('selective sync cannot claim delivery to every enabled upstream', async (t)
   assert.equal(f.seen.size, 2)
 })
 
-test('all six built-in adapters expose date-filtered watermarks only as partial progress', async (t) => {
+test('all six adapters isolate partial progress, skip verified inputs and recover rolled-back cursors', async (t) => {
   const f = await setup(t)
   const registry = createDefaultHarnessRegistry({ homeDir: f.homeDir })
   const ts = Date.parse(recent)
@@ -494,6 +495,57 @@ test('all six built-in adapters expose date-filtered watermarks only as partial 
     assert.ok(await new FileCursorStore(f.paths.cursorDir, { since }).getSession(id, sessionId), id)
     assert.equal((await f.sync(adapter, { dataDir })).totalTurns, 1, id)
     assert.ok(await f.cursors.getSession(id, sessionId), id)
+    const repeat = await f.sync(adapter, { dataDir })
+    assert.equal(repeat.totalTurns, 0, id)
+    assert.equal(repeat.adapterStats[0]?.scan?.skipped, 1, id)
+    assert.equal(repeat.adapterStats[0]?.scan?.full, 0, id)
+    await f.cursors.resetSessions(id, [(await f.cursors.getSession(id, sessionId))!])
+    const rollback = await f.sync(adapter, { dataDir })
+    assert.equal(rollback.totalTurns, 1, id)
+    assert.equal(rollback.flushSummary?.duplicates, 1, id)
+    assert.equal(rollback.adapterStats[0]?.scan?.skipped, 0, id)
+
+    if (id === 'opencode' || id === 'claude-code') continue // dedicated WAL and anchor tests
+    const [relative, events] = fixtures.get(id)!
+    const more = events.slice(id === 'antigravity-cli' ? 0 : 1).map((row, i) => {
+      const event = row as Record<string, unknown>
+      switch (id) {
+        case 'deepseek-harness':
+          return { ...event, seq: i + 4, time: ts + 100 + i }
+        case 'pi':
+          return { ...event, id: 'extra-' + i }
+        case 'antigravity-cli':
+          return { ...event, step_index: i + 2 }
+        case 'codex':
+          return {
+            ...event,
+            payload: { ...(event.payload as object), turn_id: 'next', response_id: 'extra' },
+          }
+        default:
+          throw new Error(id)
+      }
+    })
+    const appended = more.map((row) => JSON.stringify(row)).join('\n') + '\n'
+    const file = path.join(dataDir, relative)
+    await appendFile(file, id === 'deepseek-harness' ? zlib.zstdCompressSync(appended) : appended)
+    const reference = await adapter.collectTurns!(
+      { dataDir, includeReported: true },
+      { cursorStore: f.cursors, logger }
+    )
+    assert.equal(reference.turns.length, 2, id)
+    const wire: Turn[] = []
+    f.fail((batch) => {
+      wire.push(...batch)
+      return undefined
+    })
+    assert.equal((await f.sync(adapter, { dataDir })).totalTurns, 1, id)
+    assert.deepEqual(wire, reference.turns.slice(1).map(sanitizeTurnPayload), id)
+    assert.equal((await f.sync(adapter, { dataDir })).adapterStats[0]?.scan?.skipped, 1, id)
+    const original = events.map((row) => JSON.stringify(row)).join('\n') + '\n'
+    await writeFile(file, id === 'deepseek-harness' ? zlib.zstdCompressSync(original) : original)
+    wire.length = 0
+    assert.equal((await f.sync(adapter, { dataDir })).totalTurns, 1, id)
+    assert.deepEqual(wire, reference.turns.slice(0, 1).map(sanitizeTurnPayload), id)
   }
 })
 

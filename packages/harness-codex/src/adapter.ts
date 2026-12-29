@@ -439,6 +439,15 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         // On Windows an open rollout may retain an old mtime until its last handle closes.
         if (!this.windows && options.since && fileStat.mtime < options.since) continue
 
+        const scan = await options.scanState?.inspect(filePath)
+        if (scan?.mode === 'skip') {
+          const known = scan.previous?.cursors[0]?.sessionId
+          if (known && !seenSessions.has(known)) {
+            seenSessions.add(known)
+            scannedSessions++
+          }
+          continue
+        }
         const lines = await parseRolloutFile(filePath)
         if (lines.length === 0) continue
 
@@ -460,7 +469,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
 
         const cursor = options.includeReported
           ? null
-          : await deps.cursorStore.getSession(this.id, prelimSessionId)
+          : await (scan?.cursor(prelimSessionId) ??
+              deps.cursorStore.getSession(this.id, prelimSessionId))
 
         const extracted = extractTurnsFromRollout(lines, {
           fallbackSessionId: prelimSessionId,
@@ -485,6 +495,16 @@ export class CodexHarnessAdapter implements HarnessAdapter {
             updatedAt: now.toISOString(),
           })
         }
+        await scan?.stage(
+          [
+            {
+              sessionId: prelimSessionId,
+              cursor,
+              update: extracted.turns.length ? cursorUpdates.at(-1) : undefined,
+            },
+          ],
+          extracted.pendingTurns > 0
+        )
       } finally {
         options.onProgress?.({
           completed: idx + 1,

@@ -296,6 +296,15 @@ export class PiHarnessAdapter implements HarnessAdapter {
         if (!fileStat) continue
         if (options.since && fileStat.mtime < options.since) continue
 
+        const scan = await options.scanState?.inspect(filePath)
+        if (scan?.mode === 'skip') {
+          const known = scan.previous?.cursors[0]?.sessionId
+          if (known && !seenSessions.has(known)) {
+            seenSessions.add(known)
+            scannedSessions++
+          }
+          continue
+        }
         const lines = await parsePiSessionFile(filePath)
         if (lines.length === 0) continue
 
@@ -308,7 +317,7 @@ export class PiHarnessAdapter implements HarnessAdapter {
 
         const cursor = options.includeReported
           ? null
-          : await deps.cursorStore.getSession(this.id, sessionId)
+          : await (scan?.cursor(sessionId) ?? deps.cursorStore.getSession(this.id, sessionId))
 
         const extracted = extractTurnsFromPiSession(lines, {
           fallbackSessionId: sessionId,
@@ -333,6 +342,16 @@ export class PiHarnessAdapter implements HarnessAdapter {
             updatedAt: now.toISOString(),
           })
         }
+        await scan?.stage(
+          [
+            {
+              sessionId,
+              cursor,
+              update: extracted.turns.length ? cursorUpdates.at(-1) : undefined,
+            },
+          ],
+          extracted.pendingTurns > 0
+        )
       } finally {
         options.onProgress?.({
           completed: idx + 1,

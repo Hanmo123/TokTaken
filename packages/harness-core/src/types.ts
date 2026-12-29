@@ -12,6 +12,7 @@ export interface ReporterPaths {
   spoolDir: string
   deadLetterDir: string
   cursorDir: string
+  scanStateDir: string
   realtimeCursorDir: string
   relaySocketPath: string
   logDir: string
@@ -191,6 +192,8 @@ export interface HarnessSyncProgress {
 }
 
 export interface HarnessSyncOptions {
+  /** Provided only for full-history scans. Adapters stage, the sync runner commits. */
+  scanState?: import('./scan-state.js').FileScanState
   since?: Date
   sessionId?: string
   dataDir?: string

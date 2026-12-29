@@ -6,6 +6,8 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import {
   buildWindowsRunner,
+  sqliteFiles,
+  scanDigest,
   evaluatePluginVersionStatus,
   extractPluginVersionFromContent,
   identifyHookRuntime,
@@ -558,18 +560,17 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
       dataDir: string
       conversationId: string
       transcriptPath: string
-      summariesMap: Awaited<ReturnType<typeof readConversationSummariesMetadata>>
+      summariesPath: string
     }
 
     const candidates: DiscoveredConversation[] = []
+    const summaries = new Map<string, ReturnType<typeof readConversationSummariesMetadata>>()
     for (const dataDir of dataDirs) {
       const brainDir = path.join(dataDir, 'brain')
       if (!existsSync(brainDir)) continue
 
-      const [entries, summariesMap] = await Promise.all([
-        readdir(brainDir, { withFileTypes: true }),
-        readConversationSummariesMetadata(path.join(dataDir, 'conversation_summaries.db')),
-      ])
+      const entries = await readdir(brainDir, { withFileTypes: true })
+      const summariesPath = path.join(dataDir, 'conversation_summaries.db')
 
       for (const entry of entries) {
         if (!entry.isDirectory()) continue
@@ -587,7 +588,7 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
         if (!existsSync(transcriptPath)) continue
 
         seenConversations.add(conversationId)
-        candidates.push({ dataDir, conversationId, transcriptPath, summariesMap })
+        candidates.push({ dataDir, conversationId, transcriptPath, summariesPath })
       }
     }
 
@@ -597,7 +598,7 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
     }
 
     for (const [idx, candidate] of candidates.entries()) {
-      const { dataDir, conversationId, transcriptPath, summariesMap } = candidate
+      const { dataDir, conversationId, transcriptPath, summariesPath } = candidate
       try {
         if (options.since) {
           const fileStat = await stat(transcriptPath).catch(() => null)
@@ -607,18 +608,39 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
         }
 
         scannedSessions += 1
+        const dbPath = path.join(dataDir, 'conversations', conversationId + '.db')
+        const scan = await options.scanState?.inspect(
+          transcriptPath,
+          [...sqliteFiles(dbPath), ...sqliteFiles(summariesPath)],
+          'enriched'
+        )
+        if (scan?.mode === 'skip') continue
         const steps = await parseTranscriptFile(transcriptPath)
         if (steps.length === 0) continue
 
-        const dbPath = path.join(dataDir, 'conversations', `${conversationId}.db`)
-        const [sqliteEnrichments, cursor] = await Promise.all([
+        // A summary database is shared by every conversation in a profile.
+        // Query once per observed revision, and only after a cache miss.
+        const summaryKey = summariesPath + ':' + (scan?.dependencyKey(-3) ?? '')
+        if (!summaries.has(summaryKey)) {
+          summaries.set(summaryKey, readConversationSummariesMetadata(summariesPath))
+        }
+        const [sqliteEnrichments, summariesMap] = await Promise.all([
           readConversationStepEnrichments(dbPath),
-          options.includeReported
-            ? Promise.resolve(null)
-            : deps.cursorStore.getSession(this.id, conversationId),
+          summaries.get(summaryKey)!,
         ])
-
         const summaryMeta = summariesMap.get(conversationId)
+        const prefix = (step: number) =>
+          scanDigest(
+            JSON.stringify([summaryMeta, [...sqliteEnrichments].filter(([index]) => index <= step)])
+          )
+        const prior = scan?.previous?.cursors[0]
+        const changed = Boolean(
+          prior?.prefix && prior.step !== null && prefix(prior.step) !== prior.prefix
+        )
+        const cursor = options.includeReported
+          ? null
+          : await (scan?.cursor(conversationId, changed) ??
+              deps.cursorStore.getSession(this.id, conversationId))
         const projectKey = resolveProjectKey(summaryMeta?.workspacePaths)
 
         const extracted = extractTurnsFromSteps(steps, {
@@ -651,6 +673,19 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
             updatedAt: new Date().toISOString(),
           })
         }
+        const update = extracted.turns.length ? cursorUpdates.at(-1) : undefined
+        const step = (update ?? cursor)?.lastStepIndex
+        await scan?.stage(
+          [
+            {
+              sessionId: conversationId,
+              cursor,
+              update,
+              ...(step !== undefined ? { prefix: prefix(step) } : {}),
+            },
+          ],
+          Boolean(extracted.pending)
+        )
       } finally {
         options.onProgress?.({
           completed: idx + 1,
