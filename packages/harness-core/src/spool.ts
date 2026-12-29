@@ -216,6 +216,30 @@ export class DiskSpoolStore {
     return entry
   }
 
+  /** Commit the spool first. An interrupted repair can safely reuse it on the next run. */
+  async commitDeadLetterRepair(
+    entry: SpoolEntry,
+    file: string,
+    original: string,
+    remaining?: SpoolEntry
+  ): Promise<void> {
+    if (!isSafeSpoolId(entry.id) || path.basename(file) !== file || !file.endsWith('.json')) {
+      throw new Error('Invalid spool or dead-letter filename.')
+    }
+    const source = path.join(this.deadLetterDir, file)
+    await mkdir(this.spoolDir, { recursive: true, mode: 0o700 })
+    await this.updateEntry(entry)
+    // A concurrent reporter may have archived a more recent failure under the same name.
+    if ((await readFile(source, 'utf8')) !== original) {
+      throw new Error('The dead-letter file changed during repair. Inspect it again.')
+    }
+    if (remaining) {
+      await this.writeAtomic(source, remaining)
+    } else {
+      await unlink(source)
+    }
+  }
+
   async updateAttempt(entry: SpoolEntry, errorMessage: string): Promise<SpoolEntry> {
     const updated: SpoolEntry = {
       ...entry,
@@ -308,7 +332,11 @@ export class DiskSpoolStore {
   }
 }
 
-function computeTurnHash(payload: TelemetryTurnIngestInput): string {
+export function isSafeSpoolId(id: unknown): id is string {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,180}$/.test(id)
+}
+
+export function computeTurnHash(payload: TelemetryTurnIngestInput): string {
   return crypto
     .createHash('sha256')
     .update(`${payload.harness}:${payload.sessionId}:${payload.turnId}`)

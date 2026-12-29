@@ -21,6 +21,7 @@ import {
 } from '@toktaken/harness-core'
 import type { OpenBrowserFn } from './browser.js'
 import {
+  executeDeadLetterRepair,
   executeSpoolFlush,
   renderConfigShow,
   renderDoctorReport,
@@ -250,7 +251,36 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         return await handleFlush(rest, paths, env, writeOut, ui, options.fetchImpl)
       case 'relay':
         return await handleRelay(rest, paths, env, writeOut, writeErr, ui, options.fetchImpl)
-      case 'doctor':
+      case 'doctor': {
+        const usage = 'Usage: toktaken doctor [--repair [--upstream <name>]]\n'
+        if (rest.includes('--help') || rest.includes('-h')) {
+          writeOut(usage)
+          return 0
+        }
+        if (rest.length) {
+          const { flags, positionals } = parseSimpleFlags(rest)
+          const upstream =
+            typeof flags.upstream === 'string' ? normalizeUpstreamName(flags.upstream) : null
+          // Reject misspelled or incomplete filters instead of repairing every target.
+          const keys = Object.keys(flags)
+          if (
+            flags.repair !== true ||
+            positionals.length ||
+            keys.some((key) => key !== 'repair' && key !== 'upstream') ||
+            (flags.upstream !== undefined && !upstream) ||
+            rest.filter((arg) => arg.startsWith('--')).length !== keys.length
+          ) {
+            writeErr(usage)
+            return 1
+          }
+          return await executeDeadLetterRepair({
+            paths,
+            env,
+            writeOut,
+            ui,
+            ...(upstream ? { upstream } : {}),
+          })
+        }
         await renderDoctorReport({
           registry,
           paths,
@@ -260,6 +290,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         })
         return 0
+      }
       default:
         writeErr(
           `${ui.statusLine('error', `Unknown command: "${command}"`)}\n\n${formatHelpText(registry, ui)}`
@@ -1196,7 +1227,7 @@ export function formatHelpText(
     ['sync <harness|all> [opts]', 'Scan & report historical turns (--include-reported, --since 24h, --dry-run)'],
     ['flush [options]', 'Upload pending spooled turns (--quiet, --max <n>, --upstream <name>)'],
     ['relay [status|serve|stop]', 'Inspect or control the local multiplexed WebSocket relay'],
-    ['doctor', 'Run full local diagnostics across all upstreams and harnesses'],
+    ['doctor [--repair]', 'Run read-only diagnostics or re-queue safe dead letters (--upstream <name>)'],
     ['list', 'List all registered harness adapters'],
   ]
 

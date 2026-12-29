@@ -1,6 +1,7 @@
 export * from './client.js'
 export * from './config.js'
 export * from './cursor-store.js'
+export * from './dead-letter.js'
 export * from './device-auth.js'
 export * from './logger.js'
 export * from './normalizer.js'
