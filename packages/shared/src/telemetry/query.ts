@@ -267,7 +267,7 @@ export interface OrganizationAnalyticsQueryParams {
   requestType?: TelemetryRequestType
 }
 
-export interface OrganizationAnalyticsSummary extends PersonalAnalyticsSummary {
+export interface OrganizationAnalyticsSummary extends Omit<PersonalAnalyticsSummary, 'activeProjectCount'> {
   memberCount: number
   activeMemberCount: number
 }
@@ -349,10 +349,10 @@ export interface OverviewTodayMetrics extends OverviewTokenBreakdown {
   requestCount: number
   errorCount: number
   avgTurnDurationMs: number | null
-  activeProjectCount: number
 }
 
 export interface PersonalOverviewTodayMetrics extends OverviewTodayMetrics {
+  activeProjectCount: number
   activeDeviceCount: number
 }
 
@@ -512,13 +512,10 @@ export interface OverviewRealtimeRankingItem {
   maxCostUsd: number
 }
 
-export interface OverviewRealtimeRankings {
-  /** Personal view only (omitted in Organization view to protect member device privacy) */
-  devices?: OverviewRealtimeRankingItem[]
-  /** Organization view only */
-  members?: OverviewRealtimeRankingItem[]
-  projects: OverviewRealtimeRankingItem[]
-}
+/** Project and device identity is private to the personal dashboard. */
+export type OverviewRealtimeRankings =
+  | { devices: OverviewRealtimeRankingItem[]; projects: OverviewRealtimeRankingItem[]; members?: never }
+  | { members: OverviewRealtimeRankingItem[]; devices?: never; projects?: never }
 
 export interface OverviewRealtimeResponse {
   generatedAt: string

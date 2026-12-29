@@ -6,6 +6,7 @@ import { queryKeys } from '~/lib/query-keys'
 import {
   matchesRealtimeTarget,
   normalizeRealtimeTarget,
+  organizationRealtimeView,
   toRealtimeTargetKey,
 } from '~/lib/realtime-ws'
 import { getRealtimeTelemetryWsManager } from '~/services/realtime-ws.service'
@@ -82,7 +83,7 @@ export function useRealtimeWsSubscription(target: MaybeRefOrGetter<RealtimeWsTar
       } else if (typeof msg.organizationId === 'number') {
         queryClient.setQueryData(
           queryKeys.analytics.organizationRealtime(msg.organizationId),
-          msg.data
+          organizationRealtimeView(msg.data)
         )
       }
     })

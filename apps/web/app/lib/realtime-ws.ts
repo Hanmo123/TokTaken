@@ -1,4 +1,5 @@
 import type {
+  OverviewRealtimeResponse,
   TelemetryRealtimeWsClientMessage,
   TelemetryRealtimeWsServerMessage,
 } from '@toktaken/shared'
@@ -17,6 +18,11 @@ export type RealtimeWsSnapshotMessage = Extract<
 
 export type RealtimeSnapshotListener = (message: RealtimeWsSnapshotMessage) => void
 export type RealtimeStatusListener = (state: RealtimeWsConnectionState) => void
+
+/** Discard personal dimensions from older organization servers during rollout. */
+export function organizationRealtimeView(data: OverviewRealtimeResponse): OverviewRealtimeResponse {
+  return { ...data, rankings: { members: data.rankings.members ?? [] } }
+}
 
 export function resolveRealtimeWsUrl(apiBaseUrl: string): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3333'

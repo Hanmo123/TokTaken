@@ -18,7 +18,7 @@
 
 ## 2. 极简请求级协议与字段裁剪
 
-近 30 分钟实时看板（`OverviewRealtimeCard`）仅消费 `1m` 分桶 Token 总量、预估 USD 金额以及按设备 / 成员 / 项目的每分钟最新值、中位数、最大值与活跃分钟数。
+近 30 分钟实时看板（`OverviewRealtimeCard`）仅消费 `1m` 分桶 Token 总量、预估 USD 金额以及按个人设备、个人项目或组织成员的每分钟最新值、中位数、最大值与活跃分钟数。
 
 ### 2.1 保留与裁剪原则
 
@@ -59,6 +59,7 @@
 2. **看板推送通道 `wss://<host>/api/v1/ws/realtime`**：
    - `Upgrade` 握手复用浏览器 `web` Session Cookie 鉴权。
    - 单条连接支持 `{ type: 'subscribe' | 'unsubscribe', scope: 'personal' | 'organization', organizationId? }` 动态切换工作区，无需重新握手。
+   - 项目仅本人可见。个人看板按登录用户聚合 `rankings.devices` 和 `rankings.projects`。组织看板仅聚合 `rankings.members`，所有者、管理员和成员均无例外。HTTP、WebSocket 及重连响应均省略 `devices` 和 `projects`，也不返回查看者自己的项目。客户端不能通过筛选或分组参数改变这个范围。
    - 当 `RealtimeTelemetryStoreContract` 中某 `ownerUserId` 数据变更时，网关按 200ms 防抖向订阅了该用户个人视图或所属组织视图的连接推送最新 `OverviewRealtimeResponse` 快照。
 
 ---

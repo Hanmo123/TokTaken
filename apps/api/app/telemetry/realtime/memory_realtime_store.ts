@@ -399,7 +399,8 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
 
     const byMinute = new Map<number, MinuteTotalsAccumulator>()
     const byPrimaryEntity = new Map<string, Map<number, EntityMinuteAccumulator>>()
-    const byProject = new Map<string, Map<number, EntityMinuteAccumulator>>()
+    const byProject =
+      scope.mode === 'personal' ? new Map<string, Map<number, EntityMinuteAccumulator>>() : null
 
     let sumTotalTokens = 0
     let sumCostNanoUsd = 0
@@ -428,13 +429,15 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
         entry.costNanoUsd
       )
 
-      accumulateEntityMinute(
-        byProject,
-        entry.projectKey,
-        entry.minuteBucketMs,
-        entry.totalTokens,
-        entry.costNanoUsd
-      )
+      if (byProject) {
+        accumulateEntityMinute(
+          byProject,
+          entry.projectKey,
+          entry.minuteBucketMs,
+          entry.totalTokens,
+          entry.costNanoUsd
+        )
+      }
     }
 
     const points: OverviewRealtimeMinutePoint[] = []
@@ -450,17 +453,14 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
       })
     }
 
-    const projects = buildEntityRankings(byProject, formatProjectRankingLabel)
-
     const rankings =
       scope.mode === 'personal'
         ? {
             devices: buildEntityRankings(byPrimaryEntity, scope.resolveDeviceLabel),
-            projects,
+            projects: buildEntityRankings(byProject!, formatProjectRankingLabel),
           }
         : {
             members: buildEntityRankings(byPrimaryEntity, scope.resolveMemberLabel),
-            projects,
           }
 
     return {

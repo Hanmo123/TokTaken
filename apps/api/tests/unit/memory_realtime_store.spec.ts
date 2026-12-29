@@ -531,7 +531,20 @@ test.group('MemoryRealtimeTelemetryStore', () => {
     assert.closeTo(orgSnap.rankings.members![0]!.medianCostUsd, 0.63, 1e-4)
 
     // Blank projectKey normalized to 'unassigned' ('未归类项目')
-    const unassignedProj = orgSnap.rankings.projects.find((p) => p.key === 'unassigned')
+    assert.deepEqual(Object.keys(orgSnap.rankings), ['members'])
+    assert.notInclude(JSON.stringify(orgSnap), 'agent-gateway')
+    assert.equal(
+      orgSnap.points.reduce((sum, point) => sum + point.totalTokens, 0),
+      450_000
+    )
+    const alice = store.buildPersonalSnapshot(1, [], nowMs)
+    const bob = store.buildPersonalSnapshot(2, [], nowMs)
+    assert.notInclude(JSON.stringify(alice), 'agent-gateway')
+    assert.deepEqual(
+      bob.rankings.projects?.map((p) => p.key),
+      ['agent-gateway']
+    )
+    const unassignedProj = alice.rankings.projects?.find((p) => p.key === 'unassigned')
     assert.isDefined(unassignedProj)
     assert.equal(unassignedProj!.label, '未归类项目')
     assert.equal(unassignedProj!.latestTokens, 200_000)

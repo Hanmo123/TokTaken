@@ -497,7 +497,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     assert.equal(personal.totals.requestCount, 2)
     assert.equal(personal.totals.turnCount, 0)
     assert.closeTo(personal.totals.estimatedCostUsd, 0.8, 1e-4)
-    assert.equal(personal.rankings.projects[0]?.key, 'toktaken-realtime')
+    assert.equal(personal.rankings.projects?.[0]?.key, 'toktaken-realtime')
     assert.equal(personal.rankings.devices?.[0]?.label, 'Owner Realtime Mac')
 
     // 4. Persist a finalized turn and simulate server restart (`realtimeStore.clear()`):
@@ -536,7 +536,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     assert.equal(hydrated.totals.totalTokens, 60_000)
     assert.equal(hydrated.totals.requestCount, 1)
     assert.closeTo(hydrated.totals.estimatedCostUsd, 0.3, 1e-4)
-    assert.equal(hydrated.rankings.projects[0]?.key, 'hydrated-project')
+    assert.equal(hydrated.rankings.projects?.[0]?.key, 'hydrated-project')
   })
 
   test('WS /api/v1/ws/ingest enforces 401 auth, handles realtime + turns + ping, and closes with 4001 on device revocation', async ({
@@ -840,7 +840,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       if (pushedPersonal.type === 'snapshot') {
         assert.equal(pushedPersonal.data.totals.requestCount, 1)
         assert.closeTo(pushedPersonal.data.totals.estimatedCostUsd, 0.3, 1e-4)
-        assert.equal(pushedPersonal.data.rankings.projects[0]?.key, 'live-stream-ui')
+        assert.equal(pushedPersonal.data.rankings.projects?.[0]?.key, 'live-stream-ui')
       }
 
       // 5. Dynamic organization subscribe over the SAME dashboard connection
@@ -920,6 +920,109 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         ownerSession.cleanup(),
         outsiderSession.cleanup(),
       ])
+    }
+  })
+  test('personal projects stay private across HTTP and legacy dashboard sockets for every role', async ({
+    assert,
+    client,
+  }) => {
+    const secrets = ['secret-owner-' + suffix, 'secret-member-' + suffix]
+    const admin = await OrganizationMember.create({
+      organizationId: orgId,
+      userId: outsider.id,
+      role: 'admin',
+    })
+    const users = [owner, member, outsider]
+    const sessions = await Promise.all(users.map(createWebSessionCookie))
+    const url = (await resolveWsBaseUrl()) + REALTIME_WS_DASHBOARD_PATH
+    const sockets: WsMessageQueue<TelemetryRealtimeWsServerMessage>[] = []
+    const pulse = async (index: number, outputTokens: number) => {
+      const res = await client
+        .post(REALTIME_HTTP_INGEST_PATH)
+        .header('X-TokTaken-Device-Key', [ownerDeviceKey, memberDeviceKey][index]!)
+        .json({
+          projectKey: secrets[index],
+          requests: [
+            { requestId: 'private-' + index, model: 'gpt-5.2', inputTokens: 100, outputTokens },
+          ],
+        })
+      res.assertStatus(204)
+    }
+    const verifyOrg = (raw: string, data: OverviewRealtimeResponse, total: number) => {
+      assert.deepEqual(Object.keys(data.rankings), ['members'])
+      assert.lengthOf(data.rankings.members!, 2)
+      assert.equal(data.totals.totalTokens, total)
+      for (const value of [...secrets, '"projects"', '"devices"', ownerDeviceId, memberDeviceId]) {
+        assert.notInclude(raw, value)
+      }
+    }
+    const subscribe = {
+      type: 'subscribe',
+      scope: 'organization',
+      organizationId: orgId,
+      groupBy: 'projectKey',
+      dimension: 'project',
+      includeProjects: true,
+    }
+    const receiveOrg = async (
+      socket: WsMessageQueue<TelemetryRealtimeWsServerMessage>,
+      total: number
+    ) => {
+      const msg = await socket.next(
+        (frame) =>
+          frame.type === 'snapshot' &&
+          frame.scope === 'organization' &&
+          frame.data.totals.totalTokens === total
+      )
+      if (msg.type !== 'snapshot') throw new Error('Expected organization snapshot')
+      verifyOrg(JSON.stringify(msg), msg.data, total)
+    }
+    try {
+      await pulse(0, 1)
+      await pulse(1, 2)
+      for (const [index, user] of users.entries()) {
+        const socket = await connectWs<TelemetryRealtimeWsServerMessage>(url, {
+          Cookie: sessions[index]!.cookieHeader,
+        })
+        sockets.push(socket)
+        const res = await client
+          .get('/api/v1/analytics/realtime/organizations/' + orgId)
+          .qs({ groupBy: 'projectKey', projectKey: secrets[0], includeProjects: true })
+          .loginAs(user)
+        res.assertStatus(200)
+        verifyOrg(res.text(), unwrapData(res.body()), 203)
+        socket.ws.send(JSON.stringify(subscribe))
+        await receiveOrg(socket, 203)
+        const personal = await client.get('/api/v1/analytics/realtime/personal').loginAs(user)
+        personal.assertStatus(200)
+        socket.ws.send(JSON.stringify({ type: 'subscribe', scope: 'personal' }))
+        const msg = await socket.next(
+          (frame) => frame.type === 'snapshot' && frame.scope === 'personal'
+        )
+        if (msg.type !== 'snapshot') throw new Error('Expected personal snapshot')
+        for (const data of [unwrapData<OverviewRealtimeResponse>(personal.body()), msg.data]) {
+          assert.deepEqual(
+            data.rankings.projects?.map((p) => p.key),
+            secrets.slice(index, index + 1)
+          )
+          assert.notInclude(JSON.stringify(data), secrets[index === 0 ? 1 : 0]!)
+        }
+      }
+      await pulse(1, 3)
+      await Promise.all(sockets.map((socket) => receiveOrg(socket, 204)))
+      for (const [index, socket] of sockets.entries()) {
+        await socket.close()
+        const fresh = await connectWs<TelemetryRealtimeWsServerMessage>(url, {
+          Cookie: sessions[index]!.cookieHeader,
+        })
+        sockets[index] = fresh
+        fresh.ws.send(JSON.stringify(subscribe))
+        await receiveOrg(fresh, 204)
+      }
+    } finally {
+      await Promise.all(sockets.map((socket) => socket.close()))
+      await Promise.all(sessions.map((session) => session.cleanup()))
+      await admin.delete()
     }
   })
 })

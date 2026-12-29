@@ -8,7 +8,6 @@ import type { RealtimeMetric } from '~/lib/overview-charts'
 import { computed, ref, watch } from 'vue'
 import {
   buildRealtimeRankingRows,
-  REALTIME_DIMENSION_OPTIONS_ORG,
   REALTIME_DIMENSION_OPTIONS_PERSONAL,
   REALTIME_STAT_OPTIONS,
 } from '~/lib/overview-charts'
@@ -19,26 +18,16 @@ const props = defineProps<{
   scope: 'personal' | 'organization'
 }>()
 
-const dimension = ref<OverviewRealtimeRankingDimension>(
-  props.scope === 'organization' ? 'member' : 'device'
+const personalDimension = ref<OverviewRealtimeRankingDimension>('device')
+const dimension = computed(() =>
+  props.scope === 'organization' ? 'member' : personalDimension.value
 )
 const stat = ref<OverviewRealtimeRankingStat>('latest')
 
 watch(
   () => props.scope,
-  (scope) => {
-    if (scope === 'organization' && dimension.value === 'device') {
-      dimension.value = 'member'
-    } else if (scope === 'personal' && dimension.value === 'member') {
-      dimension.value = 'device'
-    }
-  }
-)
-
-const dimensionOptions = computed(() =>
-  props.scope === 'organization'
-    ? REALTIME_DIMENSION_OPTIONS_ORG
-    : REALTIME_DIMENSION_OPTIONS_PERSONAL
+  () => { personalDimension.value = 'device' },
+  { flush: 'sync' }
 )
 
 const rows = computed(() =>
@@ -57,10 +46,14 @@ const emptyText = computed(() => {
     <div
       class="flex items-center justify-between gap-2 border-b border-(--md-sys-color-outline-variant) pb-1.5"
     >
+      <span v-if="scope === 'organization'" class="text-xs font-medium text-muted-foreground">
+        按成员
+      </span>
       <MenuSelect
-        v-model="dimension"
+        v-else
+        v-model="personalDimension"
         label="排行维度"
-        :options="dimensionOptions"
+        :options="REALTIME_DIMENSION_OPTIONS_PERSONAL"
         align="start"
         trigger-variant="header"
       />

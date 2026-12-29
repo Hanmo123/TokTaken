@@ -1,8 +1,9 @@
 import type { MaybeRefOrGetter } from 'vue'
-import { keepPreviousData, useQuery } from '@tanstack/vue-query'
+import { useQuery } from '@tanstack/vue-query'
 import { computed, toValue } from 'vue'
 import { useRealtimeWsSubscription } from '~/composables/shared/useRealtimeWsSubscription'
 import { queryKeys } from '~/lib/query-keys'
+import { organizationRealtimeView } from '~/lib/realtime-ws'
 import { analyticsService } from '~/services/analytics.service'
 
 const HTTP_FALLBACK_REFETCH_INTERVAL_MS = 30_000
@@ -31,10 +32,9 @@ export function useOrganizationRealtimeQuery(
       if (id === null) {
         throw new Error('Invalid organizationId')
       }
-      return analyticsService.fetchOrganizationRealtime(id)
+      return analyticsService.fetchOrganizationRealtime(id).then(organizationRealtimeView)
     },
     enabled: shouldEnableHttp,
-    placeholderData: keepPreviousData,
     staleTime: 10_000,
     refetchInterval: computed(() =>
       shouldEnableHttp.value ? HTTP_FALLBACK_REFETCH_INTERVAL_MS : false

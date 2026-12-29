@@ -155,6 +155,7 @@ export default class TelemetryAnalyticsService {
       yesterdayRange,
       today: {
         ...todayBase,
+        activeProjectCount: todaySummary.activeProjectCount ?? 0,
         activeDeviceCount: todaySummary.activeDeviceCount ?? 0,
       },
       yesterdaySameTime,
@@ -802,8 +803,10 @@ export default class TelemetryAnalyticsService {
 
     const activeMemberCount = memberItems.filter((member) => member.totalTokens > 0).length
 
+    const organizationSummary = { ...rawSummary }
+    delete organizationSummary.activeProjectCount
     const summary: OrganizationAnalyticsSummary = {
-      ...rawSummary,
+      ...organizationSummary,
       avgTurnDurationMs: rawSummary.avgTurnDurationMs ?? null,
       cacheHitRate: computeClampedRate(
         rawSummary.cacheReadTokens,
@@ -865,7 +868,6 @@ export default class TelemetryAnalyticsService {
       requestCount: number
       errorCount: number
       avgTurnDurationMs: number | null
-      activeProjectCount: number
     }
     yesterdaySameTime: OverviewYesterdaySameTimeMetrics
     comparison: OverviewComparisonDeltas
@@ -887,7 +889,6 @@ export default class TelemetryAnalyticsService {
       requestCount: todaySummary.requestCount,
       errorCount: todaySummary.errorCount,
       avgTurnDurationMs: todaySummary.avgTurnDurationMs ?? null,
-      activeProjectCount: todaySummary.activeProjectCount ?? 0,
     }
 
     const yesterdaySameTime: OverviewYesterdaySameTimeMetrics = {
