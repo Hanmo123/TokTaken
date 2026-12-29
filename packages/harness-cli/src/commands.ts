@@ -1,13 +1,16 @@
 import { existsSync } from 'node:fs'
-import { readdir, readFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import {
   createReporterLogger,
   DiskSpoolStore,
+  inspectDeadLetters,
   loadReporterConfig,
   maskDeviceKey,
   RelayClient,
+  repairDeadLetters,
   TelemetryReporter,
   TokTakenIngestClient,
+  type DeadLetterReport,
   type FlushSummary,
   type HarnessRegistry,
   type RelayPingResponse,
@@ -385,7 +388,7 @@ export async function renderDoctorReport(options: {
       ),
       spool.count(),
       spool.countPendingByUpstream(upstreamNames),
-      countJsonFiles(paths.deadLetterDir),
+      inspectDeadLetters({ paths, upstreams: config.upstreams }),
       collectHarnessStatuses(registry),
       relayClient.ping(),
     ])
@@ -437,7 +440,7 @@ export async function renderDoctorReport(options: {
 
   rows.push({
     key: 'Spool queue',
-    value: `${pendingSpool} pending, ${deadLetters} dead-letter`,
+    value: `${pendingSpool} pending, ${deadLetters.totalFiles} dead-letter`,
     spacerBefore: true,
   })
   rows.push({
@@ -462,6 +465,12 @@ export async function renderDoctorReport(options: {
         `${ui.railLine(`  ${stateBadge} ${ui.bold(upstream.name.padEnd(12))} ${upstream.apiUrl} · ${healthText} · key=${keyText} · pending=${pending}`)}\n`
       )
     }
+  }
+
+  writeOut(`${ui.railLine()}\n${ui.section('Dead-letter diagnostics')}\n`)
+  renderDeadLetters(deadLetters, writeOut, ui)
+  if (deadLetters.repairable) {
+    writeOut(`${ui.railLine('Run `toktaken doctor --repair` to re-queue repairable records.')}\n`)
   }
 
   const outdatedStatuses = getOutdatedHarnessStatuses(statuses)
@@ -521,6 +530,53 @@ export async function renderDoctorReport(options: {
   if (!embedded) {
     writeOut(`${ui.footer()}\n`)
   }
+}
+
+function renderDeadLetters(
+  report: DeadLetterReport,
+  writeOut: (s: string) => void,
+  ui: CliUi
+): void {
+  const line = (text: string) => writeOut(`${ui.railLine(text)}\n`)
+  line(`${report.totalFiles} files · ${report.repairable} repairable · ${report.unrepairable} unrepairable`)
+  const counts = new Map<string, number>()
+  for (const item of report.items) {
+    for (const category of item.categories) counts.set(category, (counts.get(category) ?? 0) + 1)
+  }
+  if (counts.size) line([...counts].map(([name, count]) => `${name}=${count}`).join(' · '))
+
+  // Filenames and recorded server errors may contain terminal control characters.
+  const plain = (value: string) => value.replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+  for (const item of report.items) {
+    const target = item.targets.join(', ') || 'unknown'
+    line(`${item.status.toUpperCase()} ${plain(item.file)} · target=${plain(target)}`)
+    if (item.categories.length) line('  ' + item.categories.join(', '))
+    if (item.failureReason) line(`  ${plain(item.failureReason.slice(0, 500))}`)
+    if (item.explanation) line(`  ${plain(item.explanation)}`)
+  }
+}
+
+/** Offline recovery has no health checks, relay interactions, or delivery side effects. */
+export async function executeDeadLetterRepair(options: {
+  paths: ReporterPaths
+  env: NodeJS.ProcessEnv
+  writeOut: (s: string) => void
+  ui: CliUi
+  upstream?: string
+}): Promise<number> {
+  const { paths, env, writeOut, ui, upstream } = options
+  const { upstreams } = await loadReporterConfig({ paths, env })
+  const report = await repairDeadLetters({ paths, upstreams, ...(upstream ? { upstream } : {}) })
+  writeOut(`\n${ui.banner('Dead-letter repair')}\n${ui.railLine()}\n`)
+  if (upstream) writeOut(`${ui.railLine(`Selected upstream ${upstream}`)}\n`)
+  renderDeadLetters(report, writeOut, ui)
+  const summary = `${report.repaired} repaired · ${report.skipped} skipped · ${report.unrepairable} unrepairable · ${report.failed} failed`
+  writeOut(`${ui.railLine()}\n${ui.railLine(summary)}\n`)
+  if (report.repaired) {
+    writeOut(`${ui.railLine('Run `toktaken flush` to deliver the recovered backlog.')}\n`)
+  }
+  writeOut(`${ui.footer()}\n`)
+  return report.failed ? 1 : 0
 }
 
 export async function executeSpoolFlush(options: {
@@ -659,13 +715,4 @@ export async function stopRelayIfNoPluginsInstalled(options: {
   )
   if (statuses.some((status) => status.installed)) return false
   return new RelayClient({ socketPath: options.paths.relaySocketPath }).stop()
-}
-
-async function countJsonFiles(dirPath: string): Promise<number> {
-  try {
-    const entries = await readdir(dirPath)
-    return entries.filter((name) => name.endsWith('.json')).length
-  } catch {
-    return 0
-  }
 }
