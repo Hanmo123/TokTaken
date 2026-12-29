@@ -1,5 +1,6 @@
 import os from 'node:os'
 import { emitKeypressEvents, type Key } from 'node:readline'
+import { CodexHarnessAdapter } from '@toktaken/harness-codex'
 import {
   DEFAULT_API_URL,
   DeviceAuthHttpError,
@@ -16,6 +17,7 @@ import {
   type ReporterPaths,
 } from '@toktaken/harness-core'
 import { tryOpenBrowser, type OpenBrowserFn } from './browser.js'
+import { reviewCodexHooks } from './codex-approval.js'
 import {
   collectHarnessStatuses,
   formatPluginVersionTransition,
@@ -358,7 +360,7 @@ export async function runHarnessConfigurationStep(
   if (outdatedStatuses.length > 0) {
     writeOut(
       `${ui.railLine()}\n${renderOutdatedPluginsCallout(outdatedStatuses, ui, {
-        actionHint: '已默认勾选已启用的 Harness，直接按 Enter 确认即可更新至当前 CLI 版本。',
+        actionHint: '已默认勾选已安装的 Harness，直接按 Enter 确认即可更新至当前 CLI 版本。',
       })}`
     )
   }
@@ -375,7 +377,7 @@ export async function runHarnessConfigurationStep(
         installed && status?.pluginUpdateAvailable
           ? `⚠ 需更新 (${formatPluginVersionTransition(status, 'zh')})`
           : installed
-            ? `● 已启用${status?.installedPluginVersion ? ` (v${status.installedPluginVersion})` : ''}`
+            ? `● 已安装${status?.installedPluginVersion ? ` (v${status.installedPluginVersion})` : ''}`
             : detected
               ? '• 检测到程序或会话数据'
               : status?.configDirOnly
@@ -417,7 +419,7 @@ export async function runHarnessConfigurationStep(
         writeOut(`${ui.statusLine('warn', warning, 4)}\n`)
       }
       const hint = getHarnessActivationHint(adapter.id, 'zh')
-      if (hint) {
+      if (hint && !(adapter instanceof CodexHarnessAdapter)) {
         activationHints.push({ displayName: adapter.displayName, hint })
       }
     } else if (wasInstalled) {
@@ -453,7 +455,7 @@ export async function runHarnessConfigurationStep(
     writeOut(
       `${ui.statusLine(
         'success',
-        `配置完成：已启用${installedCount}个 Harness${removedCount > 0 ? `，已移除${removedCount}个` : ''}。`
+        `配置完成：已安装${installedCount}个 Harness${removedCount > 0 ? `，已移除${removedCount}个` : ''}。`
       )}\n`
     )
   }
@@ -474,7 +476,7 @@ export async function runHarnessConfigurationStep(
         {
           value: 'all',
           label: '全部上报',
-          hint: `同步所有已启用 Harness 的历史会话${!hadPreviouslyInstalled ? '（首次接入推荐）' : ''}`,
+          hint: `同步所有已选 Harness 的历史会话${!hadPreviouslyInstalled ? '（首次接入推荐）' : ''}`,
         },
         {
           value: 'partial',
@@ -484,7 +486,7 @@ export async function runHarnessConfigurationStep(
         {
           value: 'none',
           label: '完全不上报',
-          hint: `跳过历史数据，仅上报后续新会话${hadPreviouslyInstalled ? '（默认）' : ''}`,
+          hint: `跳过历史数据同步${hadPreviouslyInstalled ? '（默认）' : ''}`,
         },
       ],
     })
@@ -492,9 +494,7 @@ export async function runHarnessConfigurationStep(
     const includeReported = Boolean(options.didAuthorizeNewCredentials)
 
     if (syncChoice === 'none') {
-      writeOut(
-        `${ui.statusLine('info', '已跳过历史数据同步，后续新会话将自动实时上报。', 2)}\n`
-      )
+      writeOut(`${ui.statusLine('info', '已跳过历史数据同步。', 2)}\n`)
     } else if (syncChoice === 'all') {
       const syncResult = await runHistoricalSync({
         adapters: selectedAdaptersWithSync,
@@ -524,7 +524,7 @@ export async function runHarnessConfigurationStep(
           return {
             value: adapter.id,
             label: `${adapter.displayName} (${adapter.id})`,
-            hint: isEnabledNow ? '● 已启用' : '• 本机可用',
+            hint: isEnabledNow ? '● 已选择' : '• 本机可用',
             checked: isEnabledNow,
           }
         }),
@@ -552,6 +552,11 @@ export async function runHarnessConfigurationStep(
         writePostSyncSummary(syncResult, writeOut, ui)
       }
     }
+  }
+
+  const codex = registry.get('codex')
+  if (codex instanceof CodexHarnessAdapter && selectedSet.has(codex.id)) {
+    await reviewCodexHooks(codex, cliEntryPath, prompts, writeOut, ui)
   }
 
   if (!options.suppressFooterHint) {
@@ -917,9 +922,7 @@ function writePostSyncSummary(
   ui: CliUi
 ): void {
   if (result.totalTurns === 0) {
-    writeOut(
-      `${ui.statusLine('info', '未发现需要同步的本机历史会话数据，后续新会话将自动实时上报。', 2)}\n`
-    )
+    writeOut(`${ui.statusLine('info', '未发现需要同步的本机历史会话数据。', 2)}\n`)
     return
   }
 

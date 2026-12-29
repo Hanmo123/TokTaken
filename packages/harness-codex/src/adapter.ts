@@ -103,7 +103,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
 
   private readonly windows: boolean
   private readonly codexHome: string
-  private readonly binaryName: string | null
+  readonly binaryName: string | null
   private cachedVersion: string | undefined
 
   constructor(options: CodexAdapterOptions = {}) {
@@ -130,6 +130,24 @@ export class CodexHarnessAdapter implements HarnessAdapter {
 
   getDefaultSessionsDir(): string {
     return path.join(this.codexHome, 'sessions')
+  }
+
+  getHookEntries(nodePath: string, targetDir?: string) {
+    const runnerPath = this.getRunnerPath(targetDir)
+    return CODEX_HOOK_EVENTS.map((event) => ({
+      event,
+      command: this.windows
+        ? windowsHookCommand(nodePath, runnerPath, event)
+        : `${shellQuote(runnerPath)} ${event}`,
+      timeoutSeconds: event === 'SessionEnd' ? 3 : HOOK_TIMEOUT_SECONDS,
+    }))
+  }
+
+  buildRunner(options: HarnessInstallOptions): string {
+    const version = resolvePluginVersion(options.pluginVersion, ADAPTER_PLUGIN_VERSION)
+    return this.windows
+      ? buildWindowsRunner(options.cliEntryPath, version, this.id)
+      : buildCodexRunnerScript(options.nodePath, options.cliEntryPath, this.id, version)
   }
 
   async getStatus(options?: HarnessStatusOptions): Promise<HarnessStatusInfo> {
@@ -215,33 +233,16 @@ export class CodexHarnessAdapter implements HarnessAdapter {
   async install(options: HarnessInstallOptions): Promise<HarnessInstallResult> {
     const hooksPath = this.getHooksConfigPath(options.targetDir)
     const runnerPath = this.getRunnerPath(options.targetDir)
-    const pluginVersion = resolvePluginVersion(options.pluginVersion, ADAPTER_PLUGIN_VERSION)
-
     // Read existing hooks.json first so invalid JSON aborts before writing anything.
     const { config } = await readHooksConfigFile(hooksPath)
 
     await mkdir(path.dirname(runnerPath), { recursive: true, mode: 0o755 })
-    await writeFile(
-      runnerPath,
-      this.windows
-        ? buildWindowsRunner(options.cliEntryPath, pluginVersion, this.id)
-        : buildCodexRunnerScript(options.nodePath, options.cliEntryPath, this.id, pluginVersion),
-      {
-        encoding: 'utf8',
-        mode: 0o755,
-      }
-    )
+    await writeFile(runnerPath, this.buildRunner(options), { encoding: 'utf8', mode: 0o755 })
     if (!this.windows) await chmod(runnerPath, 0o755)
 
     const merged = mergeTokTakenCodexHooks(
       config,
-      CODEX_HOOK_EVENTS.map((event) => ({
-        event,
-        command: this.windows
-          ? windowsHookCommand(options.nodePath, runnerPath, event)
-          : `${shellQuote(runnerPath)} ${event}`,
-        timeoutSeconds: event === 'SessionEnd' ? 3 : HOOK_TIMEOUT_SECONDS,
-      }))
+      this.getHookEntries(options.nodePath, options.targetDir)
     )
     if (merged.changed) {
       await writeHooksConfigFile(hooksPath, merged.config)

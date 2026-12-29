@@ -87,17 +87,25 @@
 
 OpenCode V2 从 `plugins/` 自动发现插件。升级时会从 `opencode.json` 清除旧的单文件注册项。重启 OpenCode 或执行 `opencode reload` 后生效。`session.step.started` 提供模型，结束或失败事件提供用量。实时请求和 SQLite 历史同步均以会话 ID 和助手消息 ID 组成请求 ID。
 
-### 4.4 Windows 钩子
+### 4.4 Codex 自动上报与钩子授权
+
+每台设备都需要单独批准 [Codex 钩子](https://developers.openai.com/codex/hooks/)。如果 `toktaken sync all` 能补报历史会话，新对话却没有用量，请在该设备运行 `toktaken doctor`。历史同步直接读取本地会话，成功同步不能证明钩子已生效。
+
+1. 运行 `toktaken setup`，保留已有凭证并勾选 Codex。完成或跳过历史同步后，核对 `Stop`、`SubagentStop`、`SessionEnd` 和 `PostToolUse` 对应的实际命令。按 Y 一次批准待审核的 TokTaken 命令，直接回车默认拒绝。向导会回读授权状态，已批准的命令无需重复确认，已禁用的命令保持禁用。
+2. 如果本机没有支持查询和写入钩子状态的 Codex CLI、核对失败或选择了拒绝，请在 Codex CLI 的 `/hooks` 或桌面端「设置 → Hooks」中手动核对并批准。单独运行 `toktaken install codex` 或 `toktaken update codex` 不会写入批准记录。
+3. 重启 Codex，运行 `toktaken doctor`。看到 `[REVIEW] codex` 时，按提示检查未批准、已变更、已禁用或无法核实的命令。看到 `[OK] codex` 后，新建一次包含工具调用的对话，在看板核对实时用量和已完成轮次。本地诊断无法证明服务器已收到数据。
+
+如需补报本机仍有记录的历史轮次，可先用 `toktaken sync codex --dry-run` 检查范围，再执行 `toktaken sync codex`。历史同步无法重放当时的实时脉冲。
+
+### 4.5 Windows 钩子
 
 Antigravity CLI 通过 `cmd.exe` 调用 Node 运行 `PostInvocation` 和 `Stop`。前者在后台发送实时用量，后者等待整轮用量入队。
 
 Windows 版 Codex 通过 PowerShell 执行钩子。安装器使用 `&` 调用 Node 的绝对路径，运行 `hooks/toktaken-codex-hook.mjs`。事件数据通过标准输入传递，无需安装 Bash。macOS 和 Linux 继续使用原有的 Shell 脚本。Codex 的 `SessionEnd` 超时为 3 秒，其余事件为 15 秒。
 
-如果旧版在 Windows 上报 `Unexpected token 'PostToolUse'`，请先升级到包含修复的 CLI，再运行 `toktaken update codex`。这会替换四个旧命令并保留用户的其他钩子。重启 Codex，在 `/hooks` 中核对并批准变更后的命令。完成一次包含工具调用的对话后，在看板核对实时用量和已完成轮次。钩子返回 `{}` 仅表示允许 Codex 继续运行。
+如果旧版在 Windows 上报 `Unexpected token 'PostToolUse'`，请先升级到包含修复的 CLI，再运行 `toktaken update codex`。这会替换四个旧命令并保留用户的其他钩子。按上节步骤核对并批准变更后的命令。钩子返回 `{}` 仅表示允许 Codex 继续运行。
 
-如需补报本机仍有记录的历史轮次，可先用 `toktaken sync codex --dry-run` 检查范围，再执行 `toktaken sync codex`。历史同步无法重放当时的实时脉冲。
-
-### 4.5 进度和批次
+### 4.6 进度和批次
 
 有实时用量时，CLI 收到本地中继的接收确认后才保存文件读取进度。该确认只覆盖本机接收，不能保证上游已收到数据。历史同步用文件修改时间和最后一个有效事件时间中较晚的时间判断 Codex 未完成回合是否空闲满 10 分钟。此前已产生的 `:cont:` 续段仍按独立回合统计。
 
