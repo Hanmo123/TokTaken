@@ -30,6 +30,7 @@ import {
   type RealtimeFileCursor,
   type ReporterLogger,
   type SessionCursor,
+  type TranscriptAnchor,
 } from '@toktaken/harness-core'
 import {
   REALTIME_MAX_REQUESTS_PER_BATCH,
@@ -48,6 +49,7 @@ import {
   extractTurnsFromTranscript,
   mapClaudeUsage,
   parseTranscriptFile,
+  readTranscriptWindow,
   type TranscriptLine,
 } from './transcript-parser.js'
 import {
@@ -71,6 +73,7 @@ export interface ClaudeCodeAdapterOptions {
 }
 
 interface ProcessOptions {
+  previous?: TranscriptAnchor
   sessionId: string
   cursorKey: string
   kind: 'main' | 'subagent'
@@ -85,6 +88,8 @@ interface ProcessOptions {
 }
 
 interface ProcessResult {
+  anchorLine?: number
+  pending?: boolean
   turns: TelemetryTurnIngestInput[]
   cursorUpdate?: SessionCursor
   agentTurnLinks: Map<string, string>
@@ -383,11 +388,64 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
     const turns: TelemetryTurnIngestInput[] = []
     const cursorUpdates: SessionCursor[] = []
     let scannedSessions = 0
-    const getCursor = (key: string): Promise<SessionCursor | null> =>
-      options.includeReported ? Promise.resolve(null) : deps.cursorStore.getSession(this.id, key)
-    const collect = (result: ProcessResult): void => {
+    const collectFile = async (
+      filePath: string,
+      input: Omit<ProcessOptions, 'cursor' | 'finalize' | 'now'>
+    ): Promise<ProcessResult | undefined> => {
+      const companions = input.agentId ? [filePath.replace(/\.jsonl$/, '.meta.json')] : []
+      const scan = await options.scanState?.inspect(filePath, companions)
+      const saved = scan?.previous?.anchor
+      if (scan?.mode === 'skip' && saved) {
+        // Parent metadata is still needed when only a subagent file changed.
+        return {
+          turns: [],
+          agentTurnLinks: new Map(saved.agentLinks),
+          latestTurnId: undefined,
+          ...(saved.cwd ? { cwd: saved.cwd } : {}),
+          ...(saved.version ? { version: saved.version } : {}),
+        }
+      }
+      const previous = scan?.mode === 'append' ? saved : undefined
+      const window = await readTranscriptWindow(filePath, previous).catch(() => undefined)
+      if (!window?.lines.length) return undefined
+      if (options.scanState) options.scanState.stats.transcriptBytes += window.bytes
+      const cursor = options.includeReported
+        ? null
+        : await (scan?.cursor(input.cursorKey) ??
+            deps.cursorStore.getSession(this.id, input.cursorKey))
+      const role = input.agentId ? await readAgentType(filePath) : undefined
+      const result = this.processLines(window.lines, {
+        ...input,
+        cursor,
+        now,
+        finalize: false,
+        ...(role ? { subagentRole: role } : {}),
+        ...(previous ? { previous } : {}),
+      })
       turns.push(...result.turns)
       if (result.cursorUpdate) cursorUpdates.push(result.cursorUpdate)
+      if (scan && result.anchorLine !== undefined) {
+        const anchor = window.anchorAt(result.anchorLine)
+        if (anchor) {
+          await scan.stage(
+            [
+              {
+                sessionId: input.cursorKey,
+                cursor,
+                update: result.turns.length ? result.cursorUpdate : undefined,
+              },
+            ],
+            Boolean(result.pending),
+            {
+              ...anchor,
+              agentLinks: [...result.agentTurnLinks],
+              ...(result.cwd ? { cwd: result.cwd } : {}),
+              ...(result.version ? { version: result.version } : {}),
+            }
+          )
+        }
+      }
+      return result
     }
 
     const candidates: Array<{ projectPath: string; sessionId: string; filePath: string }> = []
@@ -416,46 +474,20 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
     for (const [idx, candidate] of candidates.entries()) {
       const { projectPath, sessionId, filePath } = candidate
       try {
-        const fileStat = await stat(filePath).catch(() => null)
-        if (!fileStat) continue
-        if (options.since && fileStat.mtime < options.since) continue
-
         scannedSessions += 1
-        const lines = await parseTranscriptFile(filePath)
-        if (lines.length === 0) continue
-        const main = this.processLines(lines, {
-          sessionId,
-          cursorKey: sessionId,
-          kind: 'main',
-          finalize: false,
-          cursor: await getCursor(sessionId),
-          now,
-        })
-        collect(main)
-
+        const main = await collectFile(filePath, { sessionId, cursorKey: sessionId, kind: 'main' })
+        // Never use a parent's mtime or cache hit to prune its subagent directory.
         for (const agent of await listSubagentTranscripts(path.join(projectPath, sessionId))) {
-          const agentStat = await stat(agent.filePath).catch(() => null)
-          if (!agentStat) continue
-          const agentLines = await parseTranscriptFile(agent.filePath)
-          if (agentLines.length === 0) continue
-          const parentTurnId = main.agentTurnLinks.get(agent.agentId)
-          const role = await readAgentType(agent.filePath)
-          const cursorKey = subagentCursorKey(sessionId, agent.agentId)
-          collect(
-            this.processLines(agentLines, {
-              sessionId,
-              cursorKey,
-              kind: 'subagent',
-              agentId: agent.agentId,
-              ...(role ? { subagentRole: role } : {}),
-              ...(parentTurnId ? { parentTurnId } : {}),
-              finalize: false,
-              cursor: await getCursor(cursorKey),
-              ...(main.cwd ? { fallbackCwd: main.cwd } : {}),
-              ...(main.version ? { fallbackVersion: main.version } : {}),
-              now,
-            })
-          )
+          const parentTurnId = main?.agentTurnLinks.get(agent.agentId)
+          await collectFile(agent.filePath, {
+            sessionId,
+            cursorKey: subagentCursorKey(sessionId, agent.agentId),
+            kind: 'subagent',
+            agentId: agent.agentId,
+            ...(parentTurnId ? { parentTurnId } : {}),
+            ...(main?.cwd ? { fallbackCwd: main.cwd } : {}),
+            ...(main?.version ? { fallbackVersion: main.version } : {}),
+          })
         }
       } finally {
         options.onProgress?.({
@@ -485,8 +517,10 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
 
   private processLines(lines: readonly TranscriptLine[], options: ProcessOptions): ProcessResult {
     const meta = readTranscriptMeta(lines)
-    const cwd = meta.cwd ?? options.fallbackCwd
-    const version = meta.version ?? options.fallbackVersion
+    const ownCwd = options.previous?.cwd ?? meta.cwd
+    const ownVersion = options.previous?.version ?? meta.version
+    const cwd = ownCwd ?? options.fallbackCwd
+    const version = ownVersion ?? options.fallbackVersion
     const projectKey = cwd ? resolveProjectKey(undefined, cwd) : undefined
     const extracted = extractTurnsFromTranscript(lines, {
       sessionId: options.sessionId,
@@ -521,10 +555,16 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
     return {
       turns: extracted.turns,
       ...(cursorUpdate ? { cursorUpdate } : {}),
-      agentTurnLinks: extracted.agentTurnLinks,
+      agentTurnLinks: new Map([
+        ...(options.previous?.agentLinks ?? []),
+        ...extracted.agentTurnLinks,
+      ]),
+      pending: extracted.pendingTurns > 0,
+      ...(extracted.anchorLine !== undefined ? { anchorLine: extracted.anchorLine } : {}),
       latestTurnId: extracted.latestTurnId,
-      ...(cwd ? { cwd } : {}),
-      ...(version ? { version } : {}),
+      // A subagent can acquire its own metadata after inheriting parent defaults.
+      ...(ownCwd ? { cwd: ownCwd } : {}),
+      ...(ownVersion ? { version: ownVersion } : {}),
     }
   }
 

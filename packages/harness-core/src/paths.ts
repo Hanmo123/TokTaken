@@ -71,6 +71,7 @@ export function resolveReporterPaths(options: PathOptions = {}): ReporterPaths {
     spoolDir: path.join(stateRoot, 'spool'),
     deadLetterDir: path.join(stateRoot, 'dead-letter'),
     cursorDir: path.join(stateRoot, 'cursors'),
+    scanStateDir: path.join(stateRoot, 'scan-state'),
     realtimeCursorDir: path.join(stateRoot, 'realtime-cursors'),
     relaySocketPath: resolveRelaySocketPath(stateRoot, platform),
     logDir: path.join(stateRoot, 'logs'),

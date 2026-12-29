@@ -57,7 +57,8 @@ export function createDeepSeekAdapter(options: { homeDir?: string } = {}): Harne
         scannedSessions: files.length,
       }
       if (typeof zlib.zstdDecompressSync !== 'function') {
-        const skippedReason = 'DeepSeek Harness requires Zstandard. Upgrade to Node.js 22.15+ or 24+.'
+        const skippedReason =
+          'DeepSeek Harness requires Zstandard. Upgrade to Node.js 22.15+ or 24+.'
         logger.warn(skippedReason)
         return { ...result, scannedSessions: 0, skippedReason }
       }
@@ -66,6 +67,8 @@ export function createDeepSeekAdapter(options: { homeDir?: string } = {}): Harne
       const seen = new Set<string>()
       for (const [index, file] of files.entries()) {
         try {
+          const scan = await opts.scanState?.inspect(file)
+          if (scan?.mode === 'skip') continue
           // Keep JSON parsing errors out of logs: they can contain transcript excerpts.
           const session = await parseSession(file, opts.sessionId).catch(() => {
             logger.warn('Skipped unreadable DSH session. Retry sync after writes finish.', {
@@ -75,7 +78,9 @@ export function createDeepSeekAdapter(options: { homeDir?: string } = {}): Harne
           })
           if (!session) continue
           const { sessionId, parts } = session
-          const cursor = opts.includeReported ? null : await cursorStore.getSession(id, sessionId)
+          const cursor = opts.includeReported
+            ? null
+            : await (scan?.cursor(sessionId) ?? cursorStore.getSession(id, sessionId))
           let last = -1
           for (const { seq, turn } of parts) {
             if (seq <= (cursor?.lastStepIndex ?? -1) || seen.has(turn.turnId)) continue
@@ -90,6 +95,16 @@ export function createDeepSeekAdapter(options: { homeDir?: string } = {}): Harne
               lastStepIndex: last,
               updatedAt: new Date().toISOString(),
             })
+          await scan?.stage(
+            [
+              {
+                sessionId,
+                cursor,
+                update: last >= 0 ? updates.at(-1) : undefined,
+              },
+            ],
+            session.pending
+          )
         } finally {
           opts.onProgress?.({
             completed: index + 1,

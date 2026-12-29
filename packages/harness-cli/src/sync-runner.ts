@@ -2,6 +2,8 @@ import {
   createReporterLogger,
   DiskSpoolStore,
   FileCursorStore,
+  FileScanState,
+  type ScanStats,
   FlushRun,
   LEGACY_TURN_REQUEST_LIMIT,
   loadReporterConfig,
@@ -51,6 +53,7 @@ export interface AdapterSyncStats {
   scannedSessions: number
   turnsFound: number
   requestsFound: number
+  scan?: ScanStats
 }
 
 export interface HistoricalSyncResult {
@@ -66,6 +69,7 @@ interface HarnessSyncBatch {
   harnessId: string
   turns: TelemetryTurnIngestInput[]
   cursorUpdates: SessionCursor[]
+  scanState?: FileScanState
 }
 
 function countTokens({ usage }: TelemetryRequestInput): number {
@@ -147,6 +151,7 @@ export async function runHistoricalSync(
 
   const harnessBatches: HarnessSyncBatch[] = []
   const adapterStats: AdapterSyncStats[] = []
+  const scans: FileScanState[] = []
 
   try {
     for (const [adapterIdx, adapter] of syncAdapters.entries()) {
@@ -155,8 +160,18 @@ export async function runHistoricalSync(
           ? `[${adapterIdx + 1}/${syncAdapters.length}] 扫描 ${adapter.id}`
           : `扫描 ${adapter.id}`
 
+      const scanState =
+        options.since || options.includeReported
+          ? undefined
+          : await FileScanState.open(
+              paths.scanStateDir,
+              adapter.id,
+              cursorStore,
+              Boolean(options.sessionId)
+            )
       const collected = await adapter.collectTurns!(
         {
+          ...(scanState ? { scanState } : {}),
           ...(options.since ? { since: options.since } : {}),
           ...(options.sessionId ? { sessionId: options.sessionId } : {}),
           ...(options.dataDir ? { dataDir: options.dataDir } : {}),
@@ -181,6 +196,7 @@ export async function runHistoricalSync(
         continue
       }
 
+      if (scanState) scans.push(scanState)
       const requestsFound = collected.turns.reduce((sum, turn) => sum + turn.requests.length, 0)
       adapterStats.push({
         harness: adapter.id,
@@ -188,6 +204,7 @@ export async function runHistoricalSync(
         scannedSessions: collected.scannedSessions,
         turnsFound: collected.turns.length,
         requestsFound,
+        ...(scanState ? { scan: scanState.stats } : {}),
       })
 
       writeOut(
@@ -229,6 +246,7 @@ export async function runHistoricalSync(
       if (collected.turns.length > 0 || collected.cursorUpdates.length > 0) {
         harnessBatches.push({
           harnessId: adapter.id,
+          ...(scanState ? { scanState } : {}),
           turns: collected.turns,
           cursorUpdates: options.since
             ? (collected.partialCursorUpdates ?? collected.cursorUpdates)
@@ -284,11 +302,27 @@ export async function runHistoricalSync(
       options.targetUpstreams && options.targetUpstreams.length > 0
         ? options.targetUpstreams
         : undefined
+    const names = reporter.getTargetUpstreams(targetUpstreams).map((u) => u.name)
+    const durable =
+      !config.disabled && names.length > 0 && names.length === reporter.getEnabledUpstreams().length
+    if (durable) {
+      for (const scan of scans) await scan.invalidateStaleCursors()
+    }
+    const commitScans = async (allDelivered: boolean) => {
+      if (!durable) return
+      for (const scan of scans) {
+        await scan.commit(allDelivered).catch((error) => {
+          logger.warn('Scan cache write failed. The next sync will rescan.', {
+            error: String(error),
+          })
+        })
+      }
+    }
     if (totalTurns === 0) {
-      const names = reporter.getTargetUpstreams(targetUpstreams).map((u) => u.name)
       const pending = config.disabled ? {} : await spool.countPendingByUpstream(names)
       if (Object.values(pending).some((count) => count > 0)) {
         const flushSummary = await reporter.flush({ upstreams: names })
+        await commitScans(!hasFailures(flushSummary))
         writeOut(formatFlushSummary('Flush result', flushSummary, ui))
         if (!embedded) writeOut(ui.footer() + '\n')
         return {
@@ -300,6 +334,7 @@ export async function runHistoricalSync(
           exitCode: hasFailures(flushSummary) ? 1 : 0,
         }
       }
+      await commitScans(true)
       if (!embedded) {
         writeOut(
           `${ui.railLine()}\n${ui.statusLine('info', '扫描完成，没有需要上报的新增会话记录。')}\n${ui.railLine()}\n${ui.footer()}\n`
@@ -339,6 +374,7 @@ export async function runHistoricalSync(
     }
 
     const exitCode = abortedEarly || (!config.disabled && hasFailures(summary)) ? 1 : 0
+    await commitScans(exitCode === 0)
 
     if (!embedded) {
       writeOut(`${ui.railLine()}\n${ui.footer()}\n`)
@@ -577,7 +613,10 @@ async function flushBatchesInChunks(params: {
           const atIdx = cursorsByCommitIndex.get(idx)
           if (atIdx) readyCursors.push(...atIdx)
         }
-        if (readyCursors.length) await cursorStore.setSessions(batch.harnessId, readyCursors)
+        if (readyCursors.length) {
+          await cursorStore.setSessions(batch.harnessId, readyCursors)
+          batch.scanState?.confirm(readyCursors)
+        }
       }
 
       if (remainingActiveUpstreams.length === 0) {

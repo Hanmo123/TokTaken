@@ -1,6 +1,8 @@
-import { readFile } from 'node:fs/promises'
+import { open, readFile } from 'node:fs/promises'
 import {
   elapsedMs,
+  scanDigest,
+  type TranscriptAnchor,
   estimateGapMs,
   normalizeModelIdentifier,
   toValidIsoTimestamp,
@@ -33,7 +35,7 @@ export interface TranscriptLine {
 }
 
 /** Parses JSONL content, skipping blank/malformed/partial lines while preserving physical line indices. */
-export function parseTranscriptContent(raw: string): TranscriptLine[] {
+export function parseTranscriptContent(raw: string, firstLine = 0): TranscriptLine[] {
   const out: TranscriptLine[] = []
   for (const [index, line] of raw.split('\n').entries()) {
     const trimmed = line.trim()
@@ -41,7 +43,7 @@ export function parseTranscriptContent(raw: string): TranscriptLine[] {
     try {
       const parsed = JSON.parse(trimmed) as unknown
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        out.push({ index, entry: parsed as ClaudeCodeTranscriptEntry })
+        out.push({ index: firstLine + index, entry: parsed as ClaudeCodeTranscriptEntry })
       }
     } catch {
       // Malformed or partially-written line: skip.
@@ -55,6 +57,37 @@ export async function parseTranscriptFile(filePath: string): Promise<TranscriptL
     return parseTranscriptContent(await readFile(filePath, 'utf8'))
   } catch {
     return []
+  }
+}
+
+/** Seek on bytes, never JS string length. Keep absolute line indices for fallback IDs. */
+export async function readTranscriptWindow(filePath: string, anchor?: TranscriptAnchor) {
+  const offset = anchor?.offset ?? 0
+  const firstLine = anchor?.line ?? 0
+  const file = await open(filePath, 'r')
+  try {
+    const chunks: Buffer[] = []
+    for await (const chunk of file.createReadStream({ start: offset, autoClose: false })) {
+      chunks.push(chunk as Buffer)
+    }
+    const raw = Buffer.concat(chunks)
+    return {
+      bytes: raw.length,
+      lines: parseTranscriptContent(raw.toString('utf8'), firstLine),
+      anchorAt(line: number) {
+        let start = 0
+        for (let i = firstLine; i < line; i++) {
+          const end = raw.indexOf(10, start)
+          if (end === -1) return undefined
+          start = end + 1
+        }
+        const slice = raw.subarray(start, start + 4096)
+        if (!slice.length) return undefined
+        return { offset: offset + start, line, length: slice.length, digest: scanDigest(slice) }
+      },
+    }
+  } finally {
+    await file.close()
   }
 }
 
@@ -83,6 +116,8 @@ export interface ExtractClaudeTurnsResult {
   highestReportedLineIndex: number | null
   /** Number of trailing turns still in progress (0 or 1). */
   pendingTurns: number
+  /** Physical prompt line of the final segment, including an unfinished one. */
+  anchorLine?: number
   /** Spawned subagent agentId -> turnId of the main turn that launched it. */
   agentTurnLinks: Map<string, string>
   /** Turn ID of the most recent (possibly still running) turn segment. */
@@ -106,6 +141,7 @@ interface RequestDraft {
 }
 
 interface TurnSegment {
+  resumeLine: number
   anchorLine: number
   anchorUuid: string | undefined
   startedAt: string | undefined
@@ -161,6 +197,7 @@ export function extractTurnsFromTranscript(
     turns,
     highestReportedLineIndex: highest,
     pendingTurns,
+    ...(latest ? { anchorLine: latest.resumeLine } : {}),
     agentTurnLinks,
     latestTurnId: latest ? turnIdOf(latest) : undefined,
   }
@@ -202,6 +239,7 @@ function newSegment(
   startedAt: string | undefined
 ): TurnSegment {
   return {
+    resumeLine: anchorLine,
     anchorLine,
     anchorUuid,
     startedAt,
@@ -289,6 +327,9 @@ function segmentTranscript(
       if (!message) continue
       if (!current) {
         current = newSegment(index, entry.uuid, ts)
+        // An implicit first turn can inherit a timestamp from a preceding meta
+        // entry. Keep that context without changing the assistant's fallback ID.
+        current.resumeLine = lines[0]!.index
         segments.push(current)
       }
       current.lastLine = index

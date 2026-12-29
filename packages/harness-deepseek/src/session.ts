@@ -346,5 +346,5 @@ export async function parseSession(file: string, filter?: string) {
     }
   }
   if (header.isSeeded && cut < 0) throw Error('Missing inherited boundary')
-  return { sessionId, parts }
+  return { sessionId, parts, pending: Boolean(current || compact) }
 }
