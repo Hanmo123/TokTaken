@@ -117,9 +117,9 @@ export interface UpstreamFlushSummary {
 export interface FlushProgress {
   /** Number of due spool entries processed so far in this flush */
   completed: number
-  /** Total number of due spool entries targeted by this flush */
+  /** Due entries discovered through the current page. Final total at completion. */
   total: number
-  /** Remaining entries yet to be processed in this flush */
+  /** Discovered entries still to be processed. */
   remaining: number
   sent: number
   duplicates: number
@@ -192,6 +192,8 @@ export interface HarnessSyncProgress {
 }
 
 export interface HarnessSyncOptions {
+  /** Maximum independent file reads in flight, default 4, clamped to 1–16. */
+  concurrency?: number
   /** Provided only for full-history scans. Adapters stage, the sync runner commits. */
   scanState?: import('./scan-state.js').FileScanState
   since?: Date
@@ -202,13 +204,25 @@ export interface HarnessSyncOptions {
   onProgress?: (progress: HarnessSyncProgress) => void
 }
 
-export interface HarnessSyncOutput {
+/** One complete session (including its subagents), or a progress-only increment.
+ * Publish a session cursor only with its final turns, never with an unfinished prefix.
+ */
+export interface HarnessSessionBatch {
   skippedReason?: string
   turns: TelemetryTurnIngestInput[]
   scannedSessions: number
   cursorUpdates: SessionCursor[]
+  /** Other sources in this stream may share these watermarks. Commit after exhaustion. */
+  sharedCursors?: boolean
   /** Watermarks valid only for this date-filtered scan. */
   partialCursorUpdates?: SessionCursor[]
+}
+
+export type HarnessSyncOutput = HarnessSessionBatch
+
+export interface HarnessSyncDeps {
+  cursorStore: CursorStoreLike
+  logger: ReporterLogger
 }
 
 export interface HarnessInstallOptions {
@@ -285,10 +299,12 @@ export interface HarnessAdapter {
   uninstall(options?: { targetDir?: string }): Promise<HarnessUninstallResult>
   /** Handle a live lifecycle hook invocation triggered by the harness */
   handleHook(ctx: HarnessHookContext): Promise<HarnessHookOutput>
+  /** Pull one session at a time. Consumers can stop early with iterator.return(). */
+  streamTurns?(options: HarnessSyncOptions, deps: HarnessSyncDeps): AsyncIterable<HarnessSessionBatch>
   /** Optional offline/backfill scan of local harness transcripts/logs */
   collectTurns?(
     options: HarnessSyncOptions,
-    deps: { cursorStore: CursorStoreLike; logger: ReporterLogger }
+    deps: HarnessSyncDeps
   ): Promise<HarnessSyncOutput>
 }
 

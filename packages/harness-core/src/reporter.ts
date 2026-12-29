@@ -292,17 +292,16 @@ export class TelemetryReporter {
   }
 
   async flush(options: FlushOptions = {}): Promise<FlushSummary> {
-    return this.flushEntries(await this.spool.list(), this.resolveFlushUpstreams(options), options)
+    return this.flushEntries(this.spool.entries(), this.resolveFlushUpstreams(options), options)
   }
 
   private async flushEntries(
-    entries: SpoolEntry[],
+    entries: AsyncIterable<SpoolEntry> | SpoolEntry[],
     targets: ResolvedUpstreamConfig[],
     options: FlushOptions
   ): Promise<FlushSummary> {
     const run = options.run ?? new FlushRun()
     const configured = new Set(this.allUpstreams.map((u) => u.name))
-    const enabled = this.getEnabledUpstreams()
     const stats = targets.map(({ name, apiUrl }): UpstreamFlushSummary => ({
       name,
       apiUrl,
@@ -312,45 +311,6 @@ export class TelemetryReporter {
       dropped: 0,
       remaining: 0,
     }))
-    const items: PreparedFlushItem[] = []
-    if (!this.config.disabled && targets.length) {
-      for (const entry of entries) {
-        if (items.length >= (options.maxItems ?? Infinity)) break
-        if (
-          !targets.some(
-            (u) => isPendingForUpstream(entry, u.name) && !run.state(u.name).held.has(entry.id)
-          )
-        ) {
-          if (entry.deliveries) {
-            if (!hasActivePendingDelivery(entry.deliveries, configured))
-              await this.spool.remove(entry.id)
-            // A previous run may already have confirmed every selected target.
-            options.onDelivery?.(entry.payload, entry.deliveries)
-          }
-          continue
-        }
-        // Old spool files predate timing guards, NUL cleaning and sometimes per-target state.
-        // Preserve their file identity and previous confirmations when normalizing for the wire.
-        const deliveries =
-          entry.deliveries ??
-          Object.fromEntries(
-            enabled.map(({ name }) => [
-              name,
-              {
-                status: 'pending' as const,
-                attempts: entry.attempts,
-                ...(entry.lastAttemptAt ? { lastAttemptAt: entry.lastAttemptAt } : {}),
-                ...(entry.lastError ? { lastError: entry.lastError } : {}),
-              },
-            ])
-          )
-        const mutated = !entry.deliveries
-        entry.payload = sanitizeTurnPayload(entry.payload)
-        entry.deliveries = deliveries
-        items.push({ entry, deliveries, mutated })
-      }
-    }
-
     const totals = () =>
       stats.reduce(
         (sum, s) => ({
@@ -361,70 +321,130 @@ export class TelemetryReporter {
         }),
         { sent: 0, duplicates: 0, deferred: 0, dropped: 0 }
       )
-    const progress = (completed: number) =>
-      options.onProgress?.({
-        completed,
-        total: items.length,
-        remaining: items.length - completed,
-        ...totals(),
-      })
-
-    if (items.length) {
-      progress(0)
-      await Promise.all(
-        stats.map(async ({ name }) => {
-          if (await this.spool.isRateLimited(name)) run.state(name).paused = true
+    let processed = 0
+    for await (const items of this.preparePages(entries, targets, options, run, configured)) {
+      const progress = (completed: number) =>
+        options.onProgress?.({
+          completed: processed + completed,
+          total: processed + items.length,
+          remaining: items.length - completed,
+          ...totals(),
         })
-      )
-    }
-    for (let offset = 0; offset < items.length; offset += BATCH_FLUSH_SIZE) {
-      const end = Math.min(offset + BATCH_FLUSH_SIZE, items.length)
-      const chunk = items.slice(offset, end)
-      await Promise.all(
-        stats.map(async (summary) => {
-          const name = summary.name
-          const state = run.state(name)
-          const due = (item: PreparedFlushItem) =>
-            item.deliveries[name]?.status === 'pending' && !state.held.has(item.entry.id)
-          const client = this.clientByUpstream.get(name)!
-          const pending = chunk.filter(due)
-          const batches = [...splitByBodySize(pending)]
-          for (const [index, batch] of batches.entries()) {
-            if (state.paused) break
-            const remaining = batch.filter(due)
-            if (!remaining.length) continue
-            // A first 500 gets just one independent health check. Prefer an item
-            // outside the rejected batch, even when that item is in the next chunk.
-            const probe = () => {
-              const next = batches[index + 1]?.find(due)
-              if (next) return next
-              for (let i = end; i < items.length; i++) {
-                if (due(items[i]!)) return items[i]
-              }
-              return undefined
-            }
-            await this.deliverBatch(remaining, client, summary, state, probe)
-          }
-          summary.deferred += pending.filter(
-            (item) => item.deliveries[name]?.status === 'pending'
-          ).length
-        })
-      )
 
-      for (const item of chunk) {
-        if (!hasActivePendingDelivery(item.deliveries, configured)) {
-          await this.spool.remove(item.entry.id)
-        } else if (item.mutated) {
-          await this.spool.updateEntry(item.entry)
-        }
-        options.onDelivery?.(item.entry.payload, item.deliveries)
+      if (!processed) {
+        progress(0)
+        await Promise.all(
+          stats.map(async ({ name }) => {
+            if (await this.spool.isRateLimited(name)) run.state(name).paused = true
+          })
+        )
       }
-      progress(end)
+      for (let offset = 0; offset < items.length; offset += BATCH_FLUSH_SIZE) {
+        const end = Math.min(offset + BATCH_FLUSH_SIZE, items.length)
+        const chunk = items.slice(offset, end)
+        await Promise.all(
+          stats.map(async (summary) => {
+            const name = summary.name
+            const state = run.state(name)
+            const due = (item: PreparedFlushItem) =>
+              item.deliveries[name]?.status === 'pending' && !state.held.has(item.entry.id)
+            const client = this.clientByUpstream.get(name)!
+            const pending = chunk.filter(due)
+            const batches = [...splitByBodySize(pending)]
+            for (const [index, batch] of batches.entries()) {
+              if (state.paused) break
+              const remaining = batch.filter(due)
+              if (!remaining.length) continue
+              // A first 500 gets just one independent health check. Prefer an item
+              // outside the rejected batch, even when that item is in the next chunk.
+              const probe = () => {
+                const next = batches[index + 1]?.find(due)
+                if (next) return next
+                for (let i = end; i < items.length; i++) {
+                  if (due(items[i]!)) return items[i]
+                }
+                return undefined
+              }
+              await this.deliverBatch(remaining, client, summary, state, probe)
+            }
+            summary.deferred += pending.filter(
+              (item) => item.deliveries[name]?.status === 'pending'
+            ).length
+          })
+        )
+
+        for (const item of chunk) {
+          if (!hasActivePendingDelivery(item.deliveries, configured)) {
+            await this.spool.remove(item.entry.id)
+          } else if (item.mutated) {
+            await this.spool.updateEntry(item.entry)
+          }
+          options.onDelivery?.(item.entry.payload, item.deliveries)
+        }
+        progress(end)
+      }
+
+      processed += items.length
     }
 
     const pending = await this.spool.countPendingByUpstream(targets.map((u) => u.name))
     for (const summary of stats) summary.remaining = pending[summary.name] ?? 0
     return { ...totals(), remaining: await this.spool.count(), upstreams: stats }
+  }
+
+  /** Bound decoded spool payloads. Keep multiple HTTP batches together so
+   * bootstrap probes can use a different batch without buffering the backlog. */
+  private async *preparePages(
+    entries: AsyncIterable<SpoolEntry> | SpoolEntry[],
+    targets: ResolvedUpstreamConfig[],
+    options: FlushOptions,
+    run: FlushRun,
+    configured: Set<string>
+  ): AsyncGenerator<PreparedFlushItem[]> {
+    const enabled = this.getEnabledUpstreams()
+    const items: PreparedFlushItem[] = []
+    if (this.config.disabled || !targets.length) return
+    let total = 0
+    for await (const entry of entries) {
+      if (total >= (options.maxItems ?? Infinity)) break
+      if (
+        !targets.some(
+          (u) => isPendingForUpstream(entry, u.name) && !run.state(u.name).held.has(entry.id)
+        )
+      ) {
+        if (entry.deliveries) {
+          if (!hasActivePendingDelivery(entry.deliveries, configured))
+            await this.spool.remove(entry.id)
+          // A previous run may already have confirmed every selected target.
+          options.onDelivery?.(entry.payload, entry.deliveries)
+        }
+        continue
+      }
+      // Old spool files predate timing guards, NUL cleaning and sometimes per-target state.
+      // Preserve their file identity and previous confirmations when normalizing for the wire.
+      const deliveries =
+        entry.deliveries ??
+        Object.fromEntries(
+          enabled.map(({ name }) => [
+            name,
+            {
+              status: 'pending' as const,
+              attempts: entry.attempts,
+              ...(entry.lastAttemptAt ? { lastAttemptAt: entry.lastAttemptAt } : {}),
+              ...(entry.lastError ? { lastError: entry.lastError } : {}),
+            },
+          ])
+        )
+      const mutated = !entry.deliveries
+      entry.payload = sanitizeTurnPayload(entry.payload)
+      entry.deliveries = deliveries
+      items.push({ entry, deliveries, mutated })
+      total++
+      if (items.length === BATCH_FLUSH_SIZE * 4) {
+        yield items.splice(0)
+      }
+    }
+    if (items.length) yield items
   }
 
   /**

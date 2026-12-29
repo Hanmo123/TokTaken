@@ -4,7 +4,7 @@ import {
   inferProviderFromModel,
   normalizeModelIdentifier,
   resolveProjectKey,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import type {
   RequestTokenUsageInput,
   TelemetryRequestInput,

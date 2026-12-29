@@ -7,7 +7,7 @@ import {
   inferProviderFromModel,
   normalizeModelIdentifier,
   toNonNegativeInt,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import type {
   CacheWriteTier,
   RequestTokenUsageInput,

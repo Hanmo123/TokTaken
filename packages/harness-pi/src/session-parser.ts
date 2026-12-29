@@ -7,7 +7,7 @@ import {
   normalizeModelIdentifier,
   resolveProjectKey,
   toValidIsoTimestamp,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import { isTelemetryTiming } from '@toktaken/shared'
 import type {
   CacheWriteTier,

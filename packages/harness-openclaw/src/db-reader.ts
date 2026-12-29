@@ -124,6 +124,7 @@ export interface ReadOpenClawOptions {
   sessionId?: string
   sinceMs?: number
   logger?: ReporterLogger
+  onError?: () => void
 }
 
 /**
@@ -135,13 +136,21 @@ export function readOpenClawSqliteSessions(
   agentId: string,
   options: ReadOpenClawOptions = {}
 ): OpenClawStoredSession[] {
-  if (!existsSync(dbPath)) return []
-  if (path.basename(dbPath) === 'incognito-openclaw-agent.sqlite') return []
+  return [...streamOpenClawSqliteSessions(dbPath, agentId, options)]
+}
+
+export function* streamOpenClawSqliteSessions(
+  dbPath: string,
+  agentId: string,
+  options: ReadOpenClawOptions = {}
+): Generator<OpenClawStoredSession> {
+  if (!existsSync(dbPath)) return
+  if (path.basename(dbPath) === 'incognito-openclaw-agent.sqlite') return
 
   const sqlite = loadNodeSqlite()
   if (!sqlite) {
     options.logger?.warn('node:sqlite unavailable; skipping OpenClaw SQLite store', { dbPath })
-    return []
+    return
   }
 
   let db: SqliteDatabaseLike | null = null
@@ -149,16 +158,16 @@ export function readOpenClawSqliteSessions(
     db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 1_000 })
     const tables = new Set(
       (
-        db
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-          .all() as Array<{ name?: unknown }>
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{
+          name?: unknown
+        }>
       )
         .map((row) => readString(row.name))
         .filter((name): name is string => Boolean(name))
     )
 
     if (!tables.has('transcript_events')) {
-      return []
+      return
     }
 
     const windowMap = new Map<string, OpenClawSessionWindowRow>()
@@ -192,7 +201,9 @@ export function readOpenClawSqliteSessions(
 
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
       const rows = db
-        .prepare(`SELECT ${selectCols.join(', ')} FROM session_windows ${where} ORDER BY created_at ASC`)
+        .prepare(
+          `SELECT ${selectCols.join(', ')} FROM session_windows ${where} ORDER BY created_at ASC`
+        )
         .all(...params) as Array<Record<string, unknown>>
 
       for (const row of rows) {
@@ -243,62 +254,65 @@ export function readOpenClawSqliteSessions(
     const evWhere = options.sessionId ? 'WHERE session_id = ?' : ''
     if (options.sessionId) evParams.push(options.sessionId)
 
-    const eventRows = db
+    // Preserve window creation order, then event-only sessions by ID. Never
+    // materialize the event bodies of more than one session in JavaScript.
+    const ids = db
       .prepare(
-        `SELECT ${selectEventCols.join(', ')} FROM transcript_events ${evWhere} ORDER BY session_id ASC, seq ASC`
+        `SELECT DISTINCT session_id FROM transcript_events ${evWhere} ORDER BY session_id ASC`
       )
-      .all(...evParams) as Array<Record<string, unknown>>
-
-    const rowsBySession = new Map<string, OpenClawTranscriptRow[]>()
+      .all(...evParams) as Array<{ session_id: string }>
+    const allSessionIds = new Set(windowMap.keys())
+    for (const row of ids) {
+      const id = readString(row.session_id)
+      if (id) allSessionIds.add(id)
+    }
+    const statement = db.prepare(
+      `SELECT ${selectEventCols.join(', ')} FROM transcript_events WHERE session_id = ? ORDER BY seq ASC`
+    )
     let warnedZstdUnavailable = false
+    for (const sessionId of allSessionIds) {
+      const rows: OpenClawTranscriptRow[] = []
+      for (const row of statement.all(sessionId) as Array<Record<string, unknown>>) {
+        const seq = readFiniteNumber(row.seq)
+        if (seq === undefined) continue
 
-    for (const row of eventRows) {
-      const sessionId = readString(row.session_id)
-      const seq = readFiniteNumber(row.seq)
-      if (!sessionId || seq === undefined) continue
-
-      let jsonText: string | null = typeof row.event_json === 'string' ? row.event_json : null
-      if (jsonText === null && row.event_zstd instanceof Uint8Array && row.event_zstd.byteLength > 0) {
-        const decoded = tryDecompressZstd(row.event_zstd)
-        if (decoded === null) {
-          if (!warnedZstdUnavailable) {
-            warnedZstdUnavailable = true
-            options.logger?.warn(
-              'OpenClaw SQLite contains zstd-compressed transcript_events but current Node runtime lacks zstd decompression; skipping compressed rows',
-              { dbPath }
-            )
+        let jsonText: string | null = typeof row.event_json === 'string' ? row.event_json : null
+        if (
+          jsonText === null &&
+          row.event_zstd instanceof Uint8Array &&
+          row.event_zstd.byteLength > 0
+        ) {
+          const decoded = tryDecompressZstd(row.event_zstd)
+          if (decoded === null) {
+            if (!warnedZstdUnavailable) {
+              warnedZstdUnavailable = true
+              options.logger?.warn(
+                'OpenClaw SQLite contains zstd-compressed transcript_events but current Node runtime lacks zstd decompression; skipping compressed rows',
+                { dbPath }
+              )
+            }
+            continue
           }
+          jsonText = decoded
+        }
+        if (!jsonText) continue
+
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(jsonText)
+        } catch {
           continue
         }
-        jsonText = decoded
-      }
-      if (!jsonText) continue
+        if (!isRecord(parsed)) continue
 
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(jsonText)
-      } catch {
-        continue
+        const createdAt = readTimestampMs(row.created_at)
+        rows.push({
+          seq: Math.round(seq),
+          ...(createdAt !== undefined ? { createdAt } : {}),
+          entry: parsed,
+        })
       }
-      if (!isRecord(parsed)) continue
 
-      const createdAt = readTimestampMs(row.created_at)
-      let list = rowsBySession.get(sessionId)
-      if (!list) {
-        list = []
-        rowsBySession.set(sessionId, list)
-      }
-      list.push({
-        seq: Math.round(seq),
-        ...(createdAt !== undefined ? { createdAt } : {}),
-        entry: parsed,
-      })
-    }
-
-    const allSessionIds = new Set<string>([...windowMap.keys(), ...rowsBySession.keys()])
-    const results: OpenClawStoredSession[] = []
-    for (const sessionId of allSessionIds) {
-      const rows = rowsBySession.get(sessionId) ?? []
       const windowRow: OpenClawSessionWindowRow = windowMap.get(sessionId) ?? {
         sessionId,
         agentId,
@@ -311,23 +325,23 @@ export function readOpenClawSqliteSessions(
         windowRow.workspaceDir = headerCwd
       }
 
-      results.push({
+      if (!rows.length && !windowMap.has(sessionId)) continue
+      yield {
         source: 'sqlite',
         sourcePath: dbPath,
         agentId,
         session: windowRow,
         rows,
         ...(rows.length === 0 ? { summaryOnly: true } : {}),
-      })
+      }
     }
-
-    return results
   } catch (error) {
+    options.onError?.()
     options.logger?.warn('Failed reading OpenClaw SQLite database', {
       dbPath,
       error: error instanceof Error ? error.message : String(error),
     })
-    return []
+    return
   } finally {
     try {
       db?.close()

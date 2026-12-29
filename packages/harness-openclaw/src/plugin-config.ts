@@ -1,6 +1,6 @@
 import { chmod, mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { formatJsPluginVersionHeader, resolvePackageVersion } from '@toktaken/harness-core'
+import { formatJsPluginVersionHeader, resolvePackageVersion } from '@toktaken/harness-core/hook'
 import {
   OPENCLAW_COMPAT_API_RANGE,
   OPENCLAW_HARNESS_ID,

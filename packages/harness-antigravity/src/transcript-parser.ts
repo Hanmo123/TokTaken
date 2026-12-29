@@ -13,7 +13,7 @@ import {
   normalizeModelIdentifier,
   toValidIsoTimestamp,
   TurnActivity,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import type { AntigravityStepSqliteEnrichment, AntigravityTranscriptStep } from './types.js'
 
 export interface ExtractTurnsOptions {

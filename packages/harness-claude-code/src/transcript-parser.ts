@@ -7,7 +7,7 @@ import {
   normalizeModelIdentifier,
   toValidIsoTimestamp,
   TurnActivity,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import type {
   CacheWriteTier,
   RequestTokenUsageInput,

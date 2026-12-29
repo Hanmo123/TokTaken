@@ -159,6 +159,56 @@ test('a global 500 allows one bootstrap probe and no payload retries, including 
   assert.equal(await f.spool.count(), 0)
 })
 
+test('large spool drains in bounded pages with one failure budget and independent upstreams', async (t) => {
+  const f = await setup(t, true)
+  let down = true
+  let primaryCalls = 0
+  let observed = 0
+  const entries = f.spool.entries.bind(f.spool)
+  f.spool.entries = async function* () {
+    for await (const entry of entries()) {
+      observed++
+      yield entry
+    }
+  }
+  const delivered = new Set<string>()
+  const reporter = f.reporter(
+    transport((batch, url) => {
+      if (url.startsWith('https://primary.test')) {
+        primaryCalls++
+        if (down) return new Response(null, { status: 500 })
+      } else {
+        for (const turn of batch) delivered.add(turn.turnId)
+      }
+    })
+  )
+  await reporter.enqueueTurns(turns(405))
+  const progress: number[] = []
+  const failed = await reporter.flush({
+    onProgress({ completed }) {
+      if (!progress.length) assert.equal(observed, 200)
+      progress.push(completed)
+    },
+  })
+  assert.equal(primaryCalls, 2)
+  assert.equal(progress.at(-1), 405)
+  assert.equal(delivered.size, 405)
+  assert.equal(failed.sent, 405)
+  assert.equal(failed.deferred, 405)
+  const pending = await f.spool.list()
+  assert.equal(pending.length, 405)
+  for (const item of pending) {
+    assert.equal(item.deliveries?.default?.attempts, 0)
+    assert.equal(item.deliveries?.secondary?.status, 'sent')
+  }
+  down = false
+  const limited = await reporter.flush({ maxItems: 205 })
+  assert.equal(limited.sent, 205)
+  assert.equal(limited.remaining, 200)
+  assert.equal((await reporter.flush()).sent, 200)
+  assert.equal(await f.spool.count(), 0)
+})
+
 test('a site outage after a healthy batch and widespread 422s both have hard probe limits', async (t) => {
   for (const status of [500, 422]) {
     const f = await setup(t)

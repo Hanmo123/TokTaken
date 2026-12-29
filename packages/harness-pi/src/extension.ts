@@ -1,4 +1,4 @@
-import { formatJsPluginVersionHeader, resolvePackageVersion } from '@toktaken/harness-core'
+import { formatJsPluginVersionHeader, resolvePackageVersion } from '@toktaken/harness-core/hook'
 import { PI_EXTENSION_MARKER, PI_HARNESS_ID } from './types.js'
 
 const DEFAULT_PI_PLUGIN_VERSION = resolvePackageVersion(import.meta.url)

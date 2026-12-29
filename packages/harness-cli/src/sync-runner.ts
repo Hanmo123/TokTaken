@@ -11,6 +11,8 @@ import {
   TelemetryReporter,
   type FlushSummary,
   type HarnessAdapter,
+  type HarnessSyncOptions,
+  type HarnessSessionBatch,
   type ReporterPaths,
   type SessionCursor,
   type UpstreamFlushSummary,
@@ -41,6 +43,8 @@ export interface RunHistoricalSyncOptions {
   dryRun?: boolean
   /** Override turns-per-chunk staged and flushed at once (default: 200). */
   chunkSize?: number
+  /** Number of independent session reads to prefetch (default 4). */
+  concurrency?: number
   /** Set true when already rendered inside an outer card (e.g. Hub or Setup Wizard). */
   embedded?: boolean
   /** Enable live in-place TTY progress bar updates (`\r\x1b[2K`). */
@@ -65,10 +69,12 @@ export interface HistoricalSyncResult {
   exitCode: number
 }
 
-interface HarnessSyncBatch {
+type CursorCommit = { key: string; updates: SessionCursor[] }
+
+interface UploadChunk {
   harnessId: string
   turns: TelemetryTurnIngestInput[]
-  cursorUpdates: SessionCursor[]
+  commits: CursorCommit[]
   scanState?: FileScanState
 }
 
@@ -79,7 +85,7 @@ function countTokens({ usage }: TelemetryRequestInput): number {
 }
 
 export function isSyncCapableAdapter(adapter: HarnessAdapter): boolean {
-  return typeof adapter.collectTurns === 'function'
+  return typeof adapter.streamTurns === 'function' || typeof adapter.collectTurns === 'function'
 }
 
 export function parseSinceOption(raw: string): Date | undefined {
@@ -149,17 +155,57 @@ export async function runHistoricalSync(
     options.since ? { since: options.since } : {}
   )
 
-  const harnessBatches: HarnessSyncBatch[] = []
   const adapterStats: AdapterSyncStats[] = []
   const scans: FileScanState[] = []
-
+  const chunkSize = Number.isFinite(options.chunkSize)
+    ? Math.max(1, Math.floor(options.chunkSize!))
+    : DEFAULT_SYNC_CHUNK_SIZE
   try {
+    const spool = new DiskSpoolStore({
+      spoolDir: paths.spoolDir,
+      deadLetterDir: paths.deadLetterDir,
+    })
+    const reporter = new TelemetryReporter({
+      config,
+      spool,
+      logger,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    })
+
+    const targetUpstreams =
+      options.targetUpstreams && options.targetUpstreams.length > 0
+        ? options.targetUpstreams
+        : undefined
+    const names = options.dryRun
+      ? []
+      : reporter.getTargetUpstreams(targetUpstreams).map((u) => u.name)
+    const durable =
+      !config.disabled && names.length > 0 && names.length === reporter.getEnabledUpstreams().length
+    const commitScans = async (allDelivered: boolean) => {
+      if (!durable) return
+      for (const scan of scans) {
+        await scan.commit(allDelivered).catch((error) => {
+          logger.warn('Scan cache write failed. The next sync will rescan.', {
+            error: String(error),
+          })
+        })
+      }
+    }
+    const delivery = createDelivery({
+      reporter,
+      spool,
+      cursorStore,
+      targetUpstreams,
+      progress,
+      names,
+    })
+    const canSend = !options.dryRun && !config.disabled && names.length > 0
+    let abortedEarly = false
     for (const [adapterIdx, adapter] of syncAdapters.entries()) {
       const scanLabel =
         syncAdapters.length > 1
           ? `[${adapterIdx + 1}/${syncAdapters.length}] 扫描 ${adapter.id}`
           : `扫描 ${adapter.id}`
-
       const scanState =
         options.since || options.includeReported
           ? undefined
@@ -169,90 +215,120 @@ export async function runHistoricalSync(
               cursorStore,
               Boolean(options.sessionId)
             )
-      const collected = await adapter.collectTurns!(
-        {
-          ...(scanState ? { scanState } : {}),
-          ...(options.since ? { since: options.since } : {}),
-          ...(options.sessionId ? { sessionId: options.sessionId } : {}),
-          ...(options.dataDir ? { dataDir: options.dataDir } : {}),
-          includeReported: Boolean(options.includeReported),
-          onProgress: (step) => {
-            if (step.total > 0) {
-              progress.update({
-                label: scanLabel,
-                completed: step.completed,
-                total: step.total,
-                labelWidth: 16,
-              })
-            }
-          },
+      const params: HarnessSyncOptions = {
+        ...(scanState ? { scanState } : {}),
+        ...(options.since ? { since: options.since } : {}),
+        ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+        ...(options.dataDir ? { dataDir: options.dataDir } : {}),
+        ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
+        includeReported: Boolean(options.includeReported),
+        onProgress: ({ completed, total }) => {
+          if (total > 0) progress.update({ label: scanLabel, completed, total, labelWidth: 16 })
         },
-        { cursorStore, logger }
-      )
-      progress.clear()
-      if (collected.skippedReason) {
-        if (syncAdapters.length === 1) throw new Error(collected.skippedReason)
-        writeOut(ui.statusLine('warn', `Skipped ${adapter.id}: ${collected.skippedReason}`) + '\n')
-        continue
       }
-
-      if (scanState) scans.push(scanState)
-      const requestsFound = collected.turns.reduce((sum, turn) => sum + turn.requests.length, 0)
-      adapterStats.push({
+      const deps = { cursorStore, logger }
+      const source = adapter.streamTurns?.(params, deps) ?? [
+        await adapter.collectTurns!(params, deps),
+      ]
+      const stats: AdapterSyncStats = {
         harness: adapter.id,
         displayName: adapter.displayName,
-        scannedSessions: collected.scannedSessions,
-        turnsFound: collected.turns.length,
-        requestsFound,
+        scannedSessions: 0,
+        turnsFound: 0,
+        requestsFound: 0,
         ...(scanState ? { scan: scanState.stats } : {}),
-      })
+      }
+      const samples: string[] = []
+      let longTurns = 0
+      let tailRequests = 0
+      let tailTokens = 0
+      let skipped = false
+      // Different files can represent the same session (e.g. OpenClaw's
+      // database and legacy transcripts). Hold only their cursor metadata.
+      const shared: CursorCommit[] = []
+      const chunk: UploadChunk = {
+        harnessId: adapter.id,
+        turns: [],
+        commits: [],
+        ...(scanState ? { scanState } : {}),
+      }
+      const flush = async () => {
+        if (durable) await scanState?.invalidateStaleCursors()
+        abortedEarly = await delivery.send(chunk)
+        chunk.turns.length = 0
+        chunk.commits.length = 0
+      }
 
-      writeOut(
-        `${ui.statusLine(
-          collected.turns.length > 0 ? 'info' : 'muted',
-          `[${adapter.id}] Scanned ${collected.scannedSessions} session(s): found ${collected.turns.length} turn(s), ${requestsFound} request(s).`
-        )}\n`
-      )
-
-      if (options.dryRun && collected.turns.length > 0) {
-        let longTurns = 0
-        let tailRequests = 0
-        let tailTokens = 0
-        for (const { requests } of collected.turns) {
-          if (requests.length <= LEGACY_TURN_REQUEST_LIMIT) continue
-          longTurns++
-          tailRequests += requests.length - LEGACY_TURN_REQUEST_LIMIT
-          for (let i = LEGACY_TURN_REQUEST_LIMIT; i < requests.length; i++) {
-            tailTokens += countTokens(requests[i]!)
+      for await (const batch of source) {
+        if (batch.skippedReason) {
+          if (syncAdapters.length === 1) throw new Error(batch.skippedReason)
+          writeOut(ui.statusLine('warn', `Skipped ${adapter.id}: ${batch.skippedReason}`) + '\n')
+          skipped = true
+          break
+        }
+        stats.scannedSessions += batch.scannedSessions
+        stats.turnsFound += batch.turns.length
+        delivery.discover(batch.turns.length)
+        const commits = durable ? indexCursorCommitPoints(batch, Boolean(options.since)) : undefined
+        for (const [idx, turn] of batch.turns.entries()) {
+          const { requests } = turn
+          stats.requestsFound += requests.length
+          if (options.dryRun) {
+            if (samples.length < 10) {
+              const tokens = requests.reduce((sum, req) => sum + countTokens(req), 0)
+              samples.push(
+                `    • ${turn.turnId}  ${turn.endedAt}  project=${turn.projectKey ?? '-'}  reqs=${requests.length}  tokens=${tokens}`
+              )
+            }
+            if (requests.length > LEGACY_TURN_REQUEST_LIMIT) {
+              longTurns++
+              tailRequests += requests.length - LEGACY_TURN_REQUEST_LIMIT
+              for (let i = LEGACY_TURN_REQUEST_LIMIT; i < requests.length; i++)
+                tailTokens += countTokens(requests[i]!)
+            }
+          } else if (canSend && !abortedEarly) {
+            // Attach each watermark to the last turn of its entire session, even
+            // when the session straddles uploads or includes multiple subagents.
+            const ready = commits?.get(idx)
+            if (ready) {
+              const commits = batch.sharedCursors ? shared : chunk.commits
+              commits.push({ key: sessionKey(turn), updates: ready })
+            }
+            chunk.turns.push(turn)
+            if (chunk.turns.length === chunkSize) await flush()
           }
         }
+        if (abortedEarly) break
+      }
+      if (skipped) continue
+      const exhausted = !abortedEarly
+      if (chunk.turns.length) await flush()
+      if (scanState) {
+        if (durable && !abortedEarly) await scanState.invalidateStaleCursors()
+        scans.push(scanState)
+      }
+      // A truncated iterator cannot prove a shared session is complete.
+      if (exhausted && shared.length) await delivery.commit(chunk, shared)
+      adapterStats.push(stats)
+      progress.clear()
+      writeOut(
+        `${ui.statusLine(
+          stats.turnsFound ? 'info' : 'muted',
+          `[${adapter.id}] Scanned ${stats.scannedSessions} session(s): found ${stats.turnsFound} turn(s), ${stats.requestsFound} request(s).`
+        )}\n`
+      )
+      if (options.dryRun && stats.turnsFound) {
         writeOut(
           `${ui.statusLine(
             longTurns ? 'warn' : 'info',
             `[${adapter.id}] 每回合超过 ${LEGACY_TURN_REQUEST_LIMIT} 条的部分（本地估算，未核对服务端）`
           )}\n${ui.railLine(`    turns=${longTurns}  requests=${tailRequests}  tokens=${tailTokens}`, 6)}\n`
         )
-        for (const turn of collected.turns.slice(0, 10)) {
-          const tokens = turn.requests.reduce((sum, req) => sum + countTokens(req), 0)
-          writeOut(
-            `${ui.railLine(`    • ${turn.turnId}  ${turn.endedAt}  project=${turn.projectKey ?? '-'}  reqs=${turn.requests.length}  tokens=${tokens}`, 6)}\n`
-          )
-        }
-        if (collected.turns.length > 10) {
-          writeOut(`${ui.railLine(`    ... and ${collected.turns.length - 10} more turn(s)`, 6)}\n`)
-        }
+        for (const sample of samples) writeOut(ui.railLine(sample, 6) + '\n')
+        if (stats.turnsFound > 10)
+          writeOut(ui.railLine(`    ... and ${stats.turnsFound - 10} more turn(s)`, 6) + '\n')
       }
-
-      if (collected.turns.length > 0 || collected.cursorUpdates.length > 0) {
-        harnessBatches.push({
-          harnessId: adapter.id,
-          ...(scanState ? { scanState } : {}),
-          turns: collected.turns,
-          cursorUpdates: options.since
-            ? (collected.partialCursorUpdates ?? collected.cursorUpdates)
-            : collected.cursorUpdates,
-        })
-      }
+      if (abortedEarly) break
     }
 
     const totalSessions = adapterStats.reduce((sum, item) => sum + item.scannedSessions, 0)
@@ -287,37 +363,6 @@ export async function runHistoricalSync(
       }
     }
 
-    const spool = new DiskSpoolStore({
-      spoolDir: paths.spoolDir,
-      deadLetterDir: paths.deadLetterDir,
-    })
-    const reporter = new TelemetryReporter({
-      config,
-      spool,
-      logger,
-      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-    })
-
-    const targetUpstreams =
-      options.targetUpstreams && options.targetUpstreams.length > 0
-        ? options.targetUpstreams
-        : undefined
-    const names = reporter.getTargetUpstreams(targetUpstreams).map((u) => u.name)
-    const durable =
-      !config.disabled && names.length > 0 && names.length === reporter.getEnabledUpstreams().length
-    if (durable) {
-      for (const scan of scans) await scan.invalidateStaleCursors()
-    }
-    const commitScans = async (allDelivered: boolean) => {
-      if (!durable) return
-      for (const scan of scans) {
-        await scan.commit(allDelivered).catch((error) => {
-          logger.warn('Scan cache write failed. The next sync will rescan.', {
-            error: String(error),
-          })
-        })
-      }
-    }
     if (totalTurns === 0) {
       const pending = config.disabled ? {} : await spool.countPendingByUpstream(names)
       if (Object.values(pending).some((count) => count > 0)) {
@@ -349,20 +394,9 @@ export async function runHistoricalSync(
       }
     }
 
-    const chunkSize = Math.max(1, Math.floor(options.chunkSize ?? DEFAULT_SYNC_CHUNK_SIZE))
-
     writeOut(`${ui.railLine()}\n`)
-    const { summary, abortedEarly } = await flushBatchesInChunks({
-      batches: harnessBatches,
-      totalTurns,
-      chunkSize,
-      reporter,
-      spool,
-      cursorStore,
-      targetUpstreams,
-      disabled: config.disabled,
-      progress,
-    })
+    const summary = canSend ? await delivery.finish() : await reporter.flush()
+    abortedEarly ||= delivery.paused
     writeOut(formatFlushSummary('Flush result', summary, ui))
     if (abortedEarly) {
       writeOut(
@@ -414,7 +448,10 @@ function sessionKey(turn: TelemetryTurnIngestInput): string {
  * Maps each SessionCursor update to the turn index within its harness batch whose
  * successful delivery guarantees all turns belonging to that session have been flushed.
  */
-function indexCursorCommitPoints(batch: HarnessSyncBatch): Map<number, SessionCursor[]> {
+function indexCursorCommitPoints(
+  batch: HarnessSessionBatch,
+  partial: boolean
+): Map<number, SessionCursor[]> {
   const lastTurnIndexBySession = new Map<string, number>()
   for (const [idx, turn] of batch.turns.entries()) {
     lastTurnIndexBySession.set(turn.sessionId, idx)
@@ -422,7 +459,9 @@ function indexCursorCommitPoints(batch: HarnessSyncBatch): Map<number, SessionCu
 
   const byCommitIndex = new Map<number, SessionCursor[]>()
 
-  for (const cursor of batch.cursorUpdates) {
+  for (const cursor of partial
+    ? (batch.partialCursorUpdates ?? batch.cursorUpdates)
+    : batch.cursorUpdates) {
     // Claude and older exports keep subagent watermarks under synthetic
     // keys while emitting turns with the parent sessionId.
     const parent = cursor.sessionId.split(/:(?:agent|subagent):/, 1)[0]!
@@ -441,45 +480,30 @@ function indexCursorCommitPoints(batch: HarnessSyncBatch): Map<number, SessionCu
   return byCommitIndex
 }
 
-async function flushBatchesInChunks(params: {
-  batches: readonly HarnessSyncBatch[]
-  totalTurns: number
-  chunkSize: number
+function createDelivery(params: {
   reporter: TelemetryReporter
   spool: DiskSpoolStore
   cursorStore: FileCursorStore
   targetUpstreams: readonly string[] | undefined
-  disabled: boolean
   progress: SyncProgressRenderer
-}): Promise<{ summary: FlushSummary; abortedEarly: boolean }> {
+  names: string[]
+}) {
   const {
-    batches,
-    totalTurns,
-    chunkSize,
     reporter,
     spool,
     cursorStore,
     targetUpstreams,
-    disabled,
     progress,
+    names: initialTargetNames,
   } = params
-
-  const resolvedTargets = reporter.getTargetUpstreams(targetUpstreams)
-  const initialTargetNames = resolvedTargets.map((u) => u.name)
-  const progressLabel =
-    targetUpstreams && targetUpstreams.length === 1 ? `上传 ${targetUpstreams[0]!}` : '上传进度'
-
-  if (disabled || initialTargetNames.length === 0) {
-    const summary = await reporter.flush(
-      initialTargetNames.length > 0 ? { upstreams: initialTargetNames } : {}
-    )
-    return { summary, abortedEarly: false }
-  }
-
+  const resolvedTargets = reporter
+    .getEnabledUpstreams()
+    .filter((u) => initialTargetNames.includes(u.name))
+  const progressLabel = targetUpstreams?.length === 1 ? `上传 ${targetUpstreams[0]!}` : '上传进度'
   const canAdvanceCursors = resolvedTargets.length === reporter.getEnabledUpstreams().length
   const run = new FlushRun()
   // An old spool file may be drained before its transcript is reached. Remember
-  // the actual per-turn result for this run, including previous upstream ACKs.
+  // only identities and outcomes, also covering repeated turns in overlapping sources.
   const confirmed = new Map<string, boolean>()
   const failedSessions = new Set<string>()
   const aggregatedByUpstream = new Map<string, UpstreamFlushSummary>(
@@ -498,181 +522,158 @@ async function flushBatchesInChunks(params: {
   )
 
   let missingDeliveries = 0
-  let abortedEarly = false
   let completedBeforeChunk = 0
-  let displayTotal = totalTurns
-
-  progress.update({
-    label: progressLabel,
-    completed: 0,
-    total: displayTotal,
-    labelWidth: 10,
-  })
-
-  outer: for (const batch of batches) {
-    const cursorsByCommitIndex = indexCursorCommitPoints(batch)
-
-    for (let offset = 0; offset < batch.turns.length; offset += chunkSize) {
-      const activeTargetNames = initialTargetNames.filter((name) => !run.state(name).paused)
-      if (activeTargetNames.length === 0) {
-        abortedEarly = true
-        break outer
+  let displayTotal = 0
+  async function send(batch: UploadChunk) {
+    const activeTargetNames = initialTargetNames.filter((name) => !run.state(name).paused)
+    const chunkTurns = batch.turns
+    const queued = await reporter.enqueueTurns(
+      chunkTurns.filter((turn) => !confirmed.has(deliveryKey(turn))),
+      {
+        ...(targetUpstreams ? { targetUpstreams } : {}),
       }
+    )
+    const skippedInChunk = Math.max(0, chunkTurns.length - queued)
 
-      const endIdx = Math.min(offset + chunkSize, batch.turns.length)
-      const chunkTurns = batch.turns.slice(offset, endIdx)
+    let chunkMaxDue = queued
+    const chunkSummary = await reporter.flush({
+      upstreams: activeTargetNames,
+      run,
+      onDelivery: (turn, deliveries) => {
+        // A selectively queued backlog entry may not yet have been staged
+        // for every target. Its later transcript chunk must still enqueue it.
+        if (!initialTargetNames.every((name) => deliveries[name])) return
+        const key = deliveryKey(turn)
+        const success = initialTargetNames.every((name) => {
+          const status = deliveries[name]?.status
+          return status === 'sent' || status === 'duplicate'
+        })
+        if (!success) failedSessions.add(sessionKey(turn))
+        confirmed.set(key, success && confirmed.get(key) !== false)
+      },
+      onProgress: (step) => {
+        displayTotal += Math.max(0, step.total - chunkMaxDue)
+        chunkMaxDue = Math.max(chunkMaxDue, step.total)
+        const currentCompleted = Math.min(
+          displayTotal,
+          completedBeforeChunk + skippedInChunk + step.completed
+        )
+        progress.update({
+          label: progressLabel,
+          completed: currentCompleted,
+          total: displayTotal,
+          labelWidth: 10,
+        })
+      },
+    })
 
-      const queued = await reporter.enqueueTurns(
-        chunkTurns.filter((turn) => !confirmed.has(deliveryKey(turn))),
-        {
-          ...(targetUpstreams ? { targetUpstreams } : {}),
-        }
+    for (const u of chunkSummary.upstreams ?? []) {
+      const agg = aggregatedByUpstream.get(u.name)
+      if (agg) {
+        agg.sent += u.sent
+        agg.duplicates += u.duplicates
+        agg.deferred += u.deferred
+        agg.dropped += u.dropped
+        agg.remaining = u.remaining
+      }
+    }
+
+    for (const turn of chunkTurns) {
+      const delivered = confirmed.get(deliveryKey(turn))
+      if (!delivered) failedSessions.add(sessionKey(turn))
+      if (delivered === undefined) missingDeliveries++
+    }
+
+    const remainingActiveUpstreams = initialTargetNames.filter((name) => !run.state(name).paused)
+
+    if (remainingActiveUpstreams.length > 0) {
+      completedBeforeChunk = Math.min(
+        displayTotal,
+        completedBeforeChunk + skippedInChunk + chunkMaxDue
       )
-      const skippedInChunk = Math.max(0, chunkTurns.length - queued)
+    } else {
+      const maxFinishedInChunk = Math.max(
+        0,
+        ...(chunkSummary.upstreams ?? []).map((u) => u.sent + u.duplicates + u.dropped)
+      )
+      completedBeforeChunk = Math.min(
+        displayTotal,
+        completedBeforeChunk + skippedInChunk + Math.min(chunkMaxDue, maxFinishedInChunk)
+      )
+    }
 
-      let chunkMaxDue = queued
-      let chunkExtraAdjusted = false
-      const chunkSummary = await reporter.flush({
-        upstreams: activeTargetNames,
-        run,
-        onDelivery: (turn, deliveries) => {
-          // A selectively queued backlog entry may not yet have been staged
-          // for every target. Its later transcript chunk must still enqueue it.
-          if (!initialTargetNames.every((name) => deliveries[name])) return
-          const key = deliveryKey(turn)
-          const success = initialTargetNames.every((name) => {
-            const status = deliveries[name]?.status
-            return status === 'sent' || status === 'duplicate'
-          })
-          if (!success) failedSessions.add(sessionKey(turn))
-          confirmed.set(key, success && confirmed.get(key) !== false)
-        },
-        onProgress: (step) => {
-          if (!chunkExtraAdjusted) {
-            chunkExtraAdjusted = true
-            chunkMaxDue = Math.max(queued, step.total)
-            const extraDue = Math.max(0, step.total - queued)
-            if (extraDue > 0) {
-              displayTotal += extraDue
-            }
-          }
-          const currentCompleted = Math.min(
-            displayTotal,
-            completedBeforeChunk + skippedInChunk + step.completed
-          )
-          progress.update({
-            label: progressLabel,
-            completed: currentCompleted,
-            total: displayTotal,
-            labelWidth: 10,
-          })
-        },
-      })
+    await commit(batch, batch.commits)
+    return remainingActiveUpstreams.length === 0
+  }
 
-      for (const u of chunkSummary.upstreams ?? []) {
-        const agg = aggregatedByUpstream.get(u.name)
-        if (agg) {
-          agg.sent += u.sent
-          agg.duplicates += u.duplicates
-          agg.deferred += u.deferred
-          agg.dropped += u.dropped
-          agg.remaining = u.remaining
-        }
-      }
-
-      for (const turn of chunkTurns) {
-        const delivered = confirmed.get(deliveryKey(turn))
-        if (!delivered) failedSessions.add(sessionKey(turn))
-        if (delivered === undefined) missingDeliveries++
-      }
-
-      const remainingActiveUpstreams = initialTargetNames.filter((name) => !run.state(name).paused)
-
-      if (remainingActiveUpstreams.length > 0) {
-        completedBeforeChunk = Math.min(
-          displayTotal,
-          completedBeforeChunk + skippedInChunk + chunkMaxDue
-        )
-      } else {
-        const maxFinishedInChunk = Math.max(
-          0,
-          ...(chunkSummary.upstreams ?? []).map((u) => u.sent + u.duplicates + u.dropped)
-        )
-        completedBeforeChunk = Math.min(
-          displayTotal,
-          completedBeforeChunk + skippedInChunk + Math.min(chunkMaxDue, maxFinishedInChunk)
-        )
-      }
-
-      // Hold an entire session if any earlier chunk lacked a positive
-      // acknowledgement. Other sessions in the same chunk can still commit.
-      if (canAdvanceCursors) {
-        const readyCursors: SessionCursor[] = []
-        for (let idx = offset; idx < endIdx; idx++) {
-          if (failedSessions.has(sessionKey(batch.turns[idx]!))) continue
-          const atIdx = cursorsByCommitIndex.get(idx)
-          if (atIdx) readyCursors.push(...atIdx)
-        }
-        if (readyCursors.length) {
-          await cursorStore.setSessions(batch.harnessId, readyCursors)
-          batch.scanState?.confirm(readyCursors)
-        }
-      }
-
-      if (remainingActiveUpstreams.length === 0) {
-        abortedEarly = true
-        break outer
-      }
+  async function commit(batch: UploadChunk, candidates: CursorCommit[]) {
+    if (!canAdvanceCursors || !candidates.length) return
+    const ready: SessionCursor[] = []
+    for (const { key, updates } of candidates) {
+      if (!failedSessions.has(key)) ready.push(...updates)
+    }
+    if (ready.length) {
+      await cursorStore.setSessions(batch.harnessId, ready)
+      batch.scanState?.confirm(ready)
     }
   }
 
-  const finalRemainingTotal = await spool.count()
-  const finalPendingByUpstream = await spool.countPendingByUpstream(initialTargetNames)
+  async function finish(): Promise<FlushSummary> {
+    const finalRemainingTotal = await spool.count()
+    const finalPendingByUpstream = await spool.countPendingByUpstream(initialTargetNames)
 
-  let sent = 0
-  let duplicates = 0
-  let deferred = 0
-  let dropped = 0
-  const upstreamSummaries: UpstreamFlushSummary[] = []
+    let sent = 0
+    let duplicates = 0
+    let deferred = 0
+    let dropped = 0
+    const upstreamSummaries: UpstreamFlushSummary[] = []
 
-  for (const name of initialTargetNames) {
-    const agg = aggregatedByUpstream.get(name)!
-    agg.remaining = finalPendingByUpstream[name] ?? 0
-    // Paused upstreams have pending files staged by later chunks too.
-    agg.deferred = Math.max(agg.deferred, agg.remaining)
-    sent += agg.sent
-    duplicates += agg.duplicates
-    deferred += agg.deferred
-    dropped += agg.dropped
-    upstreamSummaries.push(agg)
-  }
+    for (const name of initialTargetNames) {
+      const agg = aggregatedByUpstream.get(name)!
+      agg.remaining = finalPendingByUpstream[name] ?? 0
+      // Paused upstreams have pending files staged by later chunks too.
+      agg.deferred = Math.max(agg.deferred, agg.remaining)
+      sent += agg.sent
+      duplicates += agg.duplicates
+      deferred += agg.deferred
+      dropped += agg.dropped
+      upstreamSummaries.push(agg)
+    }
 
-  const targetMaxRemaining = upstreamSummaries.reduce((max, u) => Math.max(max, u.remaining), 0)
-  // Absence of a delivery event (for example a malformed empty turn) is never success.
-  deferred += missingDeliveries
-  const hasIncompleteDelivery = deferred > 0 || dropped > 0
-  abortedEarly ||= initialTargetNames.some((name) => run.state(name).paused)
-  const finalCompleted = hasIncompleteDelivery
-    ? Math.min(completedBeforeChunk, Math.max(0, displayTotal - targetMaxRemaining))
-    : displayTotal
+    const targetMaxRemaining = upstreamSummaries.reduce((max, u) => Math.max(max, u.remaining), 0)
+    // Absence of a delivery event (for example a malformed empty turn) is never success.
+    deferred += missingDeliveries
+    const hasIncompleteDelivery = deferred > 0 || dropped > 0
+    const finalCompleted = hasIncompleteDelivery
+      ? Math.min(completedBeforeChunk, Math.max(0, displayTotal - targetMaxRemaining))
+      : displayTotal
 
-  progress.finish({
-    label: progressLabel,
-    completed: finalCompleted,
-    total: displayTotal,
-    labelWidth: 10,
-    incomplete: hasIncompleteDelivery,
-  })
+    progress.finish({
+      label: progressLabel,
+      completed: finalCompleted,
+      total: displayTotal,
+      labelWidth: 10,
+      incomplete: hasIncompleteDelivery,
+    })
 
-  return {
-    summary: {
+    return {
       sent,
       duplicates,
       deferred,
       dropped,
       remaining: finalRemainingTotal,
       upstreams: upstreamSummaries,
+    }
+  }
+  return {
+    send,
+    commit,
+    finish,
+    discover(count: number) {
+      displayTotal += count
     },
-    abortedEarly,
+    get paused() {
+      return initialTargetNames.some((name) => run.state(name).paused)
+    },
   }
 }

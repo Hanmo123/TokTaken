@@ -6,32 +6,35 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import {
   buildWindowsRunner,
+  collectSessionBatches,
   evaluatePluginVersionStatus,
   extractPluginVersionFromContent,
-  identifyHookRuntime,
   formatPluginVersionDetail,
   formatShellPluginVersionHeader,
+  identifyHookRuntime,
   normalizeModelIdentifier,
+  orderedMap,
   readIncrementalJsonlLines,
   resolvePackageVersion,
   resolvePluginVersion,
   resolveProjectKey,
+  sessionBatch,
   toValidIsoTimestamp,
-  type CursorStoreLike,
   type HarnessAdapter,
   type HarnessHookContext,
   type HarnessHookOutput,
   type HarnessInstallOptions,
   type HarnessInstallResult,
+  type HarnessSessionBatch,
   type HarnessStatusInfo,
   type HarnessStatusOptions,
+  type HarnessSyncDeps,
   type HarnessSyncOptions,
   type HarnessSyncOutput,
   type HarnessUninstallResult,
   type RealtimeFileCursor,
-  type ReporterLogger,
   type SessionCursor,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import {
   REALTIME_MAX_REQUESTS_PER_BATCH,
   type TelemetryRealtimeIngestInput,
@@ -403,25 +406,29 @@ export class CodexHarnessAdapter implements HarnessAdapter {
 
   async collectTurns(
     options: HarnessSyncOptions,
-    deps: { cursorStore: CursorStoreLike; logger: ReporterLogger }
+    deps: HarnessSyncDeps
   ): Promise<HarnessSyncOutput> {
+    return collectSessionBatches(this.streamTurns(options, deps))
+  }
+
+  async *streamTurns(
+    options: HarnessSyncOptions,
+    deps: HarnessSyncDeps
+  ): AsyncGenerator<HarnessSessionBatch> {
     const roots = options.dataDir
       ? [path.resolve(options.dataDir)]
-      : [
-          this.getDefaultSessionsDir(),
-          path.join(this.codexHome, 'archived_sessions'),
-        ].filter((dir) => existsSync(dir))
+      : [this.getDefaultSessionsDir(), path.join(this.codexHome, 'archived_sessions')].filter(
+          (dir) => existsSync(dir)
+        )
 
     if (roots.length === 0) {
-      return { turns: [], scannedSessions: 0, cursorUpdates: [] }
+      return
     }
 
     const now = new Date()
     const version = await this.detectBinaryVersion()
-    const turns: TelemetryTurnIngestInput[] = []
-    const cursorUpdates: SessionCursor[] = []
     const seenSessions = new Set<string>()
-    let scannedSessions = 0
+    let turnsFound = 0
 
     const files = await discoverRolloutFiles(roots)
     const totalFiles = files.length
@@ -429,44 +436,48 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       options.onProgress?.({ completed: 0, total: totalFiles, turnsFound: 0 })
     }
 
-    for (const [idx, filePath] of files.entries()) {
+    const reads = orderedMap(files, options.concurrency, async (filePath) => {
+      const inferredId = inferSessionIdFromFilename(filePath)
+      if (options.sessionId && inferredId !== options.sessionId) return undefined
+
+      const fileStat = await stat(filePath).catch(() => null)
+      if (!fileStat) return undefined
+      // On Windows an open rollout may retain an old mtime until its last handle closes.
+      if (!this.windows && options.since && fileStat.mtime < options.since) return undefined
+
+      const scan = await options.scanState?.inspect(filePath)
+      if (scan?.mode === 'skip') {
+        const known = scan.previous?.cursors[0]?.sessionId
+        return known ? { sessionId: known, scan, lines: null, filePath } : undefined
+      }
+      const lines = await parseRolloutFile(filePath)
+      if (lines.length === 0) return undefined
+
+      let lastActivity = fileStat.mtimeMs
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const timestamp = Date.parse(lines[i]!.entry.timestamp ?? '')
+        if (!Number.isFinite(timestamp)) continue
+        lastActivity = Math.max(lastActivity, timestamp)
+        break
+      }
+      if (options.since && lastActivity < options.since.getTime()) return undefined
+
+      const prelimSessionId = extractSessionIdQuick(lines) ?? inferredId
+      if (options.sessionId && prelimSessionId !== options.sessionId) return undefined
+      return { sessionId: prelimSessionId, scan, lines, filePath }
+    })
+    let completed = 0
+    for await (const item of reads) {
       try {
-        const inferredId = inferSessionIdFromFilename(filePath)
-        if (options.sessionId && inferredId !== options.sessionId) continue
-
-        const fileStat = await stat(filePath).catch(() => null)
-        if (!fileStat) continue
-        // On Windows an open rollout may retain an old mtime until its last handle closes.
-        if (!this.windows && options.since && fileStat.mtime < options.since) continue
-
-        const scan = await options.scanState?.inspect(filePath)
-        if (scan?.mode === 'skip') {
-          const known = scan.previous?.cursors[0]?.sessionId
-          if (known && !seenSessions.has(known)) {
-            seenSessions.add(known)
-            scannedSessions++
-          }
+        // Deduplicate in discovery order even if a later read finishes first.
+        if (!item || seenSessions.has(item.sessionId)) continue
+        seenSessions.add(item.sessionId)
+        const { sessionId: prelimSessionId, scan, lines, filePath } = item
+        if (!lines) {
+          yield sessionBatch(options.since)
           continue
         }
-        const lines = await parseRolloutFile(filePath)
-        if (lines.length === 0) continue
-
-        let lastActivity = fileStat.mtimeMs
-        for (let i = lines.length - 1; i >= 0; i--) {
-          const timestamp = Date.parse(lines[i]!.entry.timestamp ?? '')
-          if (!Number.isFinite(timestamp)) continue
-          lastActivity = Math.max(lastActivity, timestamp)
-          break
-        }
-        if (options.since && lastActivity < options.since.getTime()) continue
-
-        const prelimSessionId =
-          extractSessionIdQuick(lines) ?? inferredId
-        if (options.sessionId && prelimSessionId !== options.sessionId) continue
-        if (seenSessions.has(prelimSessionId)) continue
-        seenSessions.add(prelimSessionId)
-        scannedSessions += 1
-
+        const cursorUpdates: SessionCursor[] = []
         const cursor = options.includeReported
           ? null
           : await (scan?.cursor(prelimSessionId) ??
@@ -482,10 +493,6 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         const filteredTurns = options.since
           ? extracted.turns.filter((turn) => Date.parse(turn.endedAt) >= options.since!.getTime())
           : extracted.turns
-        if (filteredTurns.length > 0) {
-          turns.push(...filteredTurns)
-        }
-
         if (extracted.highestReportedLineIndex !== null) {
           const lastTurn = extracted.turns[extracted.turns.length - 1]
           cursorUpdates.push({
@@ -505,27 +512,11 @@ export class CodexHarnessAdapter implements HarnessAdapter {
           ],
           extracted.pendingTurns > 0
         )
+        turnsFound += filteredTurns.length
+        yield sessionBatch(options.since, filteredTurns, cursorUpdates)
       } finally {
-        options.onProgress?.({
-          completed: idx + 1,
-          total: totalFiles,
-          turnsFound: turns.length,
-        })
+        options.onProgress?.({ completed: ++completed, total: totalFiles, turnsFound })
       }
-    }
-
-    deps.logger.debug('Collected Codex turns during sync', {
-      harness: this.id,
-      scannedSessions,
-      turns: turns.length,
-    })
-
-    return {
-      turns,
-      scannedSessions,
-      ...(options.since
-        ? { cursorUpdates: [], partialCursorUpdates: cursorUpdates }
-        : { cursorUpdates }),
     }
   }
 

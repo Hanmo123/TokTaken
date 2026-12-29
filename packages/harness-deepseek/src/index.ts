@@ -2,7 +2,14 @@ import { readdir } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import * as zlib from 'node:zlib'
-import type { HarnessAdapter, HarnessSyncOutput } from '@toktaken/harness-core'
+import {
+  collectSessionBatches,
+  orderedMap,
+  sessionBatch,
+  type HarnessAdapter,
+  type HarnessSyncDeps,
+  type HarnessSyncOptions,
+} from '@toktaken/harness-core'
 import { id, parseSession } from './session.js'
 
 async function sessions(root: string): Promise<string[]> {
@@ -30,7 +37,7 @@ export function createDeepSeekAdapter(options: { homeDir?: string } = {}): Harne
   }
   return {
     id,
-    aliases: ['dsh'],
+    aliases: ['dsh', 'deepseek'],
     displayName,
     description,
     supportedEvents: [],
@@ -49,34 +56,40 @@ export function createDeepSeekAdapter(options: { homeDir?: string } = {}): Harne
         details: [description],
       }
     },
-    async collectTurns(opts, { cursorStore, logger }) {
-      const files = await sessions(opts.dataDir ?? root)
-      const result: HarnessSyncOutput = {
-        turns: [],
-        cursorUpdates: [],
-        scannedSessions: files.length,
-      }
+    collectTurns(opts, deps) {
+      return collectSessionBatches(this.streamTurns!(opts, deps))
+    },
+    async *streamTurns(opts: HarnessSyncOptions, { cursorStore, logger }: HarnessSyncDeps) {
       if (typeof zlib.zstdDecompressSync !== 'function') {
         const skippedReason =
           'DeepSeek Harness requires Zstandard. Upgrade to Node.js 22.15+ or 24+.'
         logger.warn(skippedReason)
-        return { ...result, scannedSessions: 0, skippedReason }
+        yield { ...sessionBatch(undefined, [], [], 0), skippedReason }
+        return
       }
-      if (opts.since) result.partialCursorUpdates = []
-      const updates = result.partialCursorUpdates ?? result.cursorUpdates
+      const files = await sessions(opts.dataDir ?? root)
       const seen = new Set<string>()
-      for (const [index, file] of files.entries()) {
-        try {
-          const scan = await opts.scanState?.inspect(file)
-          if (scan?.mode === 'skip') continue
-          // Keep JSON parsing errors out of logs: they can contain transcript excerpts.
-          const session = await parseSession(file, opts.sessionId).catch(() => {
-            logger.warn('Skipped unreadable DSH session. Retry sync after writes finish.', {
-              index,
-            })
-            return undefined
+      const reads = orderedMap(files, opts.concurrency, async (file, index) => {
+        const scan = await opts.scanState?.inspect(file)
+        if (scan?.mode === 'skip') return undefined
+        // Keep JSON parsing errors out of logs: they can contain transcript excerpts.
+        const session = await parseSession(file, opts.sessionId).catch(() => {
+          logger.warn('Skipped unreadable DSH session. Retry sync after writes finish.', {
+            index,
           })
-          if (!session) continue
+          return undefined
+        })
+        return session ? { session, scan } : undefined
+      })
+      let completed = 0
+      let turnsFound = 0
+      for await (const item of reads) {
+        const result = sessionBatch(opts.since)
+        // Session IDs live inside compressed headers. Copies can overlap.
+        if (files.length > 1) result.sharedCursors = true
+        if (item) {
+          const { session, scan } = item
+          const updates = result.partialCursorUpdates ?? result.cursorUpdates
           const { sessionId, parts } = session
           const cursor = opts.includeReported
             ? null
@@ -105,15 +118,11 @@ export function createDeepSeekAdapter(options: { homeDir?: string } = {}): Harne
             ],
             session.pending
           )
-        } finally {
-          opts.onProgress?.({
-            completed: index + 1,
-            total: files.length,
-            turnsFound: result.turns.length,
-          })
         }
+        turnsFound += result.turns.length
+        opts.onProgress?.({ completed: ++completed, total: files.length, turnsFound })
+        yield result
       }
-      return result
     },
   }
 }

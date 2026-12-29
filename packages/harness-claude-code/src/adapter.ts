@@ -5,33 +5,36 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import {
+  collectSessionBatches,
   evaluatePluginVersionStatus,
   extractPluginVersionFromContent,
-  identifyHookRuntime,
   formatPluginVersionDetail,
   formatShellPluginVersionHeader,
+  identifyHookRuntime,
   normalizeModelIdentifier,
+  orderedMap,
   readIncrementalJsonlLines,
   resolvePackageVersion,
   resolvePluginVersion,
   resolveProjectKey,
+  sessionBatch,
   toValidIsoTimestamp,
-  type CursorStoreLike,
   type HarnessAdapter,
   type HarnessHookContext,
   type HarnessHookOutput,
   type HarnessInstallOptions,
   type HarnessInstallResult,
+  type HarnessSessionBatch,
   type HarnessStatusInfo,
   type HarnessStatusOptions,
+  type HarnessSyncDeps,
   type HarnessSyncOptions,
   type HarnessSyncOutput,
   type HarnessUninstallResult,
   type RealtimeFileCursor,
-  type ReporterLogger,
   type SessionCursor,
   type TranscriptAnchor,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import {
   REALTIME_MAX_REQUESTS_PER_BATCH,
   type TelemetryRealtimeIngestInput,
@@ -379,15 +382,19 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
 
   async collectTurns(
     options: HarnessSyncOptions,
-    deps: { cursorStore: CursorStoreLike; logger: ReporterLogger }
+    deps: HarnessSyncDeps
   ): Promise<HarnessSyncOutput> {
+    return collectSessionBatches(this.streamTurns(options, deps))
+  }
+
+  async *streamTurns(
+    options: HarnessSyncOptions,
+    deps: HarnessSyncDeps
+  ): AsyncGenerator<HarnessSessionBatch> {
     const root = options.dataDir ? path.resolve(options.dataDir) : this.getDefaultProjectsDir()
-    if (!existsSync(root)) return { turns: [], scannedSessions: 0, cursorUpdates: [] }
+    if (!existsSync(root)) return
 
     const now = new Date()
-    const turns: TelemetryTurnIngestInput[] = []
-    const cursorUpdates: SessionCursor[] = []
-    let scannedSessions = 0
     const collectFile = async (
       filePath: string,
       input: Omit<ProcessOptions, 'cursor' | 'finalize' | 'now'>
@@ -422,8 +429,6 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
         ...(role ? { subagentRole: role } : {}),
         ...(previous ? { previous } : {}),
       })
-      turns.push(...result.turns)
-      if (result.cursorUpdate) cursorUpdates.push(result.cursorUpdate)
       if (scan && result.anchorLine !== undefined) {
         const anchor = window.anchorAt(result.anchorLine)
         if (anchor) {
@@ -449,6 +454,7 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
     }
 
     const candidates: Array<{ projectPath: string; sessionId: string; filePath: string }> = []
+    const sourceCounts = new Map<string, number>()
     const projectDirs = await readdir(root, { withFileTypes: true }).catch(() => [])
     for (const projectDir of projectDirs) {
       if (!projectDir.isDirectory()) continue
@@ -458,6 +464,7 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
         if (!file.isFile() || !file.name.endsWith('.jsonl')) continue
         const sessionId = file.name.slice(0, -'.jsonl'.length)
         if (options.sessionId && sessionId !== options.sessionId) continue
+        sourceCounts.set(sessionId, (sourceCounts.get(sessionId) ?? 0) + 1)
         candidates.push({
           projectPath,
           sessionId,
@@ -471,15 +478,17 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
       options.onProgress?.({ completed: 0, total: totalCandidates, turnsFound: 0 })
     }
 
-    for (const [idx, candidate] of candidates.entries()) {
-      const { projectPath, sessionId, filePath } = candidate
-      try {
-        scannedSessions += 1
+    const batches = orderedMap(
+      candidates,
+      options.concurrency,
+      async ({ projectPath, sessionId, filePath }) => {
         const main = await collectFile(filePath, { sessionId, cursorKey: sessionId, kind: 'main' })
-        // Never use a parent's mtime or cache hit to prune its subagent directory.
+        const turns = main?.turns ?? []
+        const updates = main?.cursorUpdate ? [main.cursorUpdate] : []
+        // Agent cursors share the parent's session ACK. Keep the family in one batch.
         for (const agent of await listSubagentTranscripts(path.join(projectPath, sessionId))) {
           const parentTurnId = main?.agentTurnLinks.get(agent.agentId)
-          await collectFile(agent.filePath, {
+          const child = await collectFile(agent.filePath, {
             sessionId,
             cursorKey: subagentCursorKey(sessionId, agent.agentId),
             kind: 'subagent',
@@ -488,30 +497,24 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
             ...(main?.cwd ? { fallbackCwd: main.cwd } : {}),
             ...(main?.version ? { fallbackVersion: main.version } : {}),
           })
+          if (!child) continue
+          for (const turn of child.turns) turns.push(turn)
+          if (child.cursorUpdate) updates.push(child.cursorUpdate)
         }
-      } finally {
-        options.onProgress?.({
-          completed: idx + 1,
-          total: totalCandidates,
-          turnsFound: turns.length,
-        })
+        const filtered = options.since
+          ? turns.filter((turn) => Date.parse(turn.endedAt) >= options.since!.getTime())
+          : turns
+        const batch = sessionBatch(options.since, filtered, updates)
+        if (sourceCounts.get(sessionId)! > 1) batch.sharedCursors = true
+        return batch
       }
-    }
-
-    const filtered = options.since
-      ? turns.filter((turn) => Date.parse(turn.endedAt) >= options.since!.getTime())
-      : turns
-    deps.logger.debug('Collected Claude Code turns during sync', {
-      harness: this.id,
-      scannedSessions,
-      turns: filtered.length,
-    })
-    return {
-      turns: filtered,
-      scannedSessions,
-      ...(options.since
-        ? { cursorUpdates: [], partialCursorUpdates: cursorUpdates }
-        : { cursorUpdates }),
+    )
+    let completed = 0
+    let turnsFound = 0
+    for await (const batch of batches) {
+      turnsFound += batch.turns.length
+      options.onProgress?.({ completed: ++completed, total: totalCandidates, turnsFound })
+      yield batch
     }
   }
 

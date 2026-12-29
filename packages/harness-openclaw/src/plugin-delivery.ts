@@ -9,7 +9,7 @@ import {
   type ReporterLogger,
   type ReporterPaths,
   type ResolvedReporterConfig,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import {
   REALTIME_MAX_REQUESTS_PER_BATCH,
   type TelemetryRealtimeIngestInput,

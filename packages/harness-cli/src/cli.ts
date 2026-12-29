@@ -1,22 +1,14 @@
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import {
-  createReporterLogger,
-  DiskSpoolStore,
-  FileCursorStore,
-  FileRealtimeCursorStore,
   loadReporterConfig,
   maskDeviceKey,
   normalizeUpstreamName,
-  RelayClient,
   RelayServer,
   removeUpstreamConfig,
   resolveReporterPaths,
-  TelemetryReporter,
   updateStoredConfig,
   updateUpstreamConfig,
   upsertUpstreamConfig,
-  type HarnessRegistry,
+  HarnessRegistry,
   type ReporterPaths,
 } from '@toktaken/harness-core'
 import type { OpenBrowserFn } from './browser.js'
@@ -40,7 +32,9 @@ import {
   updateHarnessesToBundledVersion,
 } from './plugin-updates.js'
 import { createTerminalPromptAdapter, type PromptAdapter } from './prompts.js'
-import { createDefaultHarnessRegistry } from './registry.js'
+import { loadAdapter } from './adapter-loader.js'
+import { parseSimpleFlags, resolveDefaultCliEntryPath } from './arguments.js'
+import { runHook } from './hook.js'
 import { runSetupWizard, runUpstreamAuthorizationWizard } from './setup-wizard.js'
 import {
   isSyncCapableAdapter,
@@ -68,7 +62,21 @@ export interface CliRunOptions {
 export async function runCli(options: CliRunOptions): Promise<number> {
   const env = options.env ?? process.env
   const paths = options.paths ?? resolveReporterPaths({ env })
-  const registry = options.registry ?? createDefaultHarnessRegistry()
+  const [command, ...rest] = options.argv
+  if (command === 'hook') return runHook(options)
+  const target = ['sync', 'install', 'update', 'uninstall'].includes(command ?? '')
+    ? parseSimpleFlags(rest).positionals[0]
+    : undefined
+  const targeted = !options.registry && target && target !== 'all'
+  const registry =
+    options.registry ??
+    (targeted
+      ? new HarnessRegistry()
+      : (await import('./registry.js')).createDefaultHarnessRegistry())
+  if (targeted) {
+    const adapter = await loadAdapter(target)
+    if (adapter) registry.register(adapter)
+  }
   const prompts = options.prompts ?? createTerminalPromptAdapter()
   const writeOut = options.stdout ?? ((chunk: string) => process.stdout.write(chunk))
   const writeErr = options.stderr ?? ((chunk: string) => process.stderr.write(chunk))
@@ -83,15 +91,9 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       }),
   })
 
-  const [command, ...rest] = options.argv
-  if (['install', 'update', 'uninstall', 'hook'].includes(command ?? '')) {
-    const target = parseSimpleFlags(rest).positionals[0]
+  if (['install', 'update', 'uninstall'].includes(command ?? '')) {
     const adapter = target && registry.get(target)
     if (adapter && adapter.syncOnly) {
-      if (command === 'hook') {
-        writeOut('{}\n')
-        return 0
-      }
       writeErr(adapter.description + '\n')
       return 1
     }
@@ -109,7 +111,6 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     }
   }
   const skipThemeProbe =
-    command === 'hook' ||
     command === '--version' ||
     command === '-v' ||
     rest.includes('--json') ||
@@ -220,21 +221,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       case 'update':
         return await handleUpdate(rest, registry, cliEntryPath, writeOut, ui)
       case 'uninstall':
-        return await handleUninstall(rest, registry, paths, writeOut, writeErr, ui)
+        return await handleUninstall(rest, registry, paths, writeOut, writeErr, ui, Boolean(targeted))
       case 'status':
         await handleStatus(rest, registry, paths, env, writeOut, ui, options.fetchImpl)
         return 0
-      case 'hook':
-        return await handleHook(
-          rest,
-          registry,
-          paths,
-          env,
-          cliEntryPath,
-          options.stdinText,
-          writeOut,
-          options.fetchImpl
-        )
       case 'sync':
         return await handleSync(
           rest,
@@ -811,7 +801,8 @@ async function handleUninstall(
   paths: ReporterPaths,
   writeOut: (s: string) => void,
   writeErr: (s: string) => void,
-  ui: CliUi
+  ui: CliUi,
+  targeted: boolean
 ): Promise<number> {
   const parsed = parseSimpleFlags(args)
   const target = parsed.positionals[0]
@@ -838,7 +829,10 @@ async function handleUninstall(
       )}\n`
     )
   }
-  await stopRelayIfNoPluginsInstalled({ registry, paths, ...(targetDir ? { targetDir } : {}) })
+  // A targeted registry cannot prove that the last plugin was removed.
+  if (!targeted || !(await import('./plugin-presence.js')).hasManagedPlugin(targetDir)) {
+    await stopRelayIfNoPluginsInstalled({ registry, paths, ...(targetDir ? { targetDir } : {}) })
+  }
   writeOut(`${ui.railLine()}\n${ui.footer(`Removed ${removedCount} harness(es)`)}\n`)
   return 0
 }
@@ -865,127 +859,6 @@ async function handleStatus(
   })
 }
 
-async function handleHook(
-  args: string[],
-  registry: HarnessRegistry,
-  paths: ReporterPaths,
-  env: NodeJS.ProcessEnv,
-  cliEntryPath: string,
-  stdinOverride: string | undefined,
-  writeOut: (s: string) => void,
-  fetchImpl?: typeof fetch
-): Promise<number> {
-  const parsed = parseSimpleFlags(args)
-  const harnessId = parsed.positionals[0]
-  const event = parsed.positionals[1] ?? 'Stop'
-  const syncMode = Boolean(parsed.flags.sync)
-
-  const config = await loadReporterConfig({ paths, env })
-  const logger = createReporterLogger({ logFile: paths.logFile, debug: config.debug })
-  let stdoutPayload: Record<string, unknown> = {}
-
-  try {
-    if (!harnessId) {
-      logger.warn('Hook invoked without harness ID')
-      writeOut(`${JSON.stringify(stdoutPayload)}\n`)
-      return 0
-    }
-
-    const adapter = registry.get(harnessId)
-    if (!adapter) {
-      logger.warn('Hook invoked for unknown harness', { harnessId, event })
-      writeOut(`${JSON.stringify(stdoutPayload)}\n`)
-      return 0
-    }
-    if (adapter.defaultHookStdout) {
-      stdoutPayload = adapter.defaultHookStdout
-    }
-
-    const rawStdin = stdinOverride ?? (await readAllStdin())
-    const cursorStore = new FileCursorStore(paths.cursorDir)
-    const realtimeCursorStore = new FileRealtimeCursorStore(paths.realtimeCursorDir)
-    const hookOutput = await adapter.handleHook({
-      event,
-      rawStdin,
-      cliCommand: { nodePath: process.execPath, cliEntryPath },
-      config,
-      cursorStore,
-      realtimeCursorStore,
-      logger,
-      now: new Date(),
-    })
-
-    stdoutPayload = hookOutput.stdoutJson
-
-    if (!config.disabled) {
-      const relayClient = new RelayClient({
-        socketPath: paths.relaySocketPath,
-        logger,
-      })
-      const spawnSpec = !fetchImpl
-        ? { nodePath: process.execPath, cliEntryPath, env }
-        : undefined
-
-      // Empty reads may still advance over non-usage lines. Retry rejected pulses from the old offset.
-      const accepted = await relayClient.sendRealtime(hookOutput.realtime ?? [], spawnSpec)
-      if (
-        accepted &&
-        hookOutput.realtimeCursorUpdates &&
-        hookOutput.realtimeCursorUpdates.length > 0
-      ) {
-        await realtimeCursorStore.setMany(adapter.id, hookOutput.realtimeCursorUpdates)
-      }
-
-      if (hookOutput.turns.length > 0) {
-        const spool = new DiskSpoolStore({
-          spoolDir: paths.spoolDir,
-          deadLetterDir: paths.deadLetterDir,
-        })
-        const reporter = new TelemetryReporter({
-          config,
-          spool,
-          logger,
-          ...(fetchImpl ? { fetchImpl } : {}),
-        })
-        const queued = await reporter.enqueueTurns(hookOutput.turns)
-        if (hookOutput.cursorUpdates && hookOutput.cursorUpdates.length > 0) {
-          await cursorStore.setSessions(adapter.id, hookOutput.cursorUpdates)
-        }
-
-        if (queued > 0) {
-          logger.info('Enqueued telemetry turns from lifecycle hook', {
-            harness: adapter.id,
-            event,
-            queued,
-            upstreams: reporter.getEnabledUpstreams().map((u) => u.name),
-          })
-          await relayClient.requestFlush(
-            {
-              wait: syncMode,
-              fallback: {
-                reporter,
-                nodePath: process.execPath,
-                cliEntryPath,
-              },
-            },
-            spawnSpec
-          )
-        }
-      }
-    }
-  } catch (error) {
-    // Hooks MUST fail open and never break the host coding agent.
-    logger.error('Unhandled error in hook execution (failed open)', {
-      harnessId,
-      event,
-      error: error instanceof Error ? error.message : String(error),
-    })
-  }
-
-  writeOut(`${JSON.stringify(stdoutPayload)}\n`)
-  return 0
-}
-
 async function handleSync(
   args: string[],
   registry: HarnessRegistry,
@@ -1001,7 +874,7 @@ async function handleSync(
   const target = parsed.positionals[0]
   if (!target) {
     writeErr(
-      'Usage: toktaken sync <harness|all> [--since 24h|7d|<iso>] [--session <id>] [--data-dir <path>] [--upstream <name>] [--include-reported] [--dry-run]\n'
+      'Usage: toktaken sync <harness|all> [--since 24h|7d|<iso>] [--session <id>] [--data-dir <path>] [--upstream <name>] [--concurrency <1-16>] [--include-reported] [--dry-run]\n'
     )
     return 1
   }
@@ -1011,7 +884,7 @@ async function handleSync(
       ? registry.list().filter(isSyncCapableAdapter)
       : [registry.require(target)]
 
-  if (target !== 'all' && !adapters[0]?.collectTurns) {
+  if (target !== 'all' && (!adapters[0] || !isSyncCapableAdapter(adapters[0]))) {
     writeErr(`Harness "${adapters[0]?.id ?? target}" does not support offline sync.\n`)
     return 1
   }
@@ -1040,7 +913,20 @@ async function handleSync(
   const includeReported = Boolean(parsed.flags['include-reported'])
   const dryRun = Boolean(parsed.flags['dry-run'])
 
+  const concurrency =
+    parsed.flags.concurrency === undefined ? undefined : Number(parsed.flags.concurrency)
+  if (
+    concurrency !== undefined &&
+    (parsed.flags.concurrency === true ||
+      !Number.isInteger(concurrency) ||
+      concurrency < 1 ||
+      concurrency > 16)
+  ) {
+    writeErr('Expected --concurrency <1-16>.\n')
+    return 1
+  }
   const result = await runHistoricalSync({
+    ...(concurrency !== undefined ? { concurrency } : {}),
     adapters,
     paths,
     env,
@@ -1158,54 +1044,6 @@ async function handleRelay(
   return 1
 }
 
-async function readAllStdin(): Promise<string> {
-  if (process.stdin.isTTY) {
-    return ''
-  }
-  const chunks: Buffer[] = []
-  for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
-  }
-  return Buffer.concat(chunks).toString('utf8')
-}
-
-function parseSimpleFlags(args: string[]): {
-  positionals: string[]
-  flags: Record<string, string | boolean>
-} {
-  const positionals: string[] = []
-  const flags: Record<string, string | boolean> = {}
-
-  for (let i = 0; i < args.length; i += 1) {
-    const token = args[i]
-    if (!token) continue
-    if (token.startsWith('--')) {
-      const eqIdx = token.indexOf('=')
-      if (eqIdx > 2) {
-        flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1)
-      } else {
-        const key = token.slice(2)
-        const next = args[i + 1]
-        if (next && !next.startsWith('--')) {
-          flags[key] = next
-          i += 1
-        } else {
-          flags[key] = true
-        }
-      }
-    } else {
-      positionals.push(token)
-    }
-  }
-
-  return { positionals, flags }
-}
-
-function resolveDefaultCliEntryPath(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url))
-  return path.join(here, 'bin.js')
-}
-
 export function formatHelpText(
   registry: HarnessRegistry,
   ui: CliUi = createCliUi({ useColor: false })
@@ -1224,7 +1062,7 @@ export function formatHelpText(
     ['update [harness|all]', 'Update outdated installed Harness plugins to match CLI version (--verbose)'],
     ['uninstall <harness|all>', 'Uninstall telemetry hook/plugin for a harness'],
     ['status [--json]', 'Check config, all upstreams reachability, spool queue & harnesses'],
-    ['sync <harness|all> [opts]', 'Scan & report historical turns (--include-reported, --since 24h, --dry-run)'],
+    ['sync <harness|all> [opts]', 'Scan & report historical turns (--include-reported, --since 24h, --concurrency 4, --dry-run)'],
     ['flush [options]', 'Upload pending spooled turns (--quiet, --max <n>, --upstream <name>)'],
     ['relay [status|serve|stop]', 'Inspect or control the local multiplexed WebSocket relay'],
     ['doctor [--repair]', 'Run read-only diagnostics or re-queue safe dead letters (--upstream <name>)'],

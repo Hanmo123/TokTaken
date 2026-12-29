@@ -3,7 +3,7 @@ import {
   boundIdentifier,
   resolveProjectKey,
   sanitizeTurnPayload,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import {
   isTelemetryTiming,
   type TelemetryRealtimeIngestInput,

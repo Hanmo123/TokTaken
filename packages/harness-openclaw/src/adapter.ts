@@ -6,34 +6,38 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import {
+  collectSessionBatches,
   evaluatePluginVersionStatus,
   extractPluginVersionFromContent,
   formatPluginVersionDetail,
   identifyHookRuntime,
+  orderedMap,
   resolvePackageVersion,
   resolvePluginVersion,
   scanDigest,
+  sessionBatch,
   sqliteFiles,
-  type CursorStoreLike,
   type HarnessAdapter,
   type HarnessHookContext,
   type HarnessHookOutput,
   type HarnessInstallOptions,
   type HarnessInstallResult,
+  type HarnessSessionBatch,
   type HarnessStatusInfo,
   type HarnessStatusOptions,
+  type HarnessSyncDeps,
   type HarnessSyncOptions,
   type HarnessSyncOutput,
   type HarnessUninstallResult,
-  type ReporterLogger,
   type ScannedSession,
   type SessionCursor,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import type { TelemetryTurnIngestInput } from '@toktaken/shared'
 import {
   discoverOpenClawDataSources,
   readOpenClawJsonlSession,
   readOpenClawSqliteSessions,
+  streamOpenClawSqliteSessions,
 } from './db-reader.js'
 import {
   buildInstalledOpenClawPluginFiles,
@@ -393,48 +397,78 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
 
   async collectTurns(
     options: HarnessSyncOptions,
-    deps: { cursorStore: CursorStoreLike; logger: ReporterLogger }
+    deps: HarnessSyncDeps
   ): Promise<HarnessSyncOutput> {
+    return collectSessionBatches(this.streamTurns(options, deps))
+  }
+
+  async *streamTurns(
+    options: HarnessSyncOptions,
+    deps: HarnessSyncDeps
+  ): AsyncGenerator<HarnessSessionBatch> {
     const dataRoot = options.dataDir ? path.resolve(options.dataDir) : this.stateDir
     const sources = await discoverOpenClawDataSources(dataRoot)
-    if (sources.length === 0) {
-      return { turns: [], scannedSessions: 0, cursorUpdates: [] }
-    }
-
+    if (!sources.length) return
     const now = new Date()
     const version = await this.detectBinaryVersion()
-    const turns: TelemetryTurnIngestInput[] = []
-    const cursorUpdates: SessionCursor[] = []
-    let scannedSessions = 0
-
-    for (const source of sources) {
-      if (source.source === 'sqlite') {
-        const scan = await options.scanState?.inspect(
-          source.filePath,
-          sqliteFiles(source.filePath).slice(1),
-          'sqlite'
-        )
+    let turnsFound = 0
+    let completed = 0
+    const reads = orderedMap(sources, options.concurrency, async (source) => {
+      const sqlite = source.source === 'sqlite'
+      const scan = await options.scanState?.inspect(
+        source.filePath,
+        sqlite ? sqliteFiles(source.filePath).slice(1) : [],
+        sqlite ? 'sqlite' : 'transcript'
+      )
+      const stored =
+        !sqlite && scan?.mode !== 'skip'
+          ? await readOpenClawJsonlSession(source.filePath, source.agentId)
+          : null
+      return { source, scan, stored }
+    })
+    for await (const { source, scan, stored } of reads) {
+      try {
         if (scan?.mode === 'skip') {
           const known = scan.previous!.cursors
-          scannedSessions += options.sessionId
-            ? Number(known.some((mark) => mark.sessionId === options.sessionId))
-            : known.length
+          yield sessionBatch(
+            options.since,
+            [],
+            [],
+            options.sessionId
+              ? Number(known.some((mark) => mark.sessionId === options.sessionId))
+              : known.length
+          )
           continue
         }
 
         const previous = new Map(scan?.previous?.cursors.map((mark) => [mark.sessionId, mark]))
         const marks: ScannedSession[] = []
         let pending = false
+        let complete = true
+        const sessions =
+          source.source === 'sqlite'
+            ? streamOpenClawSqliteSessions(source.filePath, source.agentId, {
+                ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+                ...(options.since ? { sinceMs: options.since.getTime() } : {}),
+                logger: deps.logger,
+                onError: () => {
+                  complete = false
+                },
+              })
+            : stored
+              ? [stored]
+              : []
 
-        const storedSessions = readOpenClawSqliteSessions(source.filePath, source.agentId, {
-          ...(options.sessionId ? { sessionId: options.sessionId } : {}),
-          ...(options.since ? { sinceMs: options.since.getTime() } : {}),
-          logger: deps.logger,
-        })
-
-        for (const stored of storedSessions) {
-          scannedSessions += 1
-          const result = await this.processStoredSession(stored, {
+        for (const session of sessions) {
+          if (source.source === 'jsonl' && options.sessionId) {
+            const safeId = sanitizeOpenClawSessionId(
+              session.session.sessionId,
+              session.session.sessionKey
+            )
+            if (session.session.sessionId !== options.sessionId && safeId !== options.sessionId)
+              continue
+          }
+          const result = await this.processStoredSession(session, {
             options,
             deps,
             now,
@@ -442,73 +476,22 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
             scan,
             previous,
           })
-          turns.push(...result.turns)
-          if (result.cursorUpdate) cursorUpdates.push(result.cursorUpdate)
           if (result.mark) marks.push(result.mark)
           pending ||= result.pending
-        }
-
-        if (!options.sessionId) {
-          await scan?.stage(marks, pending)
-        }
-      } else {
-        const scan = await options.scanState?.inspect(source.filePath)
-        if (scan?.mode === 'skip') {
-          const known = scan.previous!.cursors
-          scannedSessions += options.sessionId
-            ? Number(known.some((mark) => mark.sessionId === options.sessionId))
-            : known.length
-          continue
-        }
-
-        const stored = await readOpenClawJsonlSession(source.filePath, source.agentId)
-        if (!stored) continue
-        if (options.sessionId) {
-          const safeId = sanitizeOpenClawSessionId(
-            stored.session.sessionId,
-            stored.session.sessionKey
+          turnsFound += result.turns.length
+          const batch = sessionBatch(
+            options.since,
+            result.turns,
+            result.cursorUpdate ? [result.cursorUpdate] : []
           )
-          if (stored.session.sessionId !== options.sessionId && safeId !== options.sessionId) {
-            continue
-          }
+          // A JSONL header can refer to any SQLite session, regardless of filename.
+          if (sources.length > 1) batch.sharedCursors = true
+          yield batch
         }
-
-        scannedSessions += 1
-        const previous = new Map(scan?.previous?.cursors.map((mark) => [mark.sessionId, mark]))
-        const result = await this.processStoredSession(stored, {
-          options,
-          deps,
-          now,
-          version,
-          scan,
-          previous,
-        })
-        turns.push(...result.turns)
-        if (result.cursorUpdate) cursorUpdates.push(result.cursorUpdate)
-        if (!options.sessionId) {
-          await scan?.stage(result.mark ? [result.mark] : [], result.pending)
-        }
+        if (complete && !options.sessionId) await scan?.stage(marks, pending)
+      } finally {
+        options.onProgress?.({ completed: ++completed, total: sources.length, turnsFound })
       }
-
-      options.onProgress?.({
-        completed: scannedSessions,
-        total: Math.max(scannedSessions, sources.length),
-        turnsFound: turns.length,
-      })
-    }
-
-    deps.logger.debug('Collected OpenClaw turns during sync', {
-      harness: this.id,
-      scannedSessions,
-      turns: turns.length,
-    })
-
-    return {
-      turns,
-      scannedSessions,
-      ...(options.since
-        ? { cursorUpdates: [], partialCursorUpdates: cursorUpdates }
-        : { cursorUpdates }),
     }
   }
 
@@ -516,7 +499,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
     stored: OpenClawStoredSession,
     ctx: {
       options: HarnessSyncOptions
-      deps: { cursorStore: CursorStoreLike; logger: ReporterLogger }
+      deps: HarnessSyncDeps
       now: Date
       version: string | undefined
       scan: Awaited<ReturnType<NonNullable<HarnessSyncOptions['scanState']>['inspect']>> | undefined

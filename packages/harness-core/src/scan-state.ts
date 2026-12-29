@@ -377,7 +377,9 @@ export class FileScanState {
   }
 
   async invalidateStaleCursors(): Promise<void> {
-    await this.store.resetSessions(this.harness, [...this.stale.values()])
+    const stale = [...this.stale.values()]
+    this.stale.clear()
+    await this.store.resetSessions(this.harness, stale)
   }
 
   confirm(cursors: SessionCursor[]): void {

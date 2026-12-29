@@ -4,7 +4,7 @@ import {
   estimateGapMs,
   resolveProjectKey,
   sanitizeTurnPayload,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import {
   isTelemetryTiming,
   type TelemetryRequestInput,

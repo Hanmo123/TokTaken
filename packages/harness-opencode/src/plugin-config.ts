@@ -1,6 +1,6 @@
 import { chmod, mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { formatJsPluginVersionHeader, resolvePackageVersion } from '@toktaken/harness-core'
+import { formatJsPluginVersionHeader, resolvePackageVersion } from '@toktaken/harness-core/hook'
 import {
   OPENCODE_HARNESS_ID,
   OPENCODE_PLUGIN_FILENAME,

@@ -9,7 +9,8 @@ import { createPiAdapter } from '@toktaken/harness-pi'
 
 /**
  * Builds the default TokTaken harness registry.
- * Registers all built-in coding agent harness adapters.
+ * This synchronous public factory is loaded on demand by multi-adapter commands.
+ * Targeted commands and lifecycle hooks use adapter-loader directly.
  */
 export function createDefaultHarnessRegistry(options: { homeDir?: string } = {}): HarnessRegistry {
   const registry = new HarnessRegistry()

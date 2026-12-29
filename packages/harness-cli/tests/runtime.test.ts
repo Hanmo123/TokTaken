@@ -12,7 +12,7 @@ import { createPiAdapter } from '@toktaken/harness-pi'
 import { CLI_VERSION, createDefaultHarnessRegistry, runCli } from '../src/index.js'
 import { isNpxPath, runtimePath, runtimeWorks } from '../src/runtime.js'
 
-it('installs all five adapters outside npx, survives eviction, and diagnoses missing dependencies', async (t) => {
+it('installs all plugins outside npx, survives eviction, and diagnoses missing dependencies', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'toktaken npx-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const cache = path.join(dir, '_npx', 'cache-id', 'node_modules', '@toktaken', 'harness-cli')
@@ -47,6 +47,20 @@ it('installs all five adapters outside npx, survives eviction, and diagnoses mis
   assert.equal(
     execFileSync(process.execPath, [stable, '--version'], { encoding: 'utf8' }).trim(),
     CLI_VERSION
+  )
+  assert.equal(
+    execFileSync(process.execPath, [stable, 'hook', 'claude-code', 'Stop'], {
+      encoding: 'utf8',
+      input: '{}',
+      cwd: dir,
+      env: {
+        HOME: dir,
+        USERPROFILE: dir,
+        TOKTAKEN_DISABLED: '1',
+        ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+      },
+    }),
+    '{}\n'
   )
   assert.equal(await run('doctor'), 0)
   assert.match(output, /startup OK/)

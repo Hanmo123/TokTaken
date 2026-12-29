@@ -3,10 +3,12 @@ import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/pro
 import path from 'node:path'
 import type { TelemetryTurnIngestInput } from '@toktaken/shared'
 import { LEGACY_TURN_REQUEST_LIMIT, sanitizeTurnPayload } from './normalizer.js'
+import { orderedMap } from './stream.js'
 import type { SpoolEntry, SpoolTargetDelivery } from './types.js'
 
 export const DEFAULT_MAX_SPOOL_FILES = 50_000
 
+const SPOOL_IO_WIDTH = 8
 const SPOOL_HASH_RE = /-([0-9a-f]{16})\.json$/
 
 export interface SpoolStoreOptions {
@@ -82,6 +84,25 @@ export class DiskSpoolStore {
     }
 
     const results: SpoolEntry[] = []
+    // Only independent new files can be written in parallel. Drain before
+    // reading an existing hash, which may be a duplicate from this window.
+    const writes: SpoolEntry[] = []
+    const drain = async () => {
+      if (!writes.length) return
+      const settled = await Promise.allSettled(
+        writes.map((entry) => this.writeAtomic(path.join(this.spoolDir, entry.id + '.json'), entry))
+      )
+      for (const item of settled) if (item.status === 'rejected') throw item.reason
+      for (const entry of writes) {
+        results.push(entry)
+        emitBatchProgress(options.onProgress, results.length, total)
+      }
+      writes.length = 0
+    }
+    // Filenames are replayed lexically. Use the input position as a tie-breaker
+    // when several parallel writes share a timestamp. Keep the legacy hash suffix.
+    const now = new Date()
+    const stamp = now.getTime().toString().padStart(14, '0')
     let wroteNewFiles = false
 
     for (const [idx, raw] of payloads.entries()) {
@@ -94,6 +115,7 @@ export class DiskSpoolStore {
         (options.sanitize ? existingByHash.get(computeTurnHash(raw)) : undefined)
 
       if (existingFilename) {
+        await drain()
         const existing = await this.readEntryFile(existingFilename)
         if (existing) {
           // A rescan can recover the missing tail before an old queued turn is sent.
@@ -128,8 +150,8 @@ export class DiskSpoolStore {
         }
       }
 
-      const now = new Date()
-      const id = `${now.getTime().toString().padStart(14, '0')}-${hash}`
+      const id =
+        total === 1 ? `${stamp}-${hash}` : `${stamp}-${String(idx).padStart(10, '0')}-${hash}`
       const filename = `${id}.json`
       const entry: SpoolEntry = {
         id,
@@ -140,12 +162,12 @@ export class DiskSpoolStore {
         payload,
       }
 
-      await this.writeAtomic(path.join(this.spoolDir, filename), entry)
+      writes.push(entry)
+      if (writes.length === SPOOL_IO_WIDTH) await drain()
       existingByHash.set(hash, filename)
       wroteNewFiles = true
-      results.push(entry)
-      emitBatchProgress(options.onProgress, idx + 1, total)
     }
+    await drain()
 
     if (wroteNewFiles) {
       await this.enforceCap()
@@ -153,15 +175,17 @@ export class DiskSpoolStore {
     return results
   }
 
+  /** Ordered file snapshots with bounded reads, including on a large offline backlog. */
+  async *entries(): AsyncGenerator<SpoolEntry> {
+    const reads = orderedMap(await this.listFiles(), SPOOL_IO_WIDTH, (file) =>
+      this.readEntryFile(file)
+    )
+    for await (const entry of reads) if (entry) yield entry
+  }
+
   async list(): Promise<SpoolEntry[]> {
-    const files = await this.listFiles()
     const entries: SpoolEntry[] = []
-    for (const file of files) {
-      const entry = await this.readEntryFile(file)
-      if (entry) {
-        entries.push(entry)
-      }
-    }
+    for await (const entry of this.entries()) entries.push(entry)
     return entries
   }
 
@@ -181,8 +205,7 @@ export class DiskSpoolStore {
     }
     if (upstreamNames.length === 0) return counts
 
-    const entries = await this.list()
-    for (const entry of entries) {
+    for await (const entry of this.entries()) {
       for (const name of upstreamNames) {
         if (isPendingForUpstream(entry, name)) {
           counts[name] = (counts[name] ?? 0) + 1
@@ -317,8 +340,13 @@ export class DiskSpoolStore {
 
   private async writeAtomicRaw(filePath: string, data: unknown): Promise<void> {
     const tempPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
-    await writeFile(tempPath, `${JSON.stringify(data)}\n`, { encoding: 'utf8', mode: 0o600 })
-    await rename(tempPath, filePath)
+    try {
+      await writeFile(tempPath, `${JSON.stringify(data)}\n`, { encoding: 'utf8', mode: 0o600 })
+      await rename(tempPath, filePath)
+    } catch (error) {
+      await unlink(tempPath).catch(() => undefined)
+      throw error
+    }
   }
 
   private async enforceCap(): Promise<void> {

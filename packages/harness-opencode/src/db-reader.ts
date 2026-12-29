@@ -43,6 +43,8 @@ export interface OpenCodeSessionWithMessages {
 export interface ReadOpenCodeDbOptions {
   sessionId?: string
   sinceMs?: number
+  onCount?: (total: number) => void
+  onError?: () => void
 }
 
 /**
@@ -53,9 +55,19 @@ export async function readOpenCodeSessions(
   dbPath: string,
   options: ReadOpenCodeDbOptions = {}
 ): Promise<OpenCodeSessionWithMessages[]> {
-  if (!existsSync(dbPath)) return []
+  const results: OpenCodeSessionWithMessages[] = []
+  for await (const row of streamOpenCodeSessions(dbPath, options)) results.push(row)
+  return results
+}
+
+/** Keep only session headers and one session's messages. Iterator return closes the DB. */
+export async function* streamOpenCodeSessions(
+  dbPath: string,
+  options: ReadOpenCodeDbOptions = {}
+): AsyncGenerator<OpenCodeSessionWithMessages> {
+  if (!existsSync(dbPath)) return
   const sqlite = await loadNodeSqlite()
-  if (!sqlite) return []
+  if (!sqlite) return
 
   let db: SqliteDatabaseLike | null = null
   try {
@@ -66,14 +78,15 @@ export async function readOpenCodeSessions(
     const tables = new Set(tableRows.map((row) => row.name))
 
     if (tables.has('session_v2') && tables.has('session_message')) {
-      return readV2Sessions(db, options)
+      return yield* readV2Sessions(db, options)
     }
     if (tables.has('session') && tables.has('message')) {
-      return readV1Sessions(db, tables.has('part'), options)
+      return yield* readV1Sessions(db, tables.has('part'), options)
     }
-    return []
+    return
   } catch {
-    return []
+    options.onError?.()
+    return
   } finally {
     try {
       db?.close()
@@ -83,10 +96,10 @@ export async function readOpenCodeSessions(
   }
 }
 
-function readV2Sessions(
+function* readV2Sessions(
   db: SqliteDatabaseLike,
   options: ReadOpenCodeDbOptions
-): OpenCodeSessionWithMessages[] {
+): Generator<OpenCodeSessionWithMessages> {
   const whereClauses: string[] = []
   const params: unknown[] = []
   if (options.sessionId) {
@@ -121,7 +134,7 @@ function readV2Sessions(
      FROM session_message WHERE session_id = ? ORDER BY seq ASC`
   )
 
-  const out: OpenCodeSessionWithMessages[] = []
+  options.onCount?.(sessionRows.length)
   for (const row of sessionRows) {
     const timeIdle = readTimestamp(row.time_idle)
     const parsedModel = row.model ? parseModelJson(row.model) : undefined
@@ -153,9 +166,7 @@ function readV2Sessions(
       const parsed = safeJsonParse(mrow.data)
       const timeObj = isRecord(parsed?.time) ? parsed.time : undefined
       const modelObj = isRecord(parsed?.model) ? (parsed.model as OpenCodeModelRef) : undefined
-      const tokensObj = isRecord(parsed?.tokens)
-        ? (parsed.tokens as OpenCodeTokenUsage)
-        : undefined
+      const tokensObj = isRecord(parsed?.tokens) ? (parsed.tokens as OpenCodeTokenUsage) : undefined
       const errorObj = isRecord(parsed?.error)
         ? {
             ...(typeof parsed.error.type === 'string' ? { type: parsed.error.type } : {}),
@@ -191,17 +202,15 @@ function readV2Sessions(
       })
     }
 
-    out.push({ session, messages })
+    yield { session, messages }
   }
-
-  return out
 }
 
-function readV1Sessions(
+function* readV1Sessions(
   db: SqliteDatabaseLike,
   hasPartTable: boolean,
   options: ReadOpenCodeDbOptions
-): OpenCodeSessionWithMessages[] {
+): Generator<OpenCodeSessionWithMessages> {
   const whereClauses: string[] = []
   const params: unknown[] = []
   if (options.sessionId) {
@@ -235,7 +244,7 @@ function readV1Sessions(
     ? db.prepare(`SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC`)
     : null
 
-  const out: OpenCodeSessionWithMessages[] = []
+  options.onCount?.(sessionRows.length)
   for (const row of sessionRows) {
     const session: OpenCodeSessionRecord = {
       id: row.id,
@@ -336,10 +345,8 @@ function readV1Sessions(
       })
     }
 
-    out.push({ session, messages })
+    yield { session, messages }
   }
-
-  return out
 }
 
 function readToolTiming(part: unknown): OpenCodeToolTiming[] {
