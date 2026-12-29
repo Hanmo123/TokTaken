@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -364,12 +363,8 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
     const codexHome = path.join(homeDir, '.codex')
     await mkdir(codexHome)
     const env = { CODEX_HOME: codexHome, TOKTAKEN_DEVICE_KEY: 'tt_dev_test_only' }
-    const version = spawnSync('codex', ['--version'], {
-      env: { ...process.env, CODEX_HOME: codexHome },
-      timeout: 3000,
-    })
-    if (version.error) return t.skip('Codex CLI not available')
     const adapter = createCodexAdapter({ codexHome })
+    if (!(await adapter.getStatus()).version) return t.skip('Codex CLI not available')
     const registry = new HarnessRegistry().register(adapter)
     const paths = resolveReporterPaths({ homeDir, env })
     const configPath = path.join(codexHome, 'config.toml')

@@ -9,9 +9,10 @@ export async function codexRequest<T>(
   method: 'hooks/list' | 'config/batchWrite',
   params: object
 ): Promise<T> {
-  if (!adapter.binaryName) throw new Error('Codex CLI unavailable')
+  const binary = await adapter.resolveBinary()
+  if (!binary) throw new Error('Codex CLI unavailable')
   const home = adapter.getCodexHome()
-  const child = spawn(adapter.binaryName, ['app-server'], {
+  const child = spawn(binary, ['app-server'], {
     cwd: home,
     env: { ...process.env, CODEX_HOME: home },
     stdio: ['pipe', 'pipe', 'ignore'],

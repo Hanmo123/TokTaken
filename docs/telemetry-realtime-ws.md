@@ -91,6 +91,8 @@ OpenCode V2 从 `plugins/` 自动发现插件。升级时会从 `opencode.json` 
 
 每台设备都需要单独批准 [Codex 钩子](https://developers.openai.com/codex/hooks/)。如果 `toktaken sync all` 能补报历史会话，新对话却没有用量，请在该设备运行 `toktaken doctor`。历史同步直接读取本地会话，成功同步不能证明钩子已生效。
 
+在 Windows 上，`setup` 和 `doctor` 优先使用 `PATH` 中的 `codex.exe`。如果找不到，TokTaken 会通过 Windows PowerShell 查询当前用户安装的 Codex 桌面应用，尝试使用其内置的 `app\resources\codex.exe`。即使普通终端无法直接运行 `codex`，也可以用这种方式审核钩子。TokTaken 不会修改 `PATH`。如果系统策略禁止查询或桌面应用未提供可用的 CLI，请按下方说明手动审核。
+
 1. 运行 `toktaken setup`，保留已有凭证并勾选 Codex。完成或跳过历史同步后，核对 `Stop`、`SubagentStop`、`SessionEnd` 和 `PostToolUse` 对应的实际命令。按 Y 一次批准待审核的 TokTaken 命令，直接回车默认拒绝。向导会回读授权状态，已批准的命令无需重复确认，已禁用的命令保持禁用。
 2. 如果本机没有支持查询和写入钩子状态的 Codex CLI、核对失败或选择了拒绝，请在 Codex CLI 的 `/hooks` 或桌面端「设置 → Hooks」中手动核对并批准。单独运行 `toktaken install codex` 或 `toktaken update codex` 不会写入批准记录。
 3. 重启 Codex，运行 `toktaken doctor`。看到 `[REVIEW] codex` 时，按提示检查未批准、已变更、已禁用或无法核实的命令。看到 `[OK] codex` 后，新建一次包含工具调用的对话，在看板核对实时用量和已完成轮次。本地诊断无法证明服务器已收到数据。

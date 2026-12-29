@@ -53,6 +53,7 @@ import {
   mapCodexUsage,
   parseRolloutFile,
 } from './rollout-parser.js'
+import { findWindowsCodex } from './windows-codex.js'
 import { windowsHookCommand } from './windows-runner.js'
 import {
   CODEX_CLI_HARNESS_ID,
@@ -81,7 +82,7 @@ export interface CodexAdapterOptions {
   platform?: NodeJS.Platform
   /** Codex home override (defaults to $CODEX_HOME or ~/.codex). */
   codexHome?: string
-  /** Binary name used for version detection; null disables detection. */
+  /** Override the CLI for version detection and hook review. Null disables both. */
   binaryName?: string | null
 }
 
@@ -103,7 +104,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
 
   private readonly windows: boolean
   private readonly codexHome: string
-  readonly binaryName: string | null
+  private readonly binaryName: string | null
+  private windowsBinary?: Promise<string | null>
   private cachedVersion: string | undefined
 
   constructor(options: CodexAdapterOptions = {}) {
@@ -117,6 +119,12 @@ export class CodexHarnessAdapter implements HarnessAdapter {
 
   getCodexHome(targetDir?: string): string {
     return targetDir ? path.resolve(targetDir) : this.codexHome
+  }
+
+  /** Share one executable across status and hook review, including the post-write check. */
+  async resolveBinary(): Promise<string | null> {
+    if (!this.windows || this.binaryName !== 'codex') return this.binaryName
+    return (this.windowsBinary ??= findWindowsCodex())
   }
 
   getHooksConfigPath(targetDir?: string): string {
@@ -159,7 +167,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       options?.expectedPluginVersion,
       ADAPTER_PLUGIN_VERSION
     )
-    const version = await this.detectBinaryVersion()
+    const binary = await this.resolveBinary()
+    const version = await this.detectBinaryVersion(binary)
     const details: string[] = []
     let hookRuntime: HarnessStatusInfo['hookRuntime']
     if (version) details.push(`binary=codex v${version}`)
@@ -777,18 +786,20 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     )
   }
 
-  private async detectBinaryVersion(): Promise<string | undefined> {
-    if (this.cachedVersion !== undefined) return this.cachedVersion || undefined
-    if (!this.binaryName) {
-      this.cachedVersion = ''
-      return undefined
-    }
+  // Reporting hooks have short deadlines. Never start PowerShell just to get a fallback version.
+  private async detectBinaryVersion(binaryName = this.binaryName): Promise<string | undefined> {
+    if (this.cachedVersion) return this.cachedVersion
+    if (!binaryName) return undefined
     try {
-      const { stdout } = await execFileAsync(this.binaryName, ['--version'], { timeout: 2_000 })
+      const { stdout } = await execFileAsync(binaryName, ['--version'], {
+        timeout: 2_000,
+        windowsHide: true,
+        env: { ...process.env, CODEX_HOME: this.codexHome },
+      })
       const match = /\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/.exec(stdout.trim())
       this.cachedVersion = match?.[0] ?? stdout.trim().split(/\s+/).pop() ?? ''
     } catch {
-      this.cachedVersion = ''
+      return undefined
     }
     return this.cachedVersion || undefined
   }
