@@ -4,6 +4,7 @@ import type {
   OpenCodeModelRef,
   OpenCodeSessionRecord,
   OpenCodeTokenUsage,
+  OpenCodeToolTiming,
 } from './types.js'
 
 interface SqliteStatementLike {
@@ -122,6 +123,7 @@ function readV2Sessions(
 
   const out: OpenCodeSessionWithMessages[] = []
   for (const row of sessionRows) {
+    const timeIdle = readTimestamp(row.time_idle)
     const parsedModel = row.model ? parseModelJson(row.model) : undefined
     const session: OpenCodeSessionRecord = {
       id: row.id,
@@ -132,7 +134,7 @@ function readV2Sessions(
       ...(parsedModel ? { model: parsedModel } : {}),
       ...(typeof row.time_created === 'number' ? { timeCreated: row.time_created } : {}),
       ...(typeof row.time_updated === 'number' ? { timeUpdated: row.time_updated } : {}),
-      ...(typeof row.time_idle === 'number' ? { timeIdle: row.time_idle } : {}),
+      ...(timeIdle !== undefined ? { timeIdle } : {}),
       ...(row.idle_outcome ? { idleOutcome: row.idle_outcome } : {}),
     }
 
@@ -161,15 +163,16 @@ function readV2Sessions(
           }
         : undefined
 
-      const timeCreated =
-        readNumber(timeObj?.created) ?? readNumber(mrow.time_created)
-      const timeCompleted = readNumber(timeObj?.completed)
-      const timeStreamed = readNumber(timeObj?.streamed)
+      const timeCreated = readTimestamp(timeObj?.created) ?? readTimestamp(mrow.time_created)
+      const timeCompleted = readTimestamp(timeObj?.completed)
+      const timeStreamed = readTimestamp(timeObj?.streamed)
+      const tools = Array.isArray(parsed?.parts) ? parsed.parts.flatMap(readToolTiming) : []
 
       messages.push({
         id: mrow.id,
         sessionId: mrow.session_id,
         type: mrow.type,
+        ...(tools.length ? { tools } : {}),
         seq: mrow.seq,
         ...(timeCreated !== undefined ? { timeCreated } : {}),
         ...(timeCompleted !== undefined ? { timeCompleted } : {}),
@@ -243,11 +246,17 @@ function readV1Sessions(
       ...(typeof row.time_updated === 'number' ? { timeUpdated: row.time_updated } : {}),
     }
 
+    const toolsByMessage = new Map<string, OpenCodeToolTiming[]>()
     const partTokensByMessage = new Map<string, OpenCodeTokenUsage>()
     if (partStmt) {
       const partRows = partStmt.all(row.id) as Array<{ message_id: string; data: string }>
       for (const prow of partRows) {
         const parsed = safeJsonParse(prow.data)
+        if (parsed?.type === 'tool') {
+          const tools = toolsByMessage.get(prow.message_id) ?? []
+          tools.push(...readToolTiming(parsed))
+          toolsByMessage.set(prow.message_id, tools)
+        }
         if (parsed?.type !== 'step-finish' || !isRecord(parsed.tokens)) continue
         const existing = partTokensByMessage.get(prow.message_id)
         partTokensByMessage.set(
@@ -285,13 +294,17 @@ function readV1Sessions(
       const tokens = isRecord(parsed?.tokens)
         ? (parsed.tokens as OpenCodeTokenUsage)
         : partTokensByMessage.get(mrow.id)
-      const timeCreated = readNumber(timeObj?.created) ?? readNumber(mrow.time_created)
-      const timeCompleted = readNumber(timeObj?.completed)
+      const timeCreated = readTimestamp(timeObj?.created) ?? readTimestamp(mrow.time_created)
+      const timeCompleted = readTimestamp(timeObj?.completed)
+      const timeStreamed = readTimestamp(timeObj?.streamed)
+      const tools = toolsByMessage.get(mrow.id)
 
       messages.push({
         id: mrow.id,
         sessionId: mrow.session_id,
         type: role,
+        ...(tools?.length ? { tools } : {}),
+        ...(timeStreamed !== undefined ? { timeStreamed } : {}),
         seq: idx + 1,
         ...(timeCreated !== undefined ? { timeCreated } : {}),
         ...(timeCompleted !== undefined ? { timeCompleted } : {}),
@@ -327,6 +340,16 @@ function readV1Sessions(
   }
 
   return out
+}
+
+function readToolTiming(part: unknown): OpenCodeToolTiming[] {
+  if (!isRecord(part) || part.type !== 'tool' || !isRecord(part.state)) return []
+  const time = part.state.time
+  if (!isRecord(time) || typeof part.callID !== 'string' || typeof part.tool !== 'string') return []
+  const start = readTimestamp(time.start)
+  const end = readTimestamp(time.end)
+  if (start === undefined) return []
+  return [{ id: part.callID, name: part.tool, start, ...(end !== undefined ? { end } : {}) }]
 }
 
 function sumOpenCodeTokens(
@@ -369,6 +392,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
-function readNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+function readTimestamp(value: unknown): number | undefined {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value < 253402300800000
+    ? value
+    : undefined
 }

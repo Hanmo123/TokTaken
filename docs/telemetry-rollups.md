@@ -26,7 +26,7 @@
    - 统一换算常数：`NANO_USD_PER_USD = 1_000_000_000`（`10^9`）。
    - 即使对于 `$0.005 / 1M tokens` 的极低单价（单 Token 等于 `5` Nano-USD），单条请求也**零浮点舍入误差**；`BIGINT` 上限约 `9.22 × 10^9 USD`（92 亿美金），支持 PG / Doris 原生高速整数 `SUM`。
    - 对外返回 API DTO 时统一在边界转换为四位小数美金（`Math.round((nanoUsd / 1e9) * 10_000) / 10_000`）。
-4. **严格遵守运行时长可靠性与封顶语义**：完全对齐 [`docs/telemetry-duration.md`](telemetry-duration.md)——`duration_ms = 0` 不计入任何耗时分子与均值分母；单 Turn 30 分钟封顶（`1,800,000 ms`）在预聚合层以可加列预先物化。
+4. **严格遵守运行时长可靠性与封顶语义**：完全对齐 [`docs/telemetry-duration.md`](telemetry-duration.md)——`duration_ms = 0` 不计入任何耗时分子与均值分母；旧客户端和低置信度 Turn 的 30 分钟封顶（`1,800,000 ms`）在预聚合层以可加列预先物化。
 
 ---
 
@@ -48,7 +48,13 @@
   - 运行时长三元组（仅统计 `duration_ms > 0`）：
     - `valid_turn_duration_count`
     - `raw_turn_duration_sum_ms`
-    - `capped_30m_turn_duration_sum_ms`（`SUM(LEAST(duration_ms, 1800000)) FILTER (WHERE duration_ms > 0)`）
+    - `capped_30m_turn_duration_sum_ms`（`SUM(CASE WHEN duration_source IN ('native', 'derived') THEN duration_ms ELSE LEAST(duration_ms, 1800000) END) FILTER (WHERE duration_ms > 0)`）
+
+**兼容与重算**。保留原有三列。未指定上限时读取原始和。个人、组织、公开页和趋势查询指定 30 分钟上限时读取选择性封顶和。`native`、`derived` 的 40 分钟工作完整计入，`NULL`、`estimated` 或 `unknown` 的 40 分钟只计 30 分钟。自定义上限回退到明细，仍按来源判断。0 不计入有效轮数或有效成员数。
+
+已有明细的 `duration_source` 全为 `NULL`，旧桶已按同一规则封顶，无需回填历史数据。先升级数据库、API 和所有 Worker，再允许带来源的新客户端写入，避免旧 Worker 将可信时长截短。若部署期间发生混用，对受影响用户和时段运行 `telemetry:rollup-backfill`。不得修改历史明细。重算和脏桶混读时，两种轮次表（含模型桥接表）都须在单轮去重后按来源选择上限。日桶直接上卷小时桶，不能再给合计值封顶。Doris 同样需要可空 `duration_source` 和三列 `BIGINT` 时长。
+
+跨日长轮次的请求按各自完成时间归桶，Turn 按 `ended_at` 归桶。开启时长统计时，保留只有 Turn 完成的桶，请求数和 Token 均为 0。按模型等请求维度统计轮次时，匹配该 Turn 下的请求，不以请求是否也落在查询窗口内作为计时条件。
 
 ### 2.2 簇 B：请求级预聚合表 `telemetry_request_rollup_1h` & `telemetry_request_rollup_1d`
 

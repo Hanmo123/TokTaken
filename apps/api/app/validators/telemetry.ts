@@ -1,4 +1,4 @@
-import { REALTIME_MAX_REQUESTS_PER_BATCH } from '@toktaken/shared'
+import { REALTIME_MAX_REQUESTS_PER_BATCH, TURN_DURATION_SOURCES } from '@toktaken/shared'
 import vine from '@vinejs/vine'
 
 const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
@@ -52,10 +52,17 @@ const createRequestTokenUsageSchema = () =>
     reasoningTokens: vine.number().min(0).withoutDecimals().optional(),
   })
 
+// Preserve malformed timings as an invalid numeric sentinel. The shared HTTP/WS service
+// logs and replaces them field by field, before timestamp arithmetic or persistence.
+function parseTiming(value: unknown): number {
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) value = Number(value)
+  return typeof value === 'number' && Number.isFinite(value) ? value : -1
+}
+
 const createTelemetryRequestSchema = () =>
   vine.object({
     requestId: vine.string().trim().minLength(1).maxLength(128).optional(),
-    sequence: vine.number().min(0).withoutDecimals().optional(),
+    sequence: vine.number().min(0).max(2_147_483_647).withoutDecimals().optional(),
     model: vine.string().trim().minLength(1).maxLength(128),
     provider: vine.string().trim().minLength(1).maxLength(64).optional(),
     type: vine.enum(['main', 'subagent', 'compact', 'other'] as const),
@@ -69,8 +76,12 @@ const createTelemetryRequestSchema = () =>
       .optional(),
     streaming: vine.boolean().optional(),
     startedAt: vine.string().trim().maxLength(64).optional(),
-    ttftMs: vine.number().min(0).withoutDecimals().nullable().optional(),
-    durationMs: vine.number().min(0).withoutDecimals(),
+    ttftMs: vine
+      .number()
+      .parse((value) => (value === null || value === undefined ? value : parseTiming(value)))
+      .nullable()
+      .optional(),
+    durationMs: vine.number().parse(parseTiming),
     usage: createRequestTokenUsageSchema(),
     tags: vine.record(vine.string().maxLength(256)).optional(),
   })
@@ -85,7 +96,8 @@ const createTelemetryTurnProperties = () => ({
   status: vine.enum(['completed', 'error', 'cancelled', 'max_steps'] as const).optional(),
   startedAt: vine.string().trim().maxLength(64).optional(),
   endedAt: vine.string().trim().minLength(1).maxLength(64),
-  durationMs: vine.number().min(0).withoutDecimals(),
+  durationMs: vine.number().parse(parseTiming),
+  durationSource: vine.enum(TURN_DURATION_SOURCES).nullable().optional(),
   // The JSON body / WS frame bounds the whole turn, including every request.
   requests: vine.array(createTelemetryRequestSchema()).minLength(1),
   tags: vine.record(vine.string().maxLength(256)).optional(),

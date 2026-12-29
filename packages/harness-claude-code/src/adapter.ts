@@ -61,8 +61,6 @@ import {
 const execFileAsync = promisify(execFile)
 const ADAPTER_PLUGIN_VERSION = resolvePackageVersion(import.meta.url)
 const HOOK_TIMEOUT_SECONDS = 15
-/** During offline sync, a transcript untouched for this long is treated as finished. */
-const IDLE_FINALIZE_MS = 10 * 60_000
 
 export interface ClaudeCodeAdapterOptions {
   homeDir?: string
@@ -429,7 +427,7 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
           sessionId,
           cursorKey: sessionId,
           kind: 'main',
-          finalize: now.getTime() - fileStat.mtimeMs > IDLE_FINALIZE_MS,
+          finalize: false,
           cursor: await getCursor(sessionId),
           now,
         })
@@ -451,7 +449,7 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
               agentId: agent.agentId,
               ...(role ? { subagentRole: role } : {}),
               ...(parentTurnId ? { parentTurnId } : {}),
-              finalize: now.getTime() - agentStat.mtimeMs > IDLE_FINALIZE_MS,
+              finalize: false,
               cursor: await getCursor(cursorKey),
               ...(main.cwd ? { fallbackCwd: main.cwd } : {}),
               ...(main.version ? { fallbackVersion: main.version } : {}),

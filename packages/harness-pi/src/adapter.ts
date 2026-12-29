@@ -42,8 +42,6 @@ import {
 
 const execFileAsync = promisify(execFile)
 const ADAPTER_PLUGIN_VERSION = resolvePackageVersion(import.meta.url)
-/** During offline sync, a session untouched for this long is treated as settled. */
-const IDLE_FINALIZE_MS = 10 * 60_000
 
 export interface PiAdapterOptions {
   homeDir?: string
@@ -317,7 +315,6 @@ export class PiHarnessAdapter implements HarnessAdapter {
           harness: this.id,
           ...(version ? { harnessVersion: version } : {}),
           ...(cursor ? { afterLineIndex: cursor.lastStepIndex } : {}),
-          finalizeLastTurn: now.getTime() - fileStat.mtimeMs > IDLE_FINALIZE_MS,
         })
 
         const filteredTurns = options.since

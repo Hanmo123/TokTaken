@@ -141,6 +141,127 @@ test.group(
       if (userB) await userB.delete()
     })
 
+    test('trusted work survives raw, dirty, hourly, daily and backfilled reads without diluting averages', async ({
+      client,
+      assert,
+    }) => {
+      const timeRange = { from: '2026-04-03T00:00:00Z', to: '2026-04-04T00:00:00Z' }
+      const filters = { ownerUserIds: [userA.id] }
+      const turns = (
+        ['native', 'derived', undefined, 'estimated', 'unknown', 'unknown'] as const
+      ).map((durationSource, i) => ({
+        sessionId: 'duration',
+        turnId: String(i),
+        harness: 'test',
+        startedAt: '2026-04-03T08:00:00Z',
+        endedAt: '2026-04-03T08:40:00Z',
+        durationSource,
+        durationMs: i === 5 ? 0 : 2_400_000,
+        requests: [
+          {
+            model: 'gpt-5',
+            type: 'main' as const,
+            durationMs: i === 5 ? 0 : 1000,
+            usage: { inputTokens: 1000, outputTokens: 1000 },
+          },
+        ],
+      }))
+      const response = await client
+        .post('/api/v1/ingest/turns/batch')
+        .header('Authorization', `Bearer ${deviceA1Key}`)
+        .json({ turns })
+      response.assertStatus(201)
+      const query = { filters, timeRange, maxTurnDurationMs: 1_800_000, includeTurnDuration: true }
+      const verify = async (store: PostgresTelemetryStore) => {
+        const summary = await store.querySummary(query)
+        assert.equal(summary.totalTurnDurationMs, 10_200_000)
+        assert.equal(summary.avgTurnDurationMs, 2_040_000)
+        assert.equal(summary.activeTurnDurationUserCount, 1)
+        assert.equal(summary.turnCount, 6)
+        assert.equal(summary.totalTokens, 12000)
+        assert.isAbove(summary.totalCostUsd, 0)
+        assert.equal(summary.avgLatencyMs, 1000)
+        assert.equal(summary.outputTokensPerSec, 1000)
+        for (const dimension of ['harness', 'model'] as const) {
+          const [row] = await store.queryBreakdown({ ...query, dimension })
+          assert.equal(row?.avgTurnDurationMs, 2_040_000)
+        }
+        for (const bucket of ['1h', '1d'] as const) {
+          const [point] = await store.queryTimeSeries({ ...query, bucket })
+          assert.equal(point?.totalTurnDurationMs, 10_200_000)
+          assert.equal(point?.validTurnDurationCount, 5)
+        }
+        const custom = await store.querySummary({ ...query, maxTurnDurationMs: 60_000 })
+        assert.equal(custom.totalTurnDurationMs, 4_980_000)
+        const raw = await store.querySummary({ filters, timeRange })
+        assert.equal(raw.totalTurnDurationMs, 12_000_000)
+      }
+      await verify(rawStore)
+      await verify(rollupStore)
+      await rollupStore.flushDirtyRollups({ bypassQuietPeriod: true })
+      await verify(rollupStore)
+      await rollupStore.backfillRollups({ ownerUserId: userA.id, ...timeRange })
+      await verify(rollupStore)
+      const rows = await rollupStore.queryRecentTurns({ filters, timeRange })
+      assert.equal(rows.find((row) => row.turnId === '1')?.durationSource, 'derived')
+      assert.isNull(rows.find((row) => row.turnId === '2')?.durationSource)
+    })
+
+    test('keeps a turn-only completion bucket when request and turn end on different days', async ({
+      client,
+      assert,
+    }) => {
+      const start = '2026-03-01T23:50:00Z'
+      const res = await client
+        .post('/api/v1/ingest/turns')
+        .header('Authorization', `Bearer ${deviceA1Key}`)
+        .json({
+          sessionId: 'cross-day',
+          turnId: 'long',
+          harness: 'test',
+          startedAt: start,
+          endedAt: '2026-03-02T05:00:00Z',
+          durationSource: 'derived',
+          durationMs: 2400000,
+          requests: [
+            {
+              model: 'gpt-5',
+              type: 'main',
+              startedAt: start,
+              durationMs: 500,
+              usage: { inputTokens: 10, outputTokens: 2 },
+            },
+          ],
+        })
+      res.assertStatus(201)
+      const query = {
+        filters: { ownerUserIds: [userA.id] },
+        timeRange: { from: '2026-03-02T00:00:00Z', to: '2026-03-03T00:00:00Z' },
+        maxTurnDurationMs: 1800000,
+        includeTurnDuration: true,
+      }
+      const verify = async (store: PostgresTelemetryStore) => {
+        const summary = await store.querySummary(query)
+        assert.equal(summary.turnCount, 1)
+        assert.equal(summary.totalTurnDurationMs, 2400000)
+        assert.equal(summary.requestCount, 0)
+        for (const dimension of ['ownerUserId', 'model'] as const) {
+          const rows = await store.queryTimeSeries({ ...query, bucket: '1h', groupBy: [dimension] })
+          assert.lengthOf(rows, 1)
+          assert.equal(rows[0]?.bucketStart, '2026-03-02T05:00:00.000Z')
+          assert.equal(rows[0]?.totalTurnDurationMs, 2400000)
+          assert.equal(rows[0]?.validTurnDurationCount, 1)
+          assert.equal(rows[0]?.turnCount, 1)
+          assert.equal(rows[0]?.requestCount, 0)
+          assert.equal(rows[0]?.totalTokens, 0)
+        }
+      }
+      await verify(rawStore)
+      await verify(rollupStore)
+      await rollupStore.flushDirtyRollups({ bypassQuietPeriod: true })
+      await verify(rollupStore)
+    })
+
     test('0. planRollupWindows partitions sub-hour edges, clean 1d UTC days, partial 1h edges, and dirty hours with zero gaps or overlaps', ({
       assert,
     }) => {

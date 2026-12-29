@@ -29,6 +29,21 @@ export type TelemetryStopReason =
   | 'error'
   | 'other'
 
+export const TURN_DURATION_SOURCES = ['native', 'derived', 'estimated', 'unknown'] as const
+export type TurnDurationSource = (typeof TURN_DURATION_SOURCES)[number]
+export const LOW_CONFIDENCE_TURN_CAP_MS = 30 * 60 * 1000
+/** Physical sanity bound for individual observations, independent of analytics capping. */
+export const MAX_TELEMETRY_TIMING_MS = 366 * 86_400_000
+
+export function isTelemetryTiming(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= MAX_TELEMETRY_TIMING_MS
+  )
+}
+
 export type TelemetryTurnStatus = 'completed' | 'error' | 'cancelled' | 'max_steps'
 
 /**
@@ -97,7 +112,10 @@ export interface TelemetryTurnIngestInput {
   status?: TelemetryTurnStatus
   startedAt?: string
   endedAt: string
+  /** Autonomous work within this turn, excluding human waits. Zero means unknown. */
   durationMs: number
+  /** Absent/null is legacy and subject to the low-confidence cap. */
+  durationSource?: TurnDurationSource | null
   requests: TelemetryRequestInput[]
   tags?: Record<string, string>
 }
@@ -162,7 +180,10 @@ export interface TelemetryTurnRecord {
   status: TelemetryTurnStatus
   startedAt: string | null
   endedAt: string
+  /** Autonomous work within this turn, excluding human waits. Zero means unknown. */
   durationMs: number
+  /** Absent/null is legacy and subject to the low-confidence cap. */
+  durationSource?: TurnDurationSource | null
   requestCount: number
   errorRequestCount: number
   usage: NormalizedTokenUsage

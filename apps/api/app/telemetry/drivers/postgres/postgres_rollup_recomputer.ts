@@ -1,3 +1,4 @@
+import { LOW_CONFIDENCE_TURN_CAP_MS } from '@toktaken/shared'
 import db from '@adonisjs/lucid/services/db'
 import type { QueryClientContract, TransactionClientContract } from '@adonisjs/lucid/types/database'
 import type {
@@ -10,6 +11,7 @@ import type {
 } from '#telemetry/contracts/telemetry_store_contract'
 import {
   assertSafeTableName,
+  turnDurationSql,
   parseCacheWriteByTtl,
   toIsoString,
   toSafeNumber,
@@ -17,7 +19,7 @@ import {
 
 export const HOUR_MS = 3_600_000
 export const DAY_MS = 86_400_000
-export const CAPPED_TURN_DURATION_MS = 1_800_000
+export const CAPPED_TURN_DURATION_MS = LOW_CONFIDENCE_TURN_CAP_MS
 export const HOT_WINDOW_MS = 2 * HOUR_MS
 export const COLD_QUIET_DEBOUNCE_MS = 5_000
 
@@ -1068,7 +1070,7 @@ export class PostgresRollupRecomputer {
         COALESCE(SUM(cache_savings_nano_usd), 0)::bigint AS cache_savings_nano_usd,
         COUNT(*) FILTER (WHERE duration_ms > 0)::bigint AS valid_turn_duration_count,
         COALESCE(SUM(duration_ms) FILTER (WHERE duration_ms > 0), 0)::bigint AS raw_turn_duration_sum_ms,
-        COALESCE(SUM(LEAST(duration_ms, ?)) FILTER (WHERE duration_ms > 0), 0)::bigint AS capped_30m_turn_duration_sum_ms
+        COALESCE(SUM(${turnDurationSql(true)}) FILTER (WHERE duration_ms > 0), 0)::bigint AS capped_30m_turn_duration_sum_ms
       FROM ${this.safeTurnsTable}
       WHERE owner_user_id = ?
         AND occurred_at >= ?::timestamptz
@@ -1166,7 +1168,8 @@ export class PostgresRollupRecomputer {
           t.session_id,
           t.turn_id,
           t.harness,
-          t.duration_ms
+          t.duration_ms,
+          t.duration_source
         FROM ${this.safeTurnsTable} t
         WHERE t.owner_user_id = ?
           AND t.occurred_at >= ?::timestamptz
@@ -1181,6 +1184,7 @@ export class PostgresRollupRecomputer {
           st.turn_id,
           st.harness,
           st.duration_ms,
+          st.duration_source,
           r.model,
           COALESCE(NULLIF(BTRIM(r.reasoning_effort), ''), 'none') AS reasoning_effort_norm,
           r.request_type,
@@ -1200,6 +1204,7 @@ export class PostgresRollupRecomputer {
           turn_id,
           harness,
           duration_ms,
+          duration_source,
           'model'::varchar(24) AS dim_kind,
           model AS dim_key,
           ''::varchar(128) AS secondary_key
@@ -1213,6 +1218,7 @@ export class PostgresRollupRecomputer {
           turn_id,
           harness,
           duration_ms,
+          duration_source,
           'effort'::varchar(24) AS dim_kind,
           reasoning_effort_norm AS dim_key,
           ''::varchar(128) AS secondary_key
@@ -1226,6 +1232,7 @@ export class PostgresRollupRecomputer {
           turn_id,
           harness,
           duration_ms,
+          duration_source,
           'effort_model'::varchar(24) AS dim_kind,
           reasoning_effort_norm AS dim_key,
           model AS secondary_key
@@ -1239,6 +1246,7 @@ export class PostgresRollupRecomputer {
           turn_id,
           harness,
           duration_ms,
+          duration_source,
           'request_type'::varchar(24) AS dim_kind,
           request_type AS dim_key,
           ''::varchar(128) AS secondary_key
@@ -1252,6 +1260,7 @@ export class PostgresRollupRecomputer {
           turn_id,
           harness,
           duration_ms,
+          duration_source,
           'provider'::varchar(24) AS dim_kind,
           provider_norm AS dim_key,
           ''::varchar(128) AS secondary_key
@@ -1267,7 +1276,7 @@ export class PostgresRollupRecomputer {
         COUNT(*)::bigint AS turn_count,
         COUNT(*) FILTER (WHERE duration_ms > 0)::bigint AS valid_turn_duration_count,
         COALESCE(SUM(duration_ms) FILTER (WHERE duration_ms > 0), 0)::bigint AS raw_turn_duration_sum_ms,
-        COALESCE(SUM(LEAST(duration_ms, ?)) FILTER (WHERE duration_ms > 0), 0)::bigint AS capped_30m_turn_duration_sum_ms
+        COALESCE(SUM(${turnDurationSql(true)}) FILTER (WHERE duration_ms > 0), 0)::bigint AS capped_30m_turn_duration_sum_ms
       FROM distinct_turn_dims
       GROUP BY 1, 2, 3, 4, 5, 6
       `,

@@ -13,8 +13,13 @@ import {
 import {
   BUCKET_INTERVAL_SECONDS,
   assertSafeTableName,
+  turnDurationSql,
+  buildTimeSeriesPointKey,
+  includeTurnBuckets,
+  type TurnBucket,
   buildRequestWhereClause,
   buildTurnWhereClause,
+  buildTurnDimensionsJoin,
   getDimensionExpression,
   isValidRequestType,
   parseCacheWriteByTtl,
@@ -22,6 +27,8 @@ import {
   toNullableIsoString,
   toNullableRoundedNumber,
   toSafeNumber,
+  toSafeDurationMs,
+  normalizeTurnDurationCap,
 } from '#telemetry/drivers/postgres/postgres_query_builder'
 import { PostgresRollupQueryRouter } from '#telemetry/drivers/postgres/postgres_rollup_query_router'
 import {
@@ -32,6 +39,7 @@ import {
 } from '#telemetry/drivers/postgres/postgres_rollup_recomputer'
 import {
   nanoUsdToUsd,
+  TURN_DURATION_SOURCES,
   type HealthDependencyStatus,
   type TelemetryBreakdownItem,
   type TelemetryBreakdownQuery,
@@ -320,14 +328,8 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
     const requestWhere = buildRequestWhereClause(query.timeRange, query.filters)
     const turnWhere = buildTurnWhereClause(query.timeRange, query.filters, this.safeRequestsTable)
     const shouldFetchTtl = Boolean(query.includeCacheWriteByTtl)
-    const maxTurnDurationMs =
-      typeof query.maxTurnDurationMs === 'number' &&
-      Number.isFinite(query.maxTurnDurationMs) &&
-      query.maxTurnDurationMs > 0
-        ? Math.trunc(query.maxTurnDurationMs)
-        : null
-    const turnDurationExpr =
-      maxTurnDurationMs !== null ? 'LEAST(t.duration_ms, ?)' : 't.duration_ms'
+    const maxTurnDurationMs = normalizeTurnDurationCap(query.maxTurnDurationMs)
+    const turnDurationExpr = turnDurationSql(maxTurnDurationMs !== null, 't.')
     const turnDurationBindings =
       maxTurnDurationMs !== null
         ? [maxTurnDurationMs, maxTurnDurationMs, ...turnWhere.bindings]
@@ -338,7 +340,6 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         `
         SELECT
           COUNT(*)::bigint AS request_count,
-          COUNT(DISTINCT concat_ws(':', device_id::text, session_id, turn_id))::bigint AS turn_count,
           COUNT(*) FILTER (WHERE status <> 'ok')::bigint AS error_count,
           COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
           COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
@@ -382,6 +383,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       connection.rawQuery(
         `
         SELECT
+          COUNT(*)::bigint AS turn_count,
           AVG(${turnDurationExpr}) FILTER (WHERE t.duration_ms > 0)::double precision AS avg_turn_duration_ms,
           COALESCE(SUM(${turnDurationExpr}) FILTER (WHERE t.duration_ms > 0), 0)::bigint AS total_turn_duration_ms,
           COUNT(DISTINCT t.owner_user_id) FILTER (WHERE t.duration_ms > 0)::bigint AS active_turn_duration_user_count
@@ -409,7 +411,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
     return {
       eventCount: requestCount,
       requestCount,
-      turnCount: toSafeNumber(row.turn_count),
+      turnCount: toSafeNumber(turnDurationRow.turn_count),
       errorCount: toSafeNumber(row.error_count),
       inputTokens: toSafeNumber(row.input_tokens),
       outputTokens: toSafeNumber(row.output_tokens),
@@ -424,7 +426,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       avgTtftMs: toNullableRoundedNumber(row.avg_ttft_ms),
       outputTokensPerSec: toNullableRoundedNumber(row.output_tokens_per_sec),
       avgTurnDurationMs: toNullableRoundedNumber(turnDurationRow.avg_turn_duration_ms),
-      totalTurnDurationMs: toSafeNumber(turnDurationRow.total_turn_duration_ms),
+      totalTurnDurationMs: toSafeDurationMs(turnDurationRow.total_turn_duration_ms),
       activeTurnDurationUserCount: toSafeNumber(turnDurationRow.active_turn_duration_user_count),
       activeDeviceCount: toSafeNumber(row.active_device_count),
       activeProjectCount: toSafeNumber(row.active_project_count),
@@ -496,8 +498,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
           query,
           bucketSeconds,
           tzOffsetSeconds,
-          groupBy,
-          requestWhere
+          groupBy
         )
       : Promise.resolve(null)
 
@@ -541,7 +542,10 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       }
     }
 
-    return rows.map((row) => {
+    const points = turnDurationByPointKey
+      ? includeTurnBuckets(rows, turnDurationByPointKey, groupBy.length)
+      : rows
+    return points.map((row) => {
       const requestCount = toSafeNumber(row.request_count)
       const dimensions: Partial<Record<TelemetryDimension, string>> = {}
       for (const [idx, dim] of groupBy.entries()) {
@@ -556,7 +560,9 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         dimensions,
         eventCount: requestCount,
         requestCount,
-        turnCount: toSafeNumber(row.turn_count),
+        turnCount: shouldFetchTurnDuration
+          ? (turnDuration?.turnCount ?? 0)
+          : toSafeNumber(row.turn_count),
         errorCount: toSafeNumber(row.error_count),
         inputTokens: toSafeNumber(row.input_tokens),
         outputTokens: toSafeNumber(row.output_tokens),
@@ -584,17 +590,11 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
     query: TelemetryTimeSeriesQuery,
     bucketSeconds: number,
     tzOffsetSeconds: number,
-    groupBy: readonly TelemetryDimension[],
-    requestWhere: ReturnType<typeof buildRequestWhereClause>
-  ): Promise<Map<string, { totalTurnDurationMs: number; validTurnDurationCount: number }>> {
+    groupBy: readonly TelemetryDimension[]
+  ): Promise<Map<string, TurnBucket>> {
     const turnWhere = buildTurnWhereClause(query.timeRange, query.filters, this.safeRequestsTable)
-    const maxTurnDurationMs =
-      typeof query.maxTurnDurationMs === 'number' &&
-      Number.isFinite(query.maxTurnDurationMs) &&
-      query.maxTurnDurationMs > 0
-        ? Math.trunc(query.maxTurnDurationMs)
-        : null
-    const turnDurExpr = maxTurnDurationMs !== null ? 'LEAST(t.duration_ms, ?)' : 't.duration_ms'
+    const maxTurnDurationMs = normalizeTurnDurationCap(query.maxTurnDurationMs)
+    const turnDurExpr = turnDurationSql(maxTurnDurationMs !== null, 't.')
 
     const turnBucketExpr =
       tzOffsetSeconds === 0
@@ -611,6 +611,11 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
 
     const isDirectTurnGroupBy = groupBy.every((dim) => Boolean(TURN_DIRECT_DIMENSION_SQL[dim]))
 
+    const dimensionJoin = buildTurnDimensionsJoin(
+      this.safeRequestsTable,
+      groupBy.map((dim, idx) => `${getDimensionExpression(dim)} AS dim_${idx}`).join(', '),
+      query.filters
+    )
     const tdResult = isDirectTurnGroupBy
       ? await connection.rawQuery(
           `
@@ -622,6 +627,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
                     .join(',\n            ')}`
                 : ''
             },
+            COUNT(*)::bigint AS turn_count,
             COALESCE(SUM(${turnDurExpr}) FILTER (WHERE t.duration_ms > 0), 0)::bigint AS total_turn_duration_ms,
             COUNT(*) FILTER (WHERE t.duration_ms > 0)::bigint AS valid_turn_duration_count
           FROM ${this.safeTurnsTable} t
@@ -636,43 +642,32 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         )
       : await connection.rawQuery(
           `
-          WITH turn_dims AS (
-            SELECT DISTINCT
-              device_id,
-              session_id,
-              turn_id,
-              ${groupBy
-                .map((dim, idx) => `${getDimensionExpression(dim)} AS dim_${idx}`)
-                .join(',\n              ')}
-            FROM ${this.safeRequestsTable}
-            WHERE ${requestWhere.sql}
-          )
           SELECT
             ${turnBucketExpr} AS bucket_start,
             ${groupBy.map((_, idx) => `td.dim_${idx} AS dim_${idx}`).join(',\n            ')},
+            COUNT(*)::bigint AS turn_count,
             COALESCE(SUM(${turnDurExpr}) FILTER (WHERE t.duration_ms > 0), 0)::bigint AS total_turn_duration_ms,
             COUNT(*) FILTER (WHERE t.duration_ms > 0)::bigint AS valid_turn_duration_count
-          FROM turn_dims td
-          INNER JOIN ${this.safeTurnsTable} t
-            ON t.device_id = td.device_id
-           AND t.session_id = td.session_id
-           AND t.turn_id = td.turn_id
+          FROM ${this.safeTurnsTable} t
+          ${dimensionJoin.sql}
           WHERE ${turnWhere.sql}
           GROUP BY ${groupByClause}
           `,
           [
-            ...requestWhere.bindings,
             ...bucketBindings,
             ...(maxTurnDurationMs !== null ? [maxTurnDurationMs] : []),
+            ...dimensionJoin.bindings,
             ...turnWhere.bindings,
           ]
         )
 
-    const map = new Map<string, { totalTurnDurationMs: number; validTurnDurationCount: number }>()
+    const map = new Map<string, TurnBucket>()
     for (const tdRow of (tdResult.rows ?? []) as Array<Record<string, unknown>>) {
       const pointKey = buildTimeSeriesPointKey(tdRow, groupBy.length)
       map.set(pointKey, {
-        totalTurnDurationMs: toSafeNumber(tdRow.total_turn_duration_ms),
+        row: tdRow,
+        turnCount: toSafeNumber(tdRow.turn_count),
+        totalTurnDurationMs: toSafeDurationMs(tdRow.total_turn_duration_ms),
         validTurnDurationCount: toSafeNumber(tdRow.valid_turn_duration_count),
       })
     }
@@ -745,7 +740,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
     const uniqueDimKeys = Array.from(new Set(rows.map((row) => String(row.dim_key ?? ''))))
     const keyPlaceholders = uniqueDimKeys.map(() => '?').join(', ')
     const ttlByRowKey = new Map<string, Record<string, number>>()
-    const avgTurnDurationByKey = new Map<string, number | null>()
+    const turnStatsByKey = new Map<string, { average: number | null; count: number }>()
     const shouldFetchTtl =
       Boolean(query.includeCacheWriteByTtl) &&
       rows.some((row) => toSafeNumber(row.cache_write_tokens) > 0)
@@ -794,25 +789,25 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
 
     if (shouldFetchTurnDuration) {
       const turnWhere = buildTurnWhereClause(query.timeRange, query.filters, this.safeRequestsTable)
-      const maxTurnDurationMs =
-        typeof query.maxTurnDurationMs === 'number' &&
-        Number.isFinite(query.maxTurnDurationMs) &&
-        query.maxTurnDurationMs > 0
-          ? Math.trunc(query.maxTurnDurationMs)
-          : null
-      const turnDurationExpr =
-        maxTurnDurationMs !== null ? 'LEAST(t.duration_ms, ?)' : 't.duration_ms'
+      const maxTurnDurationMs = normalizeTurnDurationCap(query.maxTurnDurationMs)
+      const turnDurationExpr = turnDurationSql(maxTurnDurationMs !== null, 't.')
 
       const isDirectTurnHarness =
         !secExpr && (query.dimension === 'harness' || query.dimension === 'harnessId')
       const tdSecondarySelect = secExpr ? ',\n              td.secondary_key AS secondary_key' : ''
       const tdGroupBy = secExpr ? 'td.dim_key, td.secondary_key' : 'td.dim_key'
 
+      const dimensionJoin = buildTurnDimensionsJoin(
+        this.safeRequestsTable,
+        `${dimExpr} AS dim_key${secondarySelect}`,
+        query.filters
+      )
       const turnDurationPromise = isDirectTurnHarness
         ? connection.rawQuery(
             `
             SELECT
               t.harness AS dim_key,
+              COUNT(*)::bigint AS turn_count,
               AVG(${turnDurationExpr}) FILTER (WHERE t.duration_ms > 0)::double precision AS avg_turn_duration_ms
             FROM ${this.safeTurnsTable} t
             WHERE ${turnWhere.sql}
@@ -827,30 +822,19 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
           )
         : connection.rawQuery(
             `
-            WITH turn_dims AS (
-              SELECT DISTINCT
-                device_id,
-                session_id,
-                turn_id,
-                ${dimExpr} AS dim_key${secondarySelect}
-              FROM ${this.safeRequestsTable}
-              WHERE ${requestWhere.sql}
-            )
             SELECT
               td.dim_key AS dim_key${tdSecondarySelect},
+              COUNT(*)::bigint AS turn_count,
               AVG(${turnDurationExpr}) FILTER (WHERE t.duration_ms > 0)::double precision AS avg_turn_duration_ms
-            FROM turn_dims td
-            INNER JOIN ${this.safeTurnsTable} t
-              ON t.device_id = td.device_id
-             AND t.session_id = td.session_id
-             AND t.turn_id = td.turn_id
+            FROM ${this.safeTurnsTable} t
+            ${dimensionJoin.sql}
             WHERE ${turnWhere.sql}
               AND td.dim_key IN (${keyPlaceholders})
             GROUP BY ${tdGroupBy}
             `,
             [
-              ...requestWhere.bindings,
               ...(maxTurnDurationMs !== null ? [maxTurnDurationMs] : []),
+              ...dimensionJoin.bindings,
               ...turnWhere.bindings,
               ...uniqueDimKeys,
             ]
@@ -862,7 +846,10 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
             const dimKey = String(tdRow.dim_key ?? '')
             const secKey = secExpr ? String(tdRow.secondary_key ?? '') : ''
             const rowKey = secExpr ? `${dimKey}\u0000${secKey}` : dimKey
-            avgTurnDurationByKey.set(rowKey, toNullableRoundedNumber(tdRow.avg_turn_duration_ms))
+            turnStatsByKey.set(rowKey, {
+              average: toNullableRoundedNumber(tdRow.avg_turn_duration_ms),
+              count: toSafeNumber(tdRow.turn_count),
+            })
           }
         })
       )
@@ -880,7 +867,9 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         key,
         ...(secondaryKey !== undefined ? { secondaryKey } : {}),
         requestCount: toSafeNumber(row.request_count),
-        turnCount: toSafeNumber(row.turn_count),
+        turnCount: shouldFetchTurnDuration
+          ? (turnStatsByKey.get(rowKey)?.count ?? 0)
+          : toSafeNumber(row.turn_count),
         errorCount: toSafeNumber(row.error_count),
         inputTokens: toSafeNumber(row.input_tokens),
         outputTokens: toSafeNumber(row.output_tokens),
@@ -891,12 +880,12 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         totalTokens: toSafeNumber(row.total_tokens),
         totalCostUsd: nanoUsdToUsd(toSafeNumber(row.cost_nano_usd)),
         cacheSavingsUsd: nanoUsdToUsd(toSafeNumber(row.cache_savings_nano_usd)),
-        totalDurationMs: toSafeNumber(row.total_duration_ms),
+        totalDurationMs: toSafeDurationMs(row.total_duration_ms),
         avgLatencyMs: toNullableRoundedNumber(row.avg_latency_ms),
         avgTtftMs: toNullableRoundedNumber(row.avg_ttft_ms),
         outputTokensPerSec: toNullableRoundedNumber(row.output_tokens_per_sec),
         ...(shouldFetchTurnDuration
-          ? { avgTurnDurationMs: avgTurnDurationByKey.get(rowKey) ?? null }
+          ? { avgTurnDurationMs: turnStatsByKey.get(rowKey)?.average ?? null }
           : {}),
       }
     })
@@ -920,6 +909,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         t.started_at,
         t.ended_at,
         t.duration_ms,
+        t.duration_source,
         t.request_count,
         t.error_request_count,
         t.input_tokens,
@@ -990,7 +980,9 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         status: String(row.status ?? 'completed'),
         startedAt: toNullableIsoString(row.started_at),
         endedAt: toIsoString(row.ended_at),
-        durationMs: toSafeNumber(row.duration_ms),
+        durationMs: toSafeDurationMs(row.duration_ms),
+        durationSource:
+          TURN_DURATION_SOURCES.find((source) => source === row.duration_source) ?? null,
         requestCount: toSafeNumber(row.request_count),
         errorRequestCount: toSafeNumber(row.error_request_count),
         models: modelsByTurn.get(compositeKey) ?? [],
@@ -1201,6 +1193,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       started_at: turn.startedAt,
       ended_at: turn.endedAt,
       duration_ms: turn.durationMs,
+      duration_source: turn.durationSource ?? null,
       request_count: turn.requestCount,
       error_request_count: turn.errorRequestCount,
       input_tokens: turn.usage.inputTokens,
@@ -1272,16 +1265,4 @@ function normalizeTzOffsetSeconds(tzOffsetMinutes: number | undefined): number {
   }
   const seconds = Math.trunc(tzOffsetMinutes * 60)
   return Math.max(MIN_TZ_OFFSET_SECONDS, Math.min(MAX_TZ_OFFSET_SECONDS, seconds))
-}
-
-function buildTimeSeriesPointKey(row: Record<string, unknown>, dimCount: number): string {
-  const bucketIso = toIsoString(row.bucket_start)
-  if (dimCount === 0) {
-    return bucketIso
-  }
-  const parts: string[] = [bucketIso]
-  for (let idx = 0; idx < dimCount; idx++) {
-    parts.push(String(row[`dim_${idx}`] ?? ''))
-  }
-  return parts.join('\u0000')
 }

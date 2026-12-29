@@ -1,5 +1,5 @@
 import type { AnalyticsScopeType, OrganizationRole } from '../scope/scope.js'
-import type { TelemetryRequestType } from './turn.js'
+import type { TelemetryRequestType, TurnDurationSource } from './turn.js'
 
 export type TelemetryStoreDriverName = 'postgres' | 'doris'
 
@@ -55,7 +55,7 @@ export interface TelemetryTimeSeriesQuery {
   includeCacheWriteByTtl?: boolean
   /** When true, also aggregates reliable turn duration metrics (`totalTurnDurationMs`, `validTurnDurationCount`). Defaults to false. */
   includeTurnDuration?: boolean
-  /** Optional per-turn duration cap (ms) applied when `includeTurnDuration` is enabled. */
+  /** Optional legacy/estimated/unknown turn cap (ms) applied when `includeTurnDuration` is enabled. */
   maxTurnDurationMs?: number
 }
 
@@ -87,7 +87,7 @@ export interface TelemetrySummaryQuery {
   timeRange: TelemetryTimeRange
   filters?: TelemetryFilter
   /**
-   * Optional per-turn duration cap (ms) applied when aggregating turn durations
+   * Optional legacy/estimated/unknown turn cap (ms) applied when aggregating turn durations
    * (`avgTurnDurationMs`, `totalTurnDurationMs`) to protect against idle/sleep outliers.
    * Each storage driver translates this into its native SQL dialect.
    */
@@ -132,7 +132,7 @@ export interface TelemetryBreakdownQuery {
   limit?: number
   /** When true, also aggregates reliable per-group `avgTurnDurationMs` from `telemetry_turns` */
   includeTurnDuration?: boolean
-  /** Optional per-turn duration cap (ms) applied when `includeTurnDuration` is enabled */
+  /** Optional legacy/estimated/unknown turn cap (ms) applied when `includeTurnDuration` is enabled */
   maxTurnDurationMs?: number
   /** When true, populates per-item `cacheWriteByTtl` breakdown from raw JSONB/MAP tiers (defaults to false). */
   includeCacheWriteByTtl?: boolean
@@ -183,6 +183,7 @@ export interface TelemetryRecentTurnItem {
   startedAt: string | null
   endedAt: string
   durationMs: number
+  durationSource?: TurnDurationSource | null
   requestCount: number
   errorRequestCount: number
   models: string[]

@@ -1,4 +1,6 @@
 import { inject } from '@adonisjs/core'
+import logger from '@adonisjs/core/services/logger'
+import { isTelemetryTiming } from '@toktaken/shared'
 import type {
   NormalizedTokenUsage,
   RequestTokenUsageInput,
@@ -78,6 +80,9 @@ export default class TelemetryIngestService {
     const projectKey = normalizeOptionalString(input.projectKey)
     const parentTurnId = normalizeOptionalString(input.parentTurnId)
 
+    const invalidTurnDuration = !isTelemetryTiming(input.durationMs)
+    let invalidRequestDurations = 0
+    let invalidTtfts = 0
     const seenRequestIds = new Set<string>()
     const normalizedRequests: TelemetryRequestRecord[] = []
 
@@ -106,8 +111,12 @@ export default class TelemetryIngestService {
       const requestStartedAt = req.startedAt
         ? parseIsoTimestamp(req.startedAt, `requests[${index}].startedAt`)
         : null
+      const durationMs = isTelemetryTiming(req.durationMs) ? req.durationMs : 0
+      const ttftMs = isTelemetryTiming(req.ttftMs) ? req.ttftMs : null
+      if (durationMs !== req.durationMs) invalidRequestDurations++
+      if (req.ttftMs !== null && req.ttftMs !== undefined && ttftMs === null) invalidTtfts++
       const requestOccurredAt = requestStartedAt
-        ? new Date(Date.parse(requestStartedAt) + req.durationMs).toISOString()
+        ? new Date(Date.parse(requestStartedAt) + durationMs).toISOString()
         : endedAt
 
       const model = req.model.trim()
@@ -160,13 +169,28 @@ export default class TelemetryIngestService {
         stopReason: req.stopReason ?? null,
         streaming: req.streaming ?? null,
         startedAt: requestStartedAt,
-        ttftMs: req.ttftMs ?? null,
-        durationMs: req.durationMs,
+        ttftMs,
+        durationMs,
         usage: normalizedUsage,
         costNanoUsd,
         cacheSavingsNanoUsd,
         tags: req.tags ? { ...req.tags } : null,
       })
+    }
+
+    if (invalidTurnDuration || invalidRequestDurations || invalidTtfts) {
+      logger.warn(
+        {
+          event: 'telemetry.timing_degraded',
+          deviceId: deviceContext.deviceId,
+          turnId: input.turnId,
+          harness,
+          invalidTurnDuration,
+          invalidRequestDurations,
+          invalidTtfts,
+        },
+        'Discarded invalid telemetry timings'
+      )
     }
 
     const turnRecord: TelemetryTurnRecord = {
@@ -186,7 +210,11 @@ export default class TelemetryIngestService {
       status: input.status ?? 'completed',
       startedAt: turnStartedAt,
       endedAt,
-      durationMs: input.durationMs,
+      durationMs: invalidTurnDuration ? 0 : input.durationMs,
+      durationSource:
+        invalidTurnDuration || (input.durationMs === 0 && input.durationSource)
+          ? 'unknown'
+          : (input.durationSource ?? null),
       requestCount: normalizedRequests.length,
       errorRequestCount,
       usage: {

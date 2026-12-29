@@ -73,8 +73,6 @@ import {
 const execFileAsync = promisify(execFile)
 const ADAPTER_PLUGIN_VERSION = resolvePackageVersion(import.meta.url)
 const HOOK_TIMEOUT_SECONDS = 15
-/** During offline sync, a rollout file untouched for this long is treated as finalized. */
-const IDLE_FINALIZE_MS = 10 * 60_000
 
 export interface CodexAdapterOptions {
   homeDir?: string
@@ -468,9 +466,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
           fallbackSessionId: prelimSessionId,
           ...(version ? { fallbackHarnessVersion: version } : {}),
           ...(cursor ? { afterLineIndex: cursor.lastStepIndex } : {}),
-          finalizeLastTurn:
-            isCompressedRolloutPath(filePath) ||
-            now.getTime() - lastActivity > IDLE_FINALIZE_MS,
+          finalizeLastTurn: isCompressedRolloutPath(filePath),
         })
 
         const filteredTurns = options.since

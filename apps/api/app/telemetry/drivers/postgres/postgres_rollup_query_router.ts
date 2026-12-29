@@ -3,11 +3,17 @@ import type { QueryClientContract } from '@adonisjs/lucid/types/database'
 import {
   BUCKET_INTERVAL_SECONDS,
   assertSafeTableName,
+  turnDurationSql,
+  buildTimeSeriesPointKey,
+  includeTurnBuckets,
+  type TurnBucket,
   getDimensionExpression,
   isValidRequestType,
   toIsoString,
   toNullableRoundedNumber,
   toSafeNumber,
+  toSafeDurationMs,
+  normalizeTurnDurationCap,
   type ParameterizedClause,
   type SqlBindingValue,
 } from '#telemetry/drivers/postgres/postgres_query_builder'
@@ -242,7 +248,7 @@ export class PostgresRollupQueryRouter {
       return this.fallback.querySummaryRaw(query)
     }
 
-    const isCapped30m = normalizeStandardMaxTurnDuration(query.maxTurnDurationMs) !== null
+    const isCapped30m = normalizeTurnDurationCap(query.maxTurnDurationMs) !== null
     const [reqSummaryRes, turnSummaryRes] = await Promise.all([
       this.executeSummaryRequestCluster(connection, plan, query.filters),
       this.executeSummaryTurnCluster(connection, plan, query.filters, isCapped30m),
@@ -270,7 +276,7 @@ export class PostgresRollupQueryRouter {
       avgTtftMs: toNullableRoundedNumber(reqRow.avg_ttft_ms),
       outputTokensPerSec: toNullableRoundedNumber(reqRow.output_tokens_per_sec),
       avgTurnDurationMs: toNullableRoundedNumber(turnRow.avg_turn_duration_ms),
-      totalTurnDurationMs: toSafeNumber(turnRow.total_turn_duration_ms),
+      totalTurnDurationMs: toSafeDurationMs(turnRow.total_turn_duration_ms),
       activeTurnDurationUserCount: toSafeNumber(turnRow.active_turn_duration_user_count),
       activeDeviceCount: toSafeNumber(reqRow.active_device_count),
       activeProjectCount: toSafeNumber(turnRow.active_project_count),
@@ -344,7 +350,7 @@ export class PostgresRollupQueryRouter {
     }
 
     const isCapped30m =
-      includeTurnDuration && normalizeStandardMaxTurnDuration(query.maxTurnDurationMs) !== null
+      includeTurnDuration && normalizeTurnDurationCap(query.maxTurnDurationMs) !== null
     const bucketSeconds = BUCKET_INTERVAL_SECONDS[query.bucket]
     const [reqRows, turnStatsMap] = await Promise.all([
       this.executeTimeSeriesRequestCluster(
@@ -368,7 +374,10 @@ export class PostgresRollupQueryRouter {
       ),
     ])
 
-    return reqRows.map((row) => {
+    const points = includeTurnDuration
+      ? includeTurnBuckets(reqRows, turnStatsMap, groupBy.length)
+      : reqRows
+    return points.map((row) => {
       const requestCount = toSafeNumber(row.request_count)
       const dimensions: Partial<Record<TelemetryDimension, string>> = {}
       for (const [idx, dim] of groupBy.entries()) {
@@ -477,7 +486,7 @@ export class PostgresRollupQueryRouter {
     const uniqueDimKeys = Array.from(new Set(primaryRows.map((row) => String(row.dim_key ?? ''))))
     const includeTurnDuration = Boolean(query.includeTurnDuration)
     const isCapped30m =
-      includeTurnDuration && normalizeStandardMaxTurnDuration(query.maxTurnDurationMs) !== null
+      includeTurnDuration && normalizeTurnDurationCap(query.maxTurnDurationMs) !== null
 
     const turnStatsByRowKey = await this.executeBreakdownTurnStatsCluster(
       connection,
@@ -512,7 +521,7 @@ export class PostgresRollupQueryRouter {
         totalTokens: toSafeNumber(row.total_tokens),
         totalCostUsd: nanoUsdToUsd(toSafeNumber(row.cost_nano_usd)),
         cacheSavingsUsd: nanoUsdToUsd(toSafeNumber(row.cache_savings_nano_usd)),
-        totalDurationMs: toSafeNumber(row.total_duration_ms),
+        totalDurationMs: toSafeDurationMs(row.total_duration_ms),
         avgLatencyMs: toNullableRoundedNumber(row.avg_latency_ms),
         avgTtftMs: toNullableRoundedNumber(row.avg_ttft_ms),
         outputTokensPerSec: toNullableRoundedNumber(row.output_tokens_per_sec),
@@ -822,7 +831,7 @@ export class PostgresRollupQueryRouter {
     const rollupDurationCol = isCapped30m
       ? 'capped_30m_turn_duration_sum_ms'
       : 'raw_turn_duration_sum_ms'
-    const rawDurationExpr = isCapped30m ? 'LEAST(duration_ms, ?)' : 'duration_ms'
+    const rawDurationExpr = turnDurationSql(isCapped30m)
 
     const branches: string[] = []
     const bindings: SqlBindingValue[] = []
@@ -1031,16 +1040,7 @@ export class PostgresRollupQueryRouter {
     filters: TelemetryFilter | undefined,
     includeTurnDuration: boolean,
     isCapped30m: boolean
-  ): Promise<
-    Map<
-      string,
-      {
-        turnCount: number
-        totalTurnDurationMs: number
-        validTurnDurationCount: number
-      }
-    >
-  > {
+  ): Promise<Map<string, TurnBucket>> {
     const branches: string[] = []
     const bindings: SqlBindingValue[] = []
     const groupIndices = Array.from({ length: 1 + groupBy.length }, (_, idx) =>
@@ -1050,7 +1050,7 @@ export class PostgresRollupQueryRouter {
     const rollupDurationCol = isCapped30m
       ? 'capped_30m_turn_duration_sum_ms'
       : 'raw_turn_duration_sum_ms'
-    const rawDurationExpr = isCapped30m ? 'LEAST(duration_ms, ?)' : 'duration_ms'
+    const rawDurationExpr = turnDurationSql(isCapped30m)
 
     if (turnMode.kind === 'turn_rollup') {
       const rollupDims = groupBy.map(
@@ -1199,18 +1199,12 @@ export class PostgresRollupQueryRouter {
       bindings
     )
 
-    const map = new Map<
-      string,
-      {
-        turnCount: number
-        totalTurnDurationMs: number
-        validTurnDurationCount: number
-      }
-    >()
+    const map = new Map<string, TurnBucket>()
     for (const row of (res.rows ?? []) as Array<Record<string, unknown>>) {
       map.set(buildTimeSeriesPointKey(row, groupBy.length), {
+        row,
         turnCount: toSafeNumber(row.turn_count),
-        totalTurnDurationMs: includeTurnDuration ? toSafeNumber(row.total_turn_duration_ms) : 0,
+        totalTurnDurationMs: includeTurnDuration ? toSafeDurationMs(row.total_turn_duration_ms) : 0,
         validTurnDurationCount: includeTurnDuration
           ? toSafeNumber(row.valid_turn_duration_count)
           : 0,
@@ -1374,7 +1368,7 @@ export class PostgresRollupQueryRouter {
     const rollupDurationCol = isCapped30m
       ? 'capped_30m_turn_duration_sum_ms'
       : 'raw_turn_duration_sum_ms'
-    const rawDurationExpr = isCapped30m ? 'LEAST(duration_ms, ?)' : 'duration_ms'
+    const rawDurationExpr = turnDurationSql(isCapped30m)
 
     const branches: string[] = []
     const bindings: SqlBindingValue[] = []
@@ -1460,9 +1454,7 @@ export class PostgresRollupQueryRouter {
         const rawOuterSecSelect = spec.rawSecondaryExpr
           ? ',\n            raw_td.secondary_key AS secondary_key'
           : ''
-        const rawTurnDurationExpr = isCapped30m
-          ? 'LEAST(raw_td.duration_ms, ?)'
-          : 'raw_td.duration_ms'
+        const rawTurnDurationExpr = turnDurationSql(isCapped30m, 'raw_td.')
 
         branches.push(
           `
@@ -1477,6 +1469,7 @@ export class PostgresRollupQueryRouter {
               t.session_id,
               t.turn_id,
               t.duration_ms,
+              t.duration_source,
               ${spec.rawPrimaryExpr} AS dim_key${rawInnerSecSelect}
             FROM ${this.safeTurnsTable} t
             INNER JOIN ${this.safeRequestsTable} r
@@ -2004,26 +1997,8 @@ function hasNonEmptyList(values: readonly unknown[] | undefined): boolean {
 }
 
 function isStandardMaxTurnDuration(maxTurnDurationMs: number | undefined | null): boolean {
-  if (maxTurnDurationMs === undefined || maxTurnDurationMs === null) {
-    return true
-  }
-  if (!Number.isFinite(maxTurnDurationMs) || maxTurnDurationMs <= 0) {
-    return true
-  }
-  return Math.trunc(maxTurnDurationMs) === CAPPED_TURN_DURATION_MS
-}
-
-function normalizeStandardMaxTurnDuration(
-  maxTurnDurationMs: number | undefined | null
-): number | null {
-  if (
-    typeof maxTurnDurationMs === 'number' &&
-    Number.isFinite(maxTurnDurationMs) &&
-    maxTurnDurationMs > 0
-  ) {
-    return Math.trunc(maxTurnDurationMs)
-  }
-  return null
+  const cap = normalizeTurnDurationCap(maxTurnDurationMs)
+  return cap === null || cap === CAPPED_TURN_DURATION_MS
 }
 
 function parseTimeRangeMs(timeRange: TelemetryTimeRange): { fromMs: number; toMs: number } | null {
@@ -2062,18 +2037,6 @@ function toIsoSpans(spans: readonly NumericSpan[]): ContiguousTimeSpan[] {
     fromIso: new Date(span.startMs).toISOString(),
     toIso: new Date(span.endMs).toISOString(),
   }))
-}
-
-function buildTimeSeriesPointKey(row: Record<string, unknown>, dimCount: number): string {
-  const bucketIso = toIsoString(row.bucket_start)
-  if (dimCount === 0) {
-    return bucketIso
-  }
-  const parts: string[] = [bucketIso]
-  for (let idx = 0; idx < dimCount; idx++) {
-    parts.push(String(row[`dim_${idx}`] ?? ''))
-  }
-  return parts.join('\u0000')
 }
 
 function createEmptySummaryMetrics(): TelemetrySummaryMetrics {

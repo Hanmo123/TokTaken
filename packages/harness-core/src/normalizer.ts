@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import { isTelemetryTiming } from '@toktaken/shared'
 import type {
   CacheWriteTier,
   TelemetryRequestInput,
@@ -237,13 +238,16 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
 
   const endedAt = toValidIsoTimestamp(input.endedAt) ?? new Date().toISOString()
   const startedAt = input.startedAt ? toValidIsoTimestamp(input.startedAt) : undefined
-  const durationMs = toNonNegativeInt(input.durationMs)
+  const durationMs = normalizedTiming(input.durationMs) ?? 0
 
   const seenRequestIds = new Set<string>()
   const requests: TelemetryRequestInput[] = []
 
   for (const [index, rawReq] of input.requests.entries()) {
-    const sequence = rawReq.sequence !== undefined ? toNonNegativeInt(rawReq.sequence) : index
+    const sequence =
+      rawReq.sequence !== undefined && rawReq.sequence <= 2_147_483_647
+        ? toNonNegativeInt(rawReq.sequence)
+        : index
     const baseRequestId = rawReq.requestId?.trim()
       ? boundIdentifier(rawReq.requestId.trim(), 128)
       : boundIdentifier(`${turnId}:${sequence}`, 128)
@@ -280,12 +284,7 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
       rawCacheWrite !== undefined ? Math.max(rawCacheWrite, tierSum) : undefined
 
     const reqStartedAt = rawReq.startedAt ? toValidIsoTimestamp(rawReq.startedAt) : undefined
-    const ttftMs =
-      rawReq.ttftMs === null
-        ? null
-        : rawReq.ttftMs !== undefined
-          ? toNonNegativeInt(rawReq.ttftMs)
-          : undefined
+    const ttftMs = rawReq.ttftMs === undefined ? undefined : normalizedTiming(rawReq.ttftMs)
 
     const reqTags = sanitizeTags(rawReq.tags)
     const normalizedReq: TelemetryRequestInput = {
@@ -293,7 +292,7 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
       sequence,
       model: truncateString(rawReq.model.trim() || 'unknown', 128),
       type: rawReq.type,
-      durationMs: toNonNegativeInt(rawReq.durationMs),
+      durationMs: normalizedTiming(rawReq.durationMs) ?? 0,
       usage: {
         inputTokens,
         outputTokens,
@@ -336,6 +335,9 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
     harness,
     endedAt,
     durationMs,
+    ...(input.durationSource
+      ? { durationSource: durationMs ? input.durationSource : 'unknown' }
+      : {}),
     requests,
     ...(input.parentTurnId?.trim()
       ? { parentTurnId: boundIdentifier(input.parentTurnId.trim(), 128) }
@@ -350,6 +352,12 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
     ...(startedAt ? { startedAt } : {}),
     ...(turnTags ? { tags: turnTags } : {}),
   }
+}
+
+function normalizedTiming(value: number | null): number | null {
+  if (value === null || value < 0) return null
+  const rounded = Math.round(value)
+  return isTelemetryTiming(rounded) ? rounded : null
 }
 
 function sanitizeCacheWriteTiers(tiers?: readonly CacheWriteTier[]): CacheWriteTier[] | undefined {

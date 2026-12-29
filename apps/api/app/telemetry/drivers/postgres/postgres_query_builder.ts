@@ -6,6 +6,19 @@ import type {
   TimeBucketInterval,
 } from '@toktaken/shared'
 
+export function normalizeTurnDurationCap(value: number | undefined | null): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return null
+  return Math.min(Math.trunc(value), Number.MAX_SAFE_INTEGER)
+}
+
+// One bound cap parameter. NULL (pre-source rows) must follow the ELSE branch.
+export function turnDurationSql(capped: boolean, prefix: '' | 't.' | 'raw_td.' = ''): string {
+  const duration = `${prefix}duration_ms`
+  return capped
+    ? `CASE WHEN ${prefix}duration_source IN ('native', 'derived') THEN ${duration} ELSE LEAST(${duration}, ?) END`
+    : duration
+}
+
 export const BUCKET_INTERVAL_SECONDS: Readonly<Record<TimeBucketInterval, number>> = {
   '1m': 60,
   '5m': 300,
@@ -114,14 +127,14 @@ export function buildTurnWhereClause(
 }
 
 export function toSafeNumber(value: unknown): number {
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : 0
-  }
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = Number(value)
-    return Number.isFinite(parsed) ? parsed : 0
-  }
-  return 0
+  if (typeof value !== 'number' && typeof value !== 'string' && typeof value !== 'bigint') return 0
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+/** A BIGINT sum can outgrow the numeric wire format even with valid individual samples. */
+export function toSafeDurationMs(value: unknown): number {
+  return Math.max(0, Math.min(toSafeNumber(value), Number.MAX_SAFE_INTEGER))
 }
 
 export function toNullableRoundedNumber(value: unknown): number | null {
@@ -256,4 +269,60 @@ function mergeStringLists(
 ): string[] | undefined {
   const combined = [...(first ?? []), ...(second ?? [])]
   return combined.length > 0 ? combined : undefined
+}
+
+export function buildTimeSeriesPointKey(row: Record<string, unknown>, dimCount: number): string {
+  const bucketIso = toIsoString(row.bucket_start)
+  if (dimCount === 0) {
+    return bucketIso
+  }
+  const parts: string[] = [bucketIso]
+  for (let idx = 0; idx < dimCount; idx++) {
+    parts.push(String(row[`dim_${idx}`] ?? ''))
+  }
+  return parts.join('\u0000')
+}
+
+export interface TurnBucket {
+  row: Record<string, unknown>
+  turnCount: number
+  totalTurnDurationMs: number
+  validTurnDurationCount: number
+}
+
+/** A long tool or human wait can put the turn end in a bucket with no requests. */
+export function includeTurnBuckets(
+  requests: Record<string, unknown>[],
+  turns: Map<string, TurnBucket>,
+  dimCount: number
+): Record<string, unknown>[] {
+  const keys = new Set(requests.map((row) => buildTimeSeriesPointKey(row, dimCount)))
+  const missing: Record<string, unknown>[] = []
+  for (const [key, turn] of turns) {
+    if (!keys.has(key)) missing.push(turn.row)
+  }
+  if (!missing.length) return requests
+  return [...requests, ...missing].sort((a, b) =>
+    buildTimeSeriesPointKey(a, dimCount).localeCompare(buildTimeSeriesPointKey(b, dimCount))
+  )
+}
+
+/** Bind request dimensions to the selected turn, even for requests in earlier hours. */
+export function buildTurnDimensionsJoin(
+  requestsTable: string,
+  dimensions: string,
+  filters?: TelemetryFilter
+): ParameterizedClause {
+  const clauses = [
+    'r.device_id = t.device_id',
+    'r.session_id = t.session_id',
+    'r.turn_id = t.turn_id',
+  ]
+  const bindings: SqlBindingValue[] = []
+  appendRequestOnlyFilters(clauses, bindings, filters, 'r.')
+  return {
+    sql: `CROSS JOIN LATERAL (SELECT DISTINCT ${dimensions}
+          FROM ${requestsTable} r WHERE ${clauses.join(' AND ')}) td`,
+    bindings,
+  }
 }

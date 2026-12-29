@@ -1,4 +1,5 @@
 import { inject } from '@adonisjs/core'
+import { LOW_CONFIDENCE_TURN_CAP_MS } from '@toktaken/shared'
 import type {
   OrganizationAnalyticsDashboardResponse,
   OrganizationAnalyticsMemberItem,
@@ -86,8 +87,7 @@ const RANKING_MODEL_PAIR_LIMIT = 1000
 const RECENT_TURNS_LIMIT = 20
 const DAY_MS = 24 * 60 * 60 * 1000
 const OVERVIEW_TREND_DAYS = 7
-/** Per-turn cap (30 min) applied to organization overview runtime totals to resist idle/sleep outliers. */
-const MAX_OVERVIEW_TURN_DURATION_MS = 30 * 60 * 1000
+const MAX_OVERVIEW_TURN_DURATION_MS = LOW_CONFIDENCE_TURN_CAP_MS
 
 /**
  * Storage-agnostic analytical service for Personal and Organization Token Analytics.
@@ -123,8 +123,16 @@ export default class TelemetryAnalyticsService {
     const filters: TelemetryFilter = { ownerUserIds: [userId] }
 
     const [todaySummary, yesterdaySummary, last7d, userDevices] = await Promise.all([
-      this.telemetryStore.querySummary({ timeRange: todayRange, filters }),
-      this.telemetryStore.querySummary({ timeRange: yesterdayRange, filters }),
+      this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        timeRange: todayRange,
+        filters,
+      }),
+      this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        timeRange: yesterdayRange,
+        filters,
+      }),
       this.buildSevenDayTrend(
         filters,
         tzOffsetMinutes,
@@ -541,6 +549,7 @@ export default class TelemetryAnalyticsService {
       userDevices,
     ] = await Promise.all([
       this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
         timeRange,
         filters: activeFilter,
         includeCacheWriteByTtl: true,
@@ -704,6 +713,7 @@ export default class TelemetryAnalyticsService {
       filterValues,
     ] = await Promise.all([
       this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
         timeRange,
         filters: activeFilter,
         includeCacheWriteByTtl: true,
@@ -918,7 +928,11 @@ export default class TelemetryAnalyticsService {
         tzOffsetMinutes,
         filters,
       }),
-      this.telemetryStore.querySummary({ timeRange: prevSevenDayRange, filters }),
+      this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        timeRange: prevSevenDayRange,
+        filters,
+      }),
     ])
 
     const dailyByBucketMs = indexSeriesByBucketMs(dailySeries)
@@ -1008,14 +1022,22 @@ export default class TelemetryAnalyticsService {
         tzOffsetMinutes,
         filters,
       }),
-      this.telemetryStore.querySummary({ timeRange: win.timeRange, filters }),
+      this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        timeRange: win.timeRange,
+        filters,
+      }),
       this.telemetryStore.queryTimeSeries({
         timeRange: win.previousTimeRange,
         bucket: win.bucket,
         tzOffsetMinutes,
         filters,
       }),
-      this.telemetryStore.querySummary({ timeRange: win.previousTimeRange, filters }),
+      this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        timeRange: win.previousTimeRange,
+        filters,
+      }),
     ])
 
     const currentPoints = this.buildTrendPoints(
@@ -1139,7 +1161,11 @@ export default class TelemetryAnalyticsService {
 
     const [summary, modelBreakdowns, harnessBreakdowns, thirdBreakdowns, personalDevices] =
       await Promise.all([
-        this.telemetryStore.querySummary({ timeRange: win.timeRange, filters }),
+        this.telemetryStore.querySummary({
+          maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+          timeRange: win.timeRange,
+          filters,
+        }),
         this.telemetryStore.queryBreakdown({
           timeRange: win.timeRange,
           dimension: 'model',

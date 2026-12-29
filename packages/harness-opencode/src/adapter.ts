@@ -46,8 +46,6 @@ import {
 
 const execFileAsync = promisify(execFile)
 const ADAPTER_PLUGIN_VERSION = resolvePackageVersion(import.meta.url)
-/** During offline sync, a session untouched for this long is treated as finalized. */
-const IDLE_FINALIZE_MS = 10 * 60_000
 
 export interface OpenCodeAdapterOptions {
   homeDir?: string
@@ -331,16 +329,10 @@ export class OpenCodeHarnessAdapter implements HarnessAdapter {
         ? null
         : await deps.cursorStore.getSession(this.id, session.id)
 
-      const lastActivityMs = session.timeUpdated ?? session.timeCreated ?? 0
-      const finalizeLastTurn =
-        Boolean(session.timeIdle) ||
-        (lastActivityMs > 0 && now.getTime() - lastActivityMs > IDLE_FINALIZE_MS)
-
       const extracted = extractTurnsFromOpenCodeSession(session, messages, {
         harness: this.id,
         ...(version ? { fallbackHarnessVersion: version } : {}),
         ...(cursor ? { afterSeq: cursor.lastStepIndex } : {}),
-        finalizeLastTurn,
       })
 
       const filteredTurns = options.since

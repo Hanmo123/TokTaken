@@ -404,6 +404,7 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
         : {}),
       ...(payload.terminationReason ? { latestTerminationReason: payload.terminationReason } : {}),
       latestEndedAtIso: ctx.now.toISOString(),
+      deferLatest: payload.continuationActive === true || payload.fullyIdle === false,
       sqliteEnrichments,
     })
 

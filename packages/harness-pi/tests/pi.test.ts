@@ -590,3 +590,52 @@ describe('@toktaken/harness-pi', () => {
     assert.equal(sanitized.requests[1]?.requestId, turn.requests[1]?.requestId)
   })
 })
+
+it('unions Pi toolResult durations during a question without spanning prompts', () => {
+  const t = Date.parse('2026-01-01T00:00:00Z')
+  const line = (time: number, message: object) =>
+    JSON.stringify({
+      type: 'message',
+      id: String(time),
+      timestamp: new Date(t + time).toISOString(),
+      message,
+    })
+  const calls = ['bash', 'read', 'edit', 'ask_user'].map((name) => ({
+    type: 'toolCall',
+    id: name,
+    name,
+  }))
+  const lines = [
+    line(0, { role: 'user' }),
+    line(1000, {
+      role: 'assistant',
+      content: calls,
+      timestamp: t,
+      usage: { input: 1 },
+      stopReason: 'toolUse',
+    }),
+    ...calls.map(({ name }) => {
+      const durationMs = name === 'ask_user' ? 7200000 : 10000
+      return line(1000 + durationMs, {
+        role: 'toolResult',
+        toolCallId: name,
+        toolName: name,
+        durationMs,
+      })
+    }),
+    line(7203000, {
+      role: 'assistant',
+      timestamp: t + 7201000,
+      usage: { output: 1 },
+      stopReason: 'stop',
+    }),
+    line(8000000, { role: 'user' }),
+    line(8000000, { role: 'assistant', usage: { output: 1 }, stopReason: 'stop' }),
+  ]
+  const { turns } = extractTurnsFromPiSession(parsePiSessionContent(lines.join('\n')))
+  assert.equal(turns.length, 2)
+  assert.equal(turns[0]?.durationMs, 13000)
+  assert.equal(turns[0]?.durationSource, 'derived')
+  assert.equal(turns[1]?.durationSource, 'unknown')
+  assert.equal(turns[1]?.requests[0]?.durationMs, 0)
+})

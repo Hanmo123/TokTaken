@@ -19,6 +19,7 @@ import {
   createOpenCodeAdapter,
   extractTurnsFromOpenCodeSession,
   mapOpenCodeUsage,
+  readOpenCodeSessions,
   OPENCODE_PLUGIN_MARKER,
 } from '../src/index.js'
 
@@ -125,7 +126,8 @@ describe('@toktaken/harness-opencode', () => {
     assert.equal(turn.harness, 'opencode')
     assert.equal(turn.harnessVersion, '2.0.18')
     assert.equal(turn.status, 'completed')
-    assert.equal(turn.durationMs, 15000)
+    assert.equal(turn.durationMs, 13_400) // only the two observed requests, no idle tail
+    assert.equal(turn.endedAt, new Date(1790086615000).toISOString())
     assert.equal(turn.requests.length, 2)
     assert.equal(turn.requests[0]?.type, 'subagent')
     assert.equal(turn.requests[0]?.subagentRole, 'general')
@@ -488,4 +490,104 @@ describe('@toktaken/harness-opencode', () => {
       await rm(tmpDir, { recursive: true, force: true })
     }
   })
+})
+
+it('reads v1 tool state times and TTFT without including a question in the parent request', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'opencode-timing-'))
+  const file = path.join(dir, 'opencode.db')
+  const db = new DatabaseSync(file)
+  try {
+    const t = Date.parse('2026-01-01T00:00:00Z')
+    db.exec(`
+      CREATE TABLE session (id, parent_id, directory, version, time_created, time_updated);
+      CREATE TABLE message (id, session_id, time_created, time_updated, data);
+      CREATE TABLE part (session_id, message_id, time_created, data);
+      INSERT INTO session VALUES ('s', NULL, '', '1', ${t}, ${t + 7500000});
+    `)
+    const msg = db.prepare("INSERT INTO message VALUES (?, 's', ?, ?, ?)")
+    msg.run('u', t - 1, t - 1, JSON.stringify({ role: 'user' }))
+    msg.run(
+      'a',
+      t,
+      t + 7380000,
+      JSON.stringify({
+        role: 'assistant',
+        time: { created: t, streamed: t + 1500, completed: t + 7380000 },
+        finish: 'tool-calls',
+        tokens: { output: 1 },
+      })
+    )
+    msg.run(
+      'b',
+      t + 7380000,
+      t + 7500000,
+      JSON.stringify({
+        role: 'assistant',
+        time: { created: t + 7380000, completed: t + 7500000 },
+        finish: 'stop',
+        tokens: { output: 1 },
+      })
+    )
+    const part = db.prepare("INSERT INTO part VALUES ('s', 'a', ?, ?)")
+    for (const tool of ['question', 'bash']) {
+      part.run(
+        t + 180000,
+        JSON.stringify({
+          type: 'tool',
+          callID: tool,
+          tool,
+          state: {
+            status: 'completed',
+            time: { start: t + 180000, end: t + (tool === 'bash' ? 190000 : 7380000) },
+          },
+        })
+      )
+    }
+    const [result] = await readOpenCodeSessions(file)
+    assert.ok(result)
+    const [turn] = extractTurnsFromOpenCodeSession(result.session, result.messages).turns
+    assert.equal(turn?.durationMs, 310000)
+    assert.equal(turn?.durationSource, 'derived')
+    assert.equal(turn?.requests[0]?.durationMs, 180000)
+    assert.equal(turn?.requests[0]?.ttftMs, 1500)
+  } finally {
+    db.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('holds the cursor across idle while a question is open', () => {
+  const session = { id: 's', timeIdle: 1000 }
+  const user = { sessionId: 's', id: 'u', type: 'user', seq: 1, timeCreated: 100 }
+  const question = { id: 'q', name: 'question', start: 500 }
+  const ask = {
+    sessionId: 's',
+    id: 'a',
+    type: 'assistant',
+    seq: 2,
+    timeCreated: 100,
+    finish: 'tool-calls',
+    tokens: { output: 1 },
+    tools: [question],
+  }
+  const pending = extractTurnsFromOpenCodeSession(session, [user, ask], { finalizeLastTurn: true })
+  assert.equal(pending.highestReportedSeq, null)
+  assert.equal(pending.pendingTurns, 1)
+  const resumed = extractTurnsFromOpenCodeSession(session, [
+    user,
+    { ...ask, tools: [{ ...question, end: 10_500 }] },
+    {
+      sessionId: 's',
+      id: 'b',
+      type: 'assistant',
+      seq: 3,
+      timeCreated: 10_500,
+      timeCompleted: 10_600,
+      finish: 'stop',
+      tokens: { output: 1 },
+    },
+  ])
+  assert.equal(resumed.turns.length, 1)
+  assert.equal(resumed.turns[0]?.durationMs, 500)
+  assert.equal(resumed.turns[0]?.endedAt, new Date(10_600).toISOString())
 })

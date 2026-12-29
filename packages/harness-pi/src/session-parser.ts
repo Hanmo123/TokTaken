@@ -1,11 +1,14 @@
 import { readFile } from 'node:fs/promises'
 import {
   boundIdentifier,
+  elapsedMs,
+  TurnActivity,
   inferProviderFromModel,
   normalizeModelIdentifier,
   resolveProjectKey,
   toValidIsoTimestamp,
 } from '@toktaken/harness-core'
+import { isTelemetryTiming } from '@toktaken/shared'
 import type {
   CacheWriteTier,
   RequestTokenUsageInput,
@@ -16,10 +19,6 @@ import type {
   TelemetryTurnStatus,
 } from '@toktaken/shared'
 import { PI_HARNESS_ID, type PiSessionEntry, type PiUsage } from './types.js'
-
-/** Cap fallback timestamp-diff duration per docs/telemetry-duration.md (30 minutes). */
-const MAX_FALLBACK_DURATION_MS = 1_800_000
-const MAX_REQUEST_DURATION_MS = 3_600_000
 
 const TERMINAL_STOP_REASONS = new Set(['stop', 'length', 'aborted', 'error'])
 
@@ -43,7 +42,7 @@ export interface ExtractPiTurnsOptions {
   fallbackCwd?: string
   /** Requests whose line index is <= this value were already reported. */
   afterLineIndex?: number
-  /** Treat the trailing turn as settled (e.g. on agent_end / session_shutdown or idle file). */
+  /** Treat the trailing turn as settled (e.g. on agent_end / session_shutdown). */
   finalizeLastTurn?: boolean
 }
 
@@ -77,6 +76,8 @@ interface PiTurnSegment {
   anchorLine: number
   anchorId: string | undefined
   userStartedAt: string | undefined
+  activity: TurnActivity
+  lastToolAt?: string
   lastLine: number
   requests: PiRequestDraft[]
 }
@@ -272,8 +273,25 @@ export function extractTurnsFromPiSession(
         continue
       }
 
+      if (role === 'toolResult' && current && msg.toolCallId) {
+        const resultAt = epochMsToIso(msg.timestamp) ?? entryTs
+        current.activity.endTool(
+          msg.toolCallId,
+          resultAt,
+          msg.durationMs,
+          isHumanTool(msg.toolName)
+        )
+        if (resultAt) current.lastToolAt = resultAt
+        current.lastLine = index
+        continue
+      }
+
       if (role === 'assistant') {
-        const msgStartedAt = epochMsToIso(msg.timestamp) ?? entryTs
+        const measuredStart =
+          entryTs && isTelemetryTiming(msg.durationMs)
+            ? epochMsToIso(Date.parse(entryTs) - msg.durationMs)
+            : undefined
+        const msgStartedAt = epochMsToIso(msg.timestamp) ?? measuredStart ?? entryTs
         const msgEndedAt = entryTs ?? msgStartedAt
         const hasTokens = Boolean(msg.usage && hasPositivePiTokens(msg.usage))
         const isError = msg.stopReason === 'error'
@@ -293,17 +311,21 @@ export function extractTurnsFromPiSession(
         const provider = msg.provider?.trim() || activeProvider
         const thinkingLevel = msg.thinkingLevel?.trim().toLowerCase() || activeThinkingLevel
 
-        let reqDurationMs = 0
-        if (
-          typeof msg.durationMs === 'number' &&
-          Number.isFinite(msg.durationMs) &&
-          msg.durationMs >= 0
-        ) {
-          reqDurationMs = Math.min(Math.round(msg.durationMs), MAX_REQUEST_DURATION_MS)
+        const reqDurationMs = isTelemetryTiming(msg.durationMs)
+          ? msg.durationMs
+          : elapsedMs(msgStartedAt, msgEndedAt)
+        if (reqDurationMs && msgStartedAt) {
+          const start = Date.parse(msgStartedAt)
+          const end = Math.min(start + reqDurationMs, entryMs)
+          current.activity.work(start, end)
         } else {
-          const span = diffMs(msgStartedAt, msgEndedAt)
-          if (span !== undefined && span <= MAX_FALLBACK_DURATION_MS) {
-            reqDurationMs = span
+          current.activity.markIncomplete()
+        }
+        if (Array.isArray(msg.content)) {
+          for (const block of msg.content) {
+            if (block?.type === 'toolCall' && block.id) {
+              current.activity.startTool(block.id, msgEndedAt, isHumanTool(block.name))
+            }
           }
         }
 
@@ -345,7 +367,7 @@ export function extractTurnsFromPiSession(
   for (const [segIdx, seg] of segments.entries()) {
     const isLast = segIdx === segments.length - 1
     const settled = isSegmentSettled(seg)
-    if (isLast && !options.finalizeLastTurn && !settled) {
+    if (isLast && !settled && (!options.finalizeLastTurn || seg.activity.pending)) {
       pendingTurns += 1
       break
     }
@@ -418,6 +440,7 @@ function createSegment(
     anchorLine,
     anchorId,
     userStartedAt,
+    activity: new TurnActivity(),
     lastLine: anchorLine,
     requests: [],
   }
@@ -447,24 +470,14 @@ function buildPiTurn(
   const baseTurnId = `${ctx.sessionId}:${seg.anchorId ?? `line:${seg.anchorLine}`}`
   const turnId = ctx.isContinuation ? `${baseTurnId}:cont:${first.lineIndex}` : baseTurnId
 
-  // Anchor startedAt within the same turn; ignore user timestamp if gap to first request > 30 min.
-  let startedAt = first.startedAt
-  if (!ctx.isContinuation && seg.userStartedAt) {
-    const gapToFirst = diffMs(seg.userStartedAt, first.startedAt)
-    if (gapToFirst === undefined || gapToFirst <= MAX_FALLBACK_DURATION_MS) {
-      startedAt = seg.userStartedAt
-    }
-  }
-  const endedAt = last.endedAt ?? startedAt ?? new Date().toISOString()
-
-  let durationMs = 0
-  const span = diffMs(startedAt, endedAt)
-  if (span !== undefined && span > 0 && span <= MAX_FALLBACK_DURATION_MS) {
-    durationMs = span
-  } else {
-    const sumReq = fresh.reduce((acc, req) => acc + req.durationMs, 0)
-    if (sumReq > 0) durationMs = sumReq
-  }
+  const startedAt = ctx.isContinuation ? first.startedAt : (seg.userStartedAt ?? first.startedAt)
+  const endedAt =
+    [last.endedAt, seg.lastToolAt]
+      .filter((ts): ts is string => !!ts)
+      .sort()
+      .at(-1) ??
+    startedAt ??
+    new Date().toISOString()
 
   const lastStop = last.stopReason
   const status: TelemetryTurnStatus =
@@ -520,7 +533,7 @@ function buildPiTurn(
     status,
     ...(startedAt ? { startedAt } : {}),
     endedAt,
-    durationMs,
+    ...seg.activity.duration(startedAt, endedAt),
     requests,
   }
 }
@@ -592,8 +605,11 @@ function epochMsToIso(ms: number | undefined): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
 }
 
-function diffMs(from: string | undefined, to: string | undefined): number | undefined {
-  if (!from || !to) return undefined
-  const delta = Date.parse(to) - Date.parse(from)
-  return Number.isFinite(delta) && delta >= 0 ? Math.round(delta) : undefined
+function isHumanTool(name?: string): boolean {
+  return (
+    name === 'ask_user' ||
+    name === 'ask_question' ||
+    name === 'request_user_input' ||
+    name === 'request_permission'
+  )
 }

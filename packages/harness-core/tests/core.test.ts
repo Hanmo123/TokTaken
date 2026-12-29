@@ -92,6 +92,31 @@ describe('normalizeModelIdentifier', () => {
 })
 
 describe('sanitizeTurnPayload', () => {
+  it('preserves long measured times and degrades each malformed timing independently', () => {
+    const large = 35 * 86_400_000
+    const turn = sampleTurn({ durationMs: large, durationSource: 'derived' })
+    const request = turn.requests[0]!
+    const clean = sanitizeTurnPayload({
+      ...turn,
+      requests: [
+        { ...request, durationMs: large, ttftMs: large - 1 },
+        { ...request, durationMs: Infinity, sequence: 2_147_483_648 },
+        { ...request, ttftMs: -1 },
+      ],
+    })
+    assert.equal(clean.durationSource, 'derived')
+    assert.equal(clean.durationMs, large)
+    assert.deepEqual(clean.requests.map((req) => [req.durationMs, req.ttftMs, req.sequence]), [
+      [large, large - 1, 0],
+      [0, 1200, 1],
+      [8000, null, 0],
+    ])
+    const dirty = sanitizeTurnPayload({ ...turn, durationMs: Number.MAX_SAFE_INTEGER })
+    assert.equal(dirty.durationMs, 0)
+    assert.equal(dirty.durationSource, 'unknown')
+    assert.equal(sanitizeTurnPayload(sampleTurn()).durationSource, undefined)
+  })
+
   it('clamps reasoningTokens to outputTokens and deduplicates requestIds', () => {
     const dirty = sampleTurn({
       durationMs: -50,

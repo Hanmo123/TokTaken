@@ -1,3 +1,5 @@
+import { mock } from 'node:test'
+import logger from '@adonisjs/core/services/logger'
 import { randomUUID } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { configProvider } from '@adonisjs/core'
@@ -282,6 +284,127 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       if (user) {
         await user.delete()
       }
+    }
+  })
+
+  test('HTTP and WS preserve BIGINT, degrade malformed timings independently and retry exactly once', async ({
+    client,
+    assert,
+  }) => {
+    const headers = { 'X-TokTaken-Device-Key': ownerDeviceKey }
+    const queue = await connectWs<TelemetryIngestWsServerMessage>(
+      `${await resolveWsBaseUrl()}${REALTIME_WS_INGEST_PATH}`,
+      headers
+    )
+    const warn = mock.method(logger, 'warn')
+    const large = 35 * 86_400_000
+    const request = {
+      startedAt: '2026-04-01T00:00:00Z',
+      durationMs: large,
+      ttftMs: large - 1,
+      sequence: 2_147_483_647,
+      model: 'gpt-5',
+      type: 'main' as const,
+      usage: { inputTokens: 1000, outputTokens: 1000 },
+    }
+    const base = {
+      sessionId: 'timing',
+      turnId: 'single',
+      harness: 'test',
+      endedAt: '2026-05-06T00:00:00Z',
+      durationMs: large,
+      requests: [request],
+    }
+    try {
+      const single = await client
+        .post('/api/v1/ingest/turns')
+        .headers(headers)
+        .json({ ...base, durationMs: 'bad', requests: [{ ...request, durationMs: 'invalid' }] })
+      single.assertStatus(201)
+      const invalid = await client
+        .post('/api/v1/ingest/turns')
+        .headers(headers)
+        .json({ ...base, requests: [{ ...request, sequence: 2_147_483_648 }] })
+      invalid.assertStatus(422)
+      for (const transport of ['http', 'ws']) {
+        const turns = [
+          { ...base, turnId: transport + '-1' },
+          {
+            ...base,
+            turnId: transport + '-2',
+            durationSource: 'derived' as const,
+            durationMs: -1,
+            requests: [{ ...request, durationMs: Number.MAX_SAFE_INTEGER + 1, ttftMs: 25 }],
+          },
+          {
+            ...base,
+            turnId: transport + '-3',
+            durationMs: 1e14,
+            requests: [{ ...request, durationMs: 75, ttftMs: -1 }],
+          },
+          {
+            ...base,
+            turnId: transport + '-4',
+            durationMs: 27,
+            requests: [{ ...request, durationMs: 1.25, ttftMs: Number.MAX_SAFE_INTEGER }],
+          },
+        ]
+        for (const retry of [false, true]) {
+          if (transport === 'http') {
+            const result = await client
+              .post('/api/v1/ingest/turns/batch')
+              .headers(headers)
+              .json({ turns })
+            result.assertStatus(retry ? 200 : 201)
+            result.assertBodyContains({ data: { duplicateTurns: retry ? 4 : 0 } })
+          } else {
+            queue.ws.send(JSON.stringify({ type: 'turns', seq: 5, turns }))
+            const ack = await queue.next()
+            assert.equal(ack.type, 'turns_ack')
+            if (ack.type === 'turns_ack') assert.equal(ack.data.duplicateTurns, retry ? 4 : 0)
+          }
+        }
+        const persisted = await db
+          .from('telemetry_turns')
+          .where('device_id', ownerDeviceId)
+          .whereLike('turn_id', transport + '-%')
+          .orderBy('turn_id')
+        assert.deepEqual(
+          persisted.map((row) => Number(row.duration_ms)),
+          [large, 0, 0, 27]
+        )
+        assert.deepEqual(
+          persisted.map((row) => row.duration_source),
+          [null, 'unknown', 'unknown', null]
+        )
+        const requests = await db
+          .from('telemetry_requests')
+          .where('device_id', ownerDeviceId)
+          .whereLike('turn_id', transport + '-%')
+          .orderBy('turn_id')
+        assert.deepEqual(
+          requests.map((row) => Number(row.duration_ms)),
+          [large, 0, 75, 0]
+        )
+        assert.deepEqual(
+          requests.map((row) => (row.ttft_ms === null ? null : Number(row.ttft_ms))),
+          [large - 1, 25, null, null]
+        )
+        for (const row of [...persisted, ...requests]) {
+          assert.equal(Number(row.total_tokens), 2000)
+          assert.isAbove(Number(row.cost_nano_usd), 0)
+        }
+      }
+      assert.isTrue(
+        warn.mock.calls.some(
+          (call) =>
+            (call.arguments[0] as unknown as { event: string }).event ===
+            'telemetry.timing_degraded'
+        )
+      )
+    } finally {
+      warn.mock.restore()
+      await queue.close()
     }
   })
 
