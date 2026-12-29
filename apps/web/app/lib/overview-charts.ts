@@ -424,14 +424,6 @@ export const REALTIME_DIMENSION_OPTIONS_PERSONAL: ReadonlyArray<{
   { value: 'project', label: '按项目' },
 ]
 
-export const REALTIME_DIMENSION_OPTIONS_ORG: ReadonlyArray<{
-  value: OverviewRealtimeRankingDimension
-  label: string
-}> = [
-  { value: 'member', label: '按成员' },
-  { value: 'project', label: '按项目' },
-]
-
 export const REALTIME_STAT_OPTIONS: ReadonlyArray<{
   value: OverviewRealtimeRankingStat
   label: string

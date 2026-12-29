@@ -12,6 +12,7 @@ import {
   REALTIME_HTTP_INGEST_PATH,
   REALTIME_WS_DASHBOARD_PATH,
   REALTIME_WS_INGEST_PATH,
+  applyRealtimeDelta,
   type OverviewRealtimeResponse,
   type TelemetryIngestWsClientMessage,
   type TelemetryIngestWsServerMessage,
@@ -25,6 +26,7 @@ import OrganizationMember from '#models/organization_member'
 import User from '#models/user'
 import DeviceService from '#services/device_service'
 import OrganizationService from '#services/organization_service'
+import TelemetryAnalyticsService from '#services/telemetry_analytics_service'
 import { RealtimeTelemetryStoreContract } from '#telemetry/realtime/realtime_store_contract'
 import { cleanupTelemetryForTest } from '#tests/helpers/telemetry_test_cleanup'
 
@@ -497,7 +499,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     assert.equal(personal.totals.requestCount, 2)
     assert.equal(personal.totals.turnCount, 0)
     assert.closeTo(personal.totals.estimatedCostUsd, 0.8, 1e-4)
-    assert.equal(personal.rankings.projects[0]?.key, 'toktaken-realtime')
+    assert.equal(personal.rankings.projects?.[0]?.key, 'toktaken-realtime')
     assert.equal(personal.rankings.devices?.[0]?.label, 'Owner Realtime Mac')
 
     // 4. Persist a finalized turn and simulate server restart (`realtimeStore.clear()`):
@@ -536,7 +538,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     assert.equal(hydrated.totals.totalTokens, 60_000)
     assert.equal(hydrated.totals.requestCount, 1)
     assert.closeTo(hydrated.totals.estimatedCostUsd, 0.3, 1e-4)
-    assert.equal(hydrated.rankings.projects[0]?.key, 'hydrated-project')
+    assert.equal(hydrated.rankings.projects?.[0]?.key, 'hydrated-project')
   })
 
   test('WS /api/v1/ws/ingest enforces 401 auth, handles realtime + turns + ping, and closes with 4001 on device revocation', async ({
@@ -840,7 +842,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       if (pushedPersonal.type === 'snapshot') {
         assert.equal(pushedPersonal.data.totals.requestCount, 1)
         assert.closeTo(pushedPersonal.data.totals.estimatedCostUsd, 0.3, 1e-4)
-        assert.equal(pushedPersonal.data.rankings.projects[0]?.key, 'live-stream-ui')
+        assert.equal(pushedPersonal.data.rankings.projects?.[0]?.key, 'live-stream-ui')
       }
 
       // 5. Dynamic organization subscribe over the SAME dashboard connection
@@ -920,6 +922,516 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         ownerSession.cleanup(),
         outsiderSession.cleanup(),
       ])
+    }
+  })
+  test('personal projects stay private across HTTP and legacy dashboard sockets for every role', async ({
+    assert,
+    client,
+  }) => {
+    const secrets = ['secret-owner-' + suffix, 'secret-member-' + suffix]
+    const admin = await OrganizationMember.create({
+      organizationId: orgId,
+      userId: outsider.id,
+      role: 'admin',
+    })
+    const users = [owner, member, outsider]
+    const sessions = await Promise.all(users.map(createWebSessionCookie))
+    const url = (await resolveWsBaseUrl()) + REALTIME_WS_DASHBOARD_PATH
+    const sockets: WsMessageQueue<TelemetryRealtimeWsServerMessage>[] = []
+    const pulse = async (index: number, outputTokens: number) => {
+      const res = await client
+        .post(REALTIME_HTTP_INGEST_PATH)
+        .header('X-TokTaken-Device-Key', [ownerDeviceKey, memberDeviceKey][index]!)
+        .json({
+          projectKey: secrets[index],
+          requests: [
+            { requestId: 'private-' + index, model: 'gpt-5.2', inputTokens: 100, outputTokens },
+          ],
+        })
+      res.assertStatus(204)
+    }
+    const verifyOrg = (raw: string, data: OverviewRealtimeResponse, total: number) => {
+      assert.deepEqual(Object.keys(data.rankings), ['members'])
+      assert.lengthOf(data.rankings.members!, 2)
+      assert.equal(data.totals.totalTokens, total)
+      for (const value of [...secrets, '"projects"', '"devices"', ownerDeviceId, memberDeviceId]) {
+        assert.notInclude(raw, value)
+      }
+    }
+    const subscribe = {
+      type: 'subscribe',
+      scope: 'organization',
+      organizationId: orgId,
+      groupBy: 'projectKey',
+      dimension: 'project',
+      includeProjects: true,
+    }
+    const receiveOrg = async (
+      socket: WsMessageQueue<TelemetryRealtimeWsServerMessage>,
+      total: number
+    ) => {
+      const msg = await socket.next(
+        (frame) =>
+          frame.type === 'snapshot' &&
+          frame.scope === 'organization' &&
+          frame.data.totals.totalTokens === total
+      )
+      if (msg.type !== 'snapshot') throw new Error('Expected organization snapshot')
+      verifyOrg(JSON.stringify(msg), msg.data, total)
+    }
+    try {
+      await pulse(0, 1)
+      await pulse(1, 2)
+      for (const [index, user] of users.entries()) {
+        const socket = await connectWs<TelemetryRealtimeWsServerMessage>(url, {
+          Cookie: sessions[index]!.cookieHeader,
+        })
+        sockets.push(socket)
+        const res = await client
+          .get('/api/v1/analytics/realtime/organizations/' + orgId)
+          .qs({ groupBy: 'projectKey', projectKey: secrets[0], includeProjects: true })
+          .loginAs(user)
+        res.assertStatus(200)
+        verifyOrg(res.text(), unwrapData(res.body()), 203)
+        socket.ws.send(JSON.stringify(subscribe))
+        await receiveOrg(socket, 203)
+        const personal = await client.get('/api/v1/analytics/realtime/personal').loginAs(user)
+        personal.assertStatus(200)
+        socket.ws.send(JSON.stringify({ type: 'subscribe', scope: 'personal' }))
+        const msg = await socket.next(
+          (frame) => frame.type === 'snapshot' && frame.scope === 'personal'
+        )
+        if (msg.type !== 'snapshot') throw new Error('Expected personal snapshot')
+        for (const data of [unwrapData<OverviewRealtimeResponse>(personal.body()), msg.data]) {
+          assert.deepEqual(
+            data.rankings.projects?.map((p) => p.key),
+            secrets.slice(index, index + 1)
+          )
+          assert.notInclude(JSON.stringify(data), secrets[index === 0 ? 1 : 0]!)
+        }
+      }
+      await pulse(1, 3)
+      await Promise.all(sockets.map((socket) => receiveOrg(socket, 204)))
+      for (const [index, socket] of sockets.entries()) {
+        await socket.close()
+        const fresh = await connectWs<TelemetryRealtimeWsServerMessage>(url, {
+          Cookie: sessions[index]!.cookieHeader,
+        })
+        sockets[index] = fresh
+        fresh.ws.send(JSON.stringify(subscribe))
+        await receiveOrg(fresh, 204)
+      }
+    } finally {
+      await Promise.all(sockets.map((socket) => socket.close()))
+      await Promise.all(sessions.map((session) => session.cleanup()))
+      await admin.delete()
+    }
+  })
+
+  test('coalesced deltas match fresh analytics and legacy frames through revisions, late writes and deletion', async ({
+    assert,
+    client,
+  }) => {
+    const analytics = await app.container.make(TelemetryAnalyticsService)
+    const devices = await app.container.make(DeviceService)
+    const device = await devices.createDevice(owner.id, { name: 'Streaming Mac', kind: 'mac' })
+    createdDeviceIds.push(device.device.id)
+    const session = await createWebSessionCookie(owner)
+    const url = (await resolveWsBaseUrl()) + REALTIME_WS_DASHBOARD_PATH
+    const open = () =>
+      connectWs<TelemetryRealtimeWsServerMessage>(url, { Cookie: session.cookieHeader })
+    const legacy = await open()
+    const live = await open()
+    const base = Math.floor(Date.now() / 60000) * 60000 + 15000
+    let now = base
+    const clock = mock.method(Date, 'now', () => now)
+    const targets = [
+      { scope: 'personal' },
+      { scope: 'organization', organizationId: orgId },
+    ] as const
+    const baseline = new Map<string, { data: OverviewRealtimeResponse; version: number }>()
+    const bytes = (msg: unknown) => Buffer.byteLength(JSON.stringify(msg))
+    const sizes = targets.map(() => ({ initial: [0, 0], single: [0, 0], continuous: [0, 0] }))
+    const input = (requestId: string, outputTokens: number, occurredAt = now) => ({
+      requestId,
+      model: 'claude-sonnet-4-6',
+      inputTokens: 7,
+      outputTokens,
+      occurredAt,
+    })
+    const post = async (requests: ReturnType<typeof input>[], projectKey = 'secret-owner-proj') => {
+      const res = await client
+        .post(REALTIME_HTTP_INGEST_PATH)
+        .header('X-TokTaken-Device-Key', device.deviceKey)
+        .json({ projectKey, requests })
+      res.assertStatus(204)
+    }
+    const compare = async (index: number, step: number) => {
+      const target = targets[index]!
+      const scope = target.scope
+      const matches = (msg: TelemetryRealtimeWsServerMessage) =>
+        msg.type !== 'pong' && msg.scope === scope
+      const full = await legacy.next(matches)
+      const frame = await live.next(matches)
+      const expected =
+        target.scope === 'personal'
+          ? await analytics.getPersonalRealtime(owner.id)
+          : await analytics.getOrganizationRealtime(owner.id, orgId)
+      if (full.type !== 'snapshot') throw new Error('Legacy client expected snapshot')
+      assert.deepEqual(full.data, expected)
+      assert.isUndefined(full.version)
+      if (scope === 'organization') {
+        for (const key of [
+          'secret-',
+          'projects',
+          'devices',
+          device.device.id,
+          'Streaming Mac',
+          'requestId',
+          'claude-sonnet',
+        ]) {
+          assert.notInclude(JSON.stringify(frame), key)
+        }
+      }
+      const size = sizes[index]!
+      if (step === 0) {
+        if (frame.type !== 'snapshot' || !frame.version) throw new Error('Missing baseline')
+        assert.equal(frame.epoch, index + 1)
+        assert.deepEqual(frame.data, expected)
+        size.initial = [bytes(full), bytes(frame)]
+        baseline.set(scope, { data: frame.data, version: frame.version })
+        return
+      }
+      if (frame.type !== 'delta')
+        throw new Error('Repeated snapshot or unexpected frame ' + frame.type)
+      const prior = baseline.get(scope)!
+      assert.equal(frame.epoch, index + 1)
+      assert.equal(frame.baseVersion, prior.version)
+      assert.equal(frame.version, prior.version + 1)
+      const data = applyRealtimeDelta(prior.data, frame.data)
+      assert.deepEqual(data, expected)
+      assert.deepEqual(applyRealtimeDelta(data, frame.data), data)
+      baseline.set(scope, { data, version: frame.version })
+      if (step > 0 && step <= 20) {
+        assert.lengthOf(frame.data.points!, 1)
+        if (step === 1) size.single = [bytes(full), bytes(frame)]
+        size.continuous = [size.continuous[0]! + bytes(full), size.continuous[1]! + bytes(frame)]
+      }
+      return frame.data
+    }
+    const both = (step: number) => Promise.all([compare(0, step), compare(1, step)])
+    try {
+      await post([input('seed', 3, now - 60_000)])
+      for (const [index, target] of targets.entries()) {
+        legacy.ws.send(JSON.stringify({ type: 'subscribe', ...target }))
+        live.ws.send(
+          JSON.stringify({ type: 'subscribe', ...target, mode: 'delta', epoch: index + 1 })
+        )
+      }
+      await both(0)
+      for (let step = 1; step <= 20; step++) {
+        now = base + Math.floor((step - 1) / 5) * 60_000 + step
+        const id = 'stream-' + Math.floor((step - 1) / 5)
+        await post([input(id, step * 113)])
+        await both(step)
+      }
+      for (const [index, size] of sizes.entries()) {
+        assert.isBelow(size.continuous[1]!, size.continuous[0]! / 3)
+        console.log(
+          'Dashboard bytes (uncompressed JSON, legacy/new) ' +
+            targets[index]!.scope +
+            ' ' +
+            JSON.stringify(size)
+        )
+      }
+      now++
+      await post([input('stream-3', 2260)])
+      await new Promise((resolve) => setTimeout(resolve, 350))
+      assert.deepEqual(live.drain(), [])
+      await post([input('late', 3, base), input('batch', 5, base + 60000)], 'secret-batch')
+      const [late] = await both(21)
+      assert.lengthOf(late!.points!, 2)
+      const endedAt = new Date(base - 120000).toISOString()
+      const turn = await client
+        .post('/api/v1/ingest/turns')
+        .header('X-TokTaken-Device-Key', device.deviceKey)
+        .json({
+          sessionId: 'correct',
+          turnId: 'correct',
+          harness: 'claude-code',
+          projectKey: 'secret-final',
+          startedAt: endedAt,
+          endedAt,
+          durationMs: 1,
+          requests: [
+            {
+              requestId: 'stream-3',
+              type: 'main',
+              model: 'claude-sonnet-4-6',
+              startedAt: endedAt,
+              durationMs: 1,
+              usage: { inputTokens: 17, outputTokens: 3 },
+            },
+          ],
+        })
+      turn.assertStatus(201)
+      const [correction] = await both(22)
+      assert.lengthOf(correction!.points!, 2)
+      await devices.updateDevice(owner.id, device.device.id, { name: 'Renamed Mac' })
+      const renamed = await compare(0, 23)
+      assert.deepEqual(Object.keys(renamed!).sort(), ['at', 'devices'])
+      await devices.deleteDevice(owner.id, device.device.id)
+      const [personal, organization] = await both(24)
+      assert.deepEqual(personal!.devices!.remove, [device.device.id])
+      assert.lengthOf(personal!.projects!.remove!, 3)
+      assert.deepEqual(organization!.members!.remove, [String(owner.id)])
+      assert.deepEqual(live.drain(), [])
+      assert.deepEqual(legacy.drain(), [])
+    } finally {
+      clock.mock.restore()
+      await Promise.all([live.close(), legacy.close()])
+      await session.cleanup()
+    }
+  })
+
+  test('silent rollover, shared deltas, resync and revocation preserve organization privacy for every role', async ({
+    assert,
+    client,
+  }) => {
+    const admin = await OrganizationMember.create({
+      organizationId: orgId,
+      userId: outsider.id,
+      role: 'admin',
+    })
+    const users = [owner, member, outsider]
+    const sessions = await Promise.all(users.map(createWebSessionCookie))
+    const url = (await resolveWsBaseUrl()) + REALTIME_WS_DASHBOARD_PATH
+    const open = (index: number) =>
+      connectWs<TelemetryRealtimeWsServerMessage>(url, { Cookie: sessions[index]!.cookieHeader })
+    const sockets = await Promise.all(users.map((_, index) => open(index)))
+    const analytics = await app.container.make(TelemetryAnalyticsService)
+    const devices = await app.container.make(DeviceService)
+    const device = await devices.createDevice(owner.id, { name: 'Private Mac', kind: 'mac' })
+    createdDeviceIds.push(device.device.id)
+    const start = Math.floor(Date.now() / 60000) * 60000
+    let now = start + 58500
+    const clock = mock.method(Date, 'now', () => now)
+    const checkPrivacy = (msg: TelemetryRealtimeWsServerMessage) => {
+      for (const key of [
+        'projects',
+        'devices',
+        'secret-owner',
+        'secret-member',
+        device.device.id,
+        memberDeviceId,
+        'Private Mac',
+        'requestId',
+      ]) {
+        assert.notInclude(JSON.stringify(msg), key)
+      }
+    }
+    const pulse = async (isOwner: boolean, outputTokens: number, occurredAt = now) => {
+      const res = await client
+        .post(REALTIME_HTTP_INGEST_PATH)
+        .header('X-TokTaken-Device-Key', isOwner ? device.deviceKey : memberDeviceKey)
+        .json({
+          projectKey: isOwner ? 'secret-owner' : 'secret-member',
+          requests: [
+            {
+              requestId: 'revision',
+              inputTokens: 1,
+              outputTokens,
+              model: 'claude-sonnet-4-6',
+              occurredAt,
+            },
+          ],
+        })
+      res.assertStatus(204)
+    }
+    const target = { scope: 'organization', organizationId: orgId }
+    const subscribe = (index: number, epoch: number) => {
+      sockets[index]!.ws.send(
+        JSON.stringify({
+          ...target,
+          type: 'subscribe',
+          mode: 'delta',
+          epoch,
+          groupBy: 'project',
+          includeDevices: true,
+          projects: ['secret-owner'],
+        })
+      )
+    }
+    const baseline = async (index: number, epoch: number) => {
+      subscribe(index, epoch)
+      const msg = await sockets[index]!.next()
+      checkPrivacy(msg)
+      if (msg.type !== 'snapshot' || !msg.version) throw new Error('Missing snapshot')
+      assert.equal(msg.epoch, epoch)
+      assert.deepEqual(msg.data, await analytics.getOrganizationRealtime(users[index]!.id, orgId))
+      return { data: msg.data, version: msg.version }
+    }
+    try {
+      await pulse(true, 2, start - 29 * 60000)
+      await pulse(false, 2, start)
+      const states = await Promise.all(sockets.map((_, i) => baseline(i, i + 1)))
+      assert.equal(states[0]!.data.totals.estimatedCostUsd, 0.0001)
+      assert.equal(
+        states[0]!.data.points.reduce((sum, p) => sum + p.estimatedCostUsd, 0),
+        0
+      )
+      const compare = async (rollover = false) => {
+        const frames = await Promise.all(
+          sockets.map(async (socket, i) => {
+            const msg = await socket.next()
+            checkPrivacy(msg)
+            if (msg.type !== 'delta') throw new Error('Expected delta, received ' + msg.type)
+            const previous = states[i]!
+            assert.equal(msg.baseVersion, previous.version)
+            if (rollover) {
+              assert.isUndefined(msg.data.points)
+              assert.deepEqual(msg.data.members?.remove, [String(owner.id)])
+            }
+            const data = applyRealtimeDelta(previous.data, msg.data)
+            assert.deepEqual(data, await analytics.getOrganizationRealtime(users[i]!.id, orgId))
+            states[i] = { data, version: msg.version }
+            return msg.data
+          })
+        )
+        assert.deepEqual(frames[1], frames[0])
+        assert.deepEqual(frames[2], frames[0])
+      }
+      // No ingest or HTTP read while the gateway minute timer expires the oldest request.
+      now = start + 60000
+      await compare(true)
+      await pulse(true, 5)
+      await compare()
+      await pulse(true, 8)
+      await compare()
+      await devices.deleteDevice(owner.id, device.device.id)
+      await compare()
+      for (const [i, socket] of sockets.entries()) {
+        await baseline(i, 10 + i)
+        await socket.close()
+        sockets[i] = await open(i)
+        await baseline(i, 20 + i)
+      }
+      const organizations = await app.container.make(OrganizationService)
+      await organizations.removeMember(owner.id, orgId, outsider.id)
+      const denied = await sockets[2]!.next()
+      assert.include(denied, { type: 'error', code: 'E_ORGANIZATION_NOT_FOUND', epoch: 22 })
+      subscribe(2, 33)
+      assert.include(await sockets[2]!.next(), {
+        type: 'error',
+        code: 'E_ORGANIZATION_NOT_FOUND',
+        epoch: 33,
+      })
+      await pulse(false, 9)
+      for (const socket of sockets.slice(0, 2)) {
+        const msg = await socket.next()
+        checkPrivacy(msg)
+        assert.equal(msg.type, 'delta')
+      }
+    } finally {
+      clock.mock.restore()
+      await Promise.all(sockets.map((socket) => socket.close()))
+      await Promise.all(sessions.map((session) => session.cleanup()))
+      if (!admin.$isDeleted) await admin.delete()
+    }
+  })
+
+  test('rapid workspace switches isolate epochs and preserve member label corrections', async ({
+    assert,
+    client,
+  }) => {
+    const service = await app.container.make(OrganizationService)
+    const analytics = await app.container.make(TelemetryAnalyticsService)
+    const second = await service.createOrganization(owner.id, {
+      name: 'Other Org',
+      slug: 'second-' + suffix,
+    })
+    const session = await createWebSessionCookie(owner)
+    const url = (await resolveWsBaseUrl()) + REALTIME_WS_DASHBOARD_PATH
+    const socket = await connectWs<TelemetryRealtimeWsServerMessage>(url, {
+      Cookie: session.cookieHeader,
+    })
+    const previousName = member.displayName
+    const now = Math.floor(Date.now() / 60000) * 60000 + 2000
+    const clock = mock.method(Date, 'now', () => now)
+    const send = (type: 'subscribe' | 'unsubscribe', epoch: number, organizationId?: number) =>
+      socket.ws.send(
+        JSON.stringify({
+          type,
+          scope: organizationId ? 'organization' : 'personal',
+          organizationId,
+          epoch,
+          mode: 'delta',
+        })
+      )
+    const pulse = async () => {
+      const result = await client
+        .post(REALTIME_HTTP_INGEST_PATH)
+        .header('X-TokTaken-Device-Key', memberDeviceKey)
+        .json({
+          projectKey: 'secret-member',
+          requests: [
+            {
+              requestId: 'active-member',
+              model: 'gpt-5.2',
+              inputTokens: 111,
+              outputTokens: 22,
+              occurredAt: now,
+            },
+          ],
+        })
+      result.assertStatus(204)
+    }
+    try {
+      await pulse()
+      send('subscribe', 1)
+      send('unsubscribe', 1)
+      send('subscribe', 2, orgId)
+      send('unsubscribe', 2, orgId)
+      send('subscribe', 3, second.organization.id)
+      send('subscribe', 4, orgId)
+      send('subscribe', 5)
+      const initial = await Promise.all(
+        [3, 4, 5].map((epoch) =>
+          socket.next((msg) => msg.type === 'snapshot' && msg.epoch === epoch)
+        )
+      )
+      const [other, org, personal] = initial
+      if (other?.type !== 'snapshot' || org?.type !== 'snapshot' || personal?.type !== 'snapshot')
+        throw new Error('Missing baselines')
+      assert.equal(other.data.totals.totalTokens, 0)
+      assert.equal(org.data.totals.totalTokens, 133)
+      assert.equal(personal.data.totals.totalTokens, 0)
+      assert.notInclude(JSON.stringify(initial), 'secret-member')
+      member.displayName = 'Renamed user'
+      await member.save()
+      await pulse()
+      const label = await socket.next()
+      if (label.type !== 'delta') throw new Error('Expected only a member rename')
+      assert.equal(label.epoch, 4)
+      assert.deepEqual(Object.keys(label.data).sort(), ['at', 'members'])
+      assert.deepEqual(
+        applyRealtimeDelta(org.data, label.data),
+        await analytics.getOrganizationRealtime(owner.id, orgId)
+      )
+      send('subscribe', 6, orgId)
+      const fresh = await socket.next()
+      if (fresh.type !== 'snapshot') throw new Error('Expected resync')
+      assert.equal(fresh.epoch, 6)
+      assert.equal(fresh.version, label.version)
+      assert.deepEqual(fresh.data, await analytics.getOrganizationRealtime(owner.id, orgId))
+      assert.deepEqual(socket.drain(), [])
+    } finally {
+      clock.mock.restore()
+      await socket.close()
+      await session.cleanup()
+      member.displayName = previousName
+      await member.save()
+      await Organization.query().where('id', second.organization.id).delete()
     }
   })
 })

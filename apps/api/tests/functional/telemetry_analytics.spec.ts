@@ -746,6 +746,7 @@ test.group(
       orgRes.assertStatus(200)
 
       const body = unwrapData<OrganizationAnalyticsDashboardResponse>(orgRes.body())
+      assert.notProperty(body.summary, 'activeProjectCount')
       assert.equal(body.organization.id, orgId)
       assert.equal(body.organization.memberCount, 3)
       assert.equal(body.organization.role, 'member')
@@ -1185,7 +1186,7 @@ test.group(
       assert.equal(org.today.turnCount, 3)
       assert.equal(org.today.requestCount, 3)
       assert.equal(org.today.activeMemberCount, 2)
-      assert.equal(org.today.activeProjectCount, 3) // toktaken, agent-runtime, billing-engine
+      assert.notProperty(org.today, 'activeProjectCount')
       assert.equal(org.today.avgTurnDurationMs, 4000) // (6000 + 4000 + 2000) / 3
       assert.equal(org.today.totalTurnDurationMs, 12000) // 6000 + 4000 + 2000
       assert.equal(org.today.activeTurnDurationMemberCount, 2)
@@ -1862,9 +1863,9 @@ test.group(
       assert.equal(personal.rankings.devices![0]!.medianTokens, 84_000)
       assert.equal(personal.rankings.devices![0]!.maxTokens, 84_000)
       assert.closeTo(personal.rankings.devices![0]!.latestCostUsd, 0.5, 1e-4)
-      assert.lengthOf(personal.rankings.projects, 1)
-      assert.equal(personal.rankings.projects[0]!.key, 'toktaken-core')
-      assert.equal(personal.rankings.projects[0]!.latestTokens, 84_000)
+      assert.lengthOf(personal.rankings.projects!, 1)
+      assert.equal(personal.rankings.projects![0]!.key, 'toktaken-core')
+      assert.equal(personal.rankings.projects![0]!.latestTokens, 84_000)
 
       // 2. Organization realtime rejects non-member with 404
       const outsiderRes = await client
@@ -1900,7 +1901,7 @@ test.group(
       assert.equal(orgRealtime.totals.turnCount, 0)
       assert.equal(orgRealtime.totals.requestCount, 3)
 
-      // Organization realtime rankings include members + projects and NEVER expose private devices
+      // Organization realtime rankings contain members only
       assert.isUndefined(orgRealtime.rankings.devices)
       assert.isDefined(orgRealtime.rankings.members)
       assert.lengthOf(orgRealtime.rankings.members!, 2)
@@ -1908,9 +1909,9 @@ test.group(
       assert.equal(orgRealtime.rankings.members![0]!.latestTokens, 120_000)
       assert.equal(orgRealtime.rankings.members![1]!.key, String(owner.id))
       assert.equal(orgRealtime.rankings.members![1]!.latestTokens, 84_000)
-      assert.lengthOf(orgRealtime.rankings.projects, 2)
-      assert.equal(orgRealtime.rankings.projects[0]!.key, 'agent-sdk')
-      assert.equal(orgRealtime.rankings.projects[1]!.key, 'toktaken-core')
+      assert.deepEqual(Object.keys(orgRealtime.rankings), ['members'])
+      assert.notInclude(JSON.stringify(orgRealtime), 'agent-sdk')
+      assert.notInclude(JSON.stringify(orgRealtime), 'toktaken-core')
     })
   }
 )

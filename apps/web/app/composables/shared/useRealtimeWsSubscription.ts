@@ -1,5 +1,9 @@
 import type { MaybeRefOrGetter } from 'vue'
-import type { RealtimeWsConnectionState, RealtimeWsTarget } from '~/lib/realtime-ws'
+import type {
+  RealtimeWsConnectionState,
+  RealtimeWsSnapshotMessage,
+  RealtimeWsTarget,
+} from '~/lib/realtime-ws'
 import { useQueryClient } from '@tanstack/vue-query'
 import { computed, onScopeDispose, readonly, ref, toValue, watch } from 'vue'
 import { queryKeys } from '~/lib/query-keys'
@@ -11,6 +15,19 @@ import {
 import { getRealtimeTelemetryWsManager } from '~/services/realtime-ws.service'
 
 const INITIAL_BOOTSTRAP_TIMEOUT_MS = 1_500
+
+export function publishRealtimeSnapshot(
+  queryClient: ReturnType<typeof useQueryClient>,
+  msg: RealtimeWsSnapshotMessage
+) {
+  const key =
+    msg.scope === 'personal'
+      ? queryKeys.analytics.personalRealtime()
+      : queryKeys.analytics.organizationRealtime(msg.organizationId!)
+  // Cancel the retryer before writing, even if the HTTP transport ignores AbortSignal.
+  void queryClient.cancelQueries({ queryKey: key, exact: true })
+  queryClient.setQueryData(key, msg.data)
+}
 
 export function useRealtimeWsSubscription(target: MaybeRefOrGetter<RealtimeWsTarget | null>) {
   const connectionState = ref<RealtimeWsConnectionState>('connecting')
@@ -71,20 +88,23 @@ export function useRealtimeWsSubscription(target: MaybeRefOrGetter<RealtimeWsTar
       }
     })
 
-    const offSnapshot = manager.onSnapshot((msg) => {
+    const onSnapshot = (msg: RealtimeWsSnapshotMessage) => {
       if (!matchesRealtimeTarget(msg, normalizedTarget.value)) return
       hasSnapshotForTarget = true
       clearBootstrapTimer()
       bootstrapElapsed.value = false
 
-      if (msg.scope === 'personal') {
-        queryClient.setQueryData(queryKeys.analytics.personalRealtime(), msg.data)
-      } else if (typeof msg.organizationId === 'number') {
-        queryClient.setQueryData(
-          queryKeys.analytics.organizationRealtime(msg.organizationId),
-          msg.data
-        )
+      publishRealtimeSnapshot(queryClient, msg)
+    }
+
+    const offInvalidated = manager.onInvalidated((target, revoked) => {
+      if (toRealtimeTargetKey(target) !== targetKey.value) return
+      hasSnapshotForTarget = false
+      if (revoked && target.scope === 'organization') {
+        const queryKey = queryKeys.analytics.organizationRealtime(target.organizationId)
+        void queryClient.resetQueries({ queryKey, exact: true })
       }
+      startBootstrapTimer()
     })
 
     const handleVisibilityChange = () => {
@@ -108,7 +128,7 @@ export function useRealtimeWsSubscription(target: MaybeRefOrGetter<RealtimeWsTar
 
         const current = normalizedTarget.value
         if (!current) return
-        activeUnsubscribe = manager.subscribe(current)
+        activeUnsubscribe = manager.subscribe(current, onSnapshot)
         startBootstrapTimer()
       },
       { immediate: true }
@@ -119,7 +139,7 @@ export function useRealtimeWsSubscription(target: MaybeRefOrGetter<RealtimeWsTar
       activeUnsubscribe?.()
       activeUnsubscribe = null
       offStatus()
-      offSnapshot()
+      offInvalidated()
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange)
       }

@@ -1,4 +1,5 @@
 import type { OverviewRealtimeResponse } from './query.js'
+import type { RealtimeDelta } from './realtime_delta.js'
 import type {
   TelemetryTurnBatchIngestResponse,
   TelemetryTurnIngestInput,
@@ -99,6 +100,9 @@ export type TelemetryRealtimeWsClientMessage =
       type: 'subscribe'
       scope: TelemetryRealtimeScopeKind
       organizationId?: number
+      mode?: 'delta'
+      /** Client-selected positive integer, renewed for every baseline request. */
+      epoch?: number
     }
   | {
       type: 'unsubscribe'
@@ -115,7 +119,18 @@ export type TelemetryRealtimeWsServerMessage =
       type: 'snapshot'
       scope: TelemetryRealtimeScopeKind
       organizationId?: number
+      epoch?: number
+      version?: number
       data: OverviewRealtimeResponse
+    }
+  | {
+      type: 'delta'
+      scope: TelemetryRealtimeScopeKind
+      organizationId?: number
+      epoch: number
+      baseVersion: number
+      version: number
+      data: RealtimeDelta
     }
   | {
       type: 'error'
@@ -123,6 +138,7 @@ export type TelemetryRealtimeWsServerMessage =
       message: string
       scope?: TelemetryRealtimeScopeKind
       organizationId?: number
+      epoch?: number
     }
   | {
       type: 'pong'

@@ -1,12 +1,12 @@
 import type {
+  OverviewRealtimeResponse,
   TelemetryRealtimeWsClientMessage,
   TelemetryRealtimeWsServerMessage,
 } from '@toktaken/shared'
-import { REALTIME_WS_DASHBOARD_PATH } from '@toktaken/shared'
+import { applyRealtimeDelta, REALTIME_WS_DASHBOARD_PATH } from '@toktaken/shared'
 
 export type RealtimeWsTarget =
-  | { scope: 'personal' }
-  | { scope: 'organization'; organizationId: number }
+  { scope: 'personal' } | { scope: 'organization'; organizationId: number }
 
 export type RealtimeWsConnectionState = 'connecting' | 'connected' | 'fallback'
 
@@ -17,6 +17,11 @@ export type RealtimeWsSnapshotMessage = Extract<
 
 export type RealtimeSnapshotListener = (message: RealtimeWsSnapshotMessage) => void
 export type RealtimeStatusListener = (state: RealtimeWsConnectionState) => void
+
+/** Discard personal dimensions from older organization servers during rollout. */
+export function organizationRealtimeView(data: OverviewRealtimeResponse): OverviewRealtimeResponse {
+  return { ...data, rankings: { members: data.rankings.members ?? [] } }
+}
 
 export function resolveRealtimeWsUrl(apiBaseUrl: string): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3333'
@@ -89,29 +94,84 @@ export function detachAndCloseWebSocket(socket: WebSocket | null): void {
   }
 }
 
+type DataFrame = Extract<TelemetryRealtimeWsServerMessage, { type: 'snapshot' | 'delta' }>
+
+export interface RealtimeSubscription {
+  target: RealtimeWsTarget
+  count: number
+  epoch: number
+  latest?: RealtimeWsSnapshotMessage
+}
+
+export function mergeRealtimeFrame(
+  entry: RealtimeSubscription,
+  message: DataFrame
+): RealtimeWsSnapshotMessage | 'resync' | null {
+  const previous = entry.latest
+  if (message.epoch !== undefined && message.epoch !== entry.epoch) return null
+  if (message.type === 'snapshot') {
+    if (message.epoch !== undefined && previous) return null
+    if (
+      message.epoch === undefined &&
+      (previous?.epoch !== undefined ||
+        (previous && previous.data.generatedAt > message.data.generatedAt))
+    )
+      return null
+    const data =
+      entry.target.scope === 'organization' ? organizationRealtimeView(message.data) : message.data
+    return { ...message, data }
+  }
+  if (
+    previous &&
+    message.version === previous.version &&
+    message.baseVersion === message.version - 1
+  )
+    return null
+  if (
+    !previous ||
+    previous.version === undefined ||
+    message.baseVersion !== previous.version ||
+    message.version !== previous.version + 1
+  )
+    return 'resync'
+  return {
+    ...previous,
+    version: message.version,
+    data: applyRealtimeDelta(previous.data, message.data),
+  }
+}
+
 export class RealtimeSubscriptionRegistry {
-  private readonly entries = new Map<string, { target: RealtimeWsTarget; count: number }>()
+  private readonly entries = new Map<string, RealtimeSubscription>()
 
   get size(): number {
     return this.entries.size
   }
 
-  retain(target: RealtimeWsTarget): string {
-    const key = toRealtimeTargetKey(target) as string
-    const existing = this.entries.get(key)
-    if (existing) existing.count += 1
-    else this.entries.set(key, { target, count: 1 })
-    return key
+  find(scope: string, organizationId?: number) {
+    return this.entries.get(scope === 'personal' ? scope : `organization:${organizationId}`)
   }
 
-  release(key: string): boolean {
-    const current = this.entries.get(key)
-    if (!current || --current.count > 0) return false
-    this.entries.delete(key)
+  retain(target: RealtimeWsTarget): RealtimeSubscription {
+    const key = toRealtimeTargetKey(target)!
+    const entry = this.entries.get(key) ?? { target, count: 0, epoch: 0 }
+    entry.count++
+    this.entries.set(key, entry)
+    return entry
+  }
+
+  release(entry: RealtimeSubscription): boolean {
+    if (--entry.count > 0) return false
+    delete entry.latest
+    this.entries.delete(toRealtimeTargetKey(entry.target)!)
     return true
   }
 
-  targets(): RealtimeWsTarget[] {
-    return Array.from(this.entries.values(), (entry) => entry.target)
+  clearBaselines(): void {
+    for (const entry of this.entries.values()) delete entry.latest
+  }
+
+  values() {
+    return this.entries.values()
   }
 }

@@ -18,7 +18,7 @@
 
 ## 2. 极简请求级协议与字段裁剪
 
-近 30 分钟实时看板（`OverviewRealtimeCard`）仅消费 `1m` 分桶 Token 总量、预估 USD 金额以及按设备 / 成员 / 项目的每分钟最新值、中位数、最大值与活跃分钟数。
+近 30 分钟实时看板（`OverviewRealtimeCard`）仅消费 `1m` 分桶 Token 总量、预估 USD 金额以及按个人设备、个人项目或组织成员的每分钟最新值、中位数、最大值与活跃分钟数。
 
 ### 2.1 保留与裁剪原则
 
@@ -61,7 +61,27 @@
 2. **看板推送通道 `wss://<host>/api/v1/ws/realtime`**：
    - `Upgrade` 握手复用浏览器 `web` Session Cookie 鉴权。
    - 单条连接支持 `{ type: 'subscribe' | 'unsubscribe', scope: 'personal' | 'organization', organizationId? }` 动态切换工作区，无需重新握手。
-   - 当 `RealtimeTelemetryStoreContract` 中某 `ownerUserId` 数据变更时，网关按 200ms 防抖向订阅了该用户个人视图或所属组织视图的连接推送最新 `OverviewRealtimeResponse` 快照。
+   - 项目仅本人可见。个人看板按登录用户聚合 `rankings.devices` 和 `rankings.projects`。组织看板仅聚合 `rankings.members`，所有者、管理员和成员均无例外。HTTP、WebSocket 及重连响应均省略 `devices` 和 `projects`，也不返回查看者自己的项目。客户端不能通过筛选或分组参数改变这个范围。
+   - 网关按 200 ms 合并写入通知。每个个人用户或组织共享一份基线和版本号，同一批变更只构建一次视图、计算一次差异。订阅、重同步和每次组织推送均核对当前成员。成员退出或被移除时，当前进程立即取消其订阅并返回 `E_ORGANIZATION_NOT_FOUND`。最后一位订阅者离开后释放基线。
+
+### 3.4 看板增量协议与滚动升级
+
+新客户端为每次订阅指定 `mode: "delta"` 和新的正安全整数 `epoch`。例如个人订阅发送 `{"type":"subscribe","scope":"personal","mode":"delta","epoch":1}`，组织订阅另需 `scope: "organization"` 与 `organizationId`。同一连接可同时订阅多个工作区。以下字段只用于看板下行通道。
+
+| 帧 | 含义 |
+| --- | --- |
+| `snapshot` | 首次订阅、重连或重同步时返回一次。包含作用域、`epoch`、`version` 和完整的 `data: OverviewRealtimeResponse`。 |
+| `delta` | 包含作用域、`epoch`、`baseVersion`、`version = baseVersion + 1` 和 `data`。所有数值按绝对值覆盖。 |
+| `data.at` | 服务端生成时间（Unix 毫秒）。向下取整到分钟得到窗口最后一分钟。先按时间对齐 30 个桶，丢弃过期桶，新桶补零。 |
+| `data.points?` | 仅发送对齐后有变化的桶，每项为 `[新窗口下标, Token, USD, 请求数, 轮次数?]`，下标从 0 开始，轮次数缺省为 0。 |
+| `data.totals?` | 仅发送变化的汇总字段。USD 由服务端汇总整数 Nano-USD 后取整，客户端不可累加分桶金额。 |
+| `data.devices?`、`data.projects?` 或 `data.members?` | 个人仅使用前两项，组织仅使用最后一项，删除项也遵守这一限制。每项可含 `remove`（稳定键数组）和 `upsert`（变更行数组）。 |
+
+变更行格式为 `[目标位置, 稳定键, 显示名, 活跃分钟数, 最后活跃的 Unix 分钟, 最新 Token, 中位 Token, 最大 Token, 最新 USD, 中位 USD, 最大 USD]`。稳定键分别为设备 ID、项目键或成员用户 ID。先按键移除删除行和待替换的行，再按目标位置放入新行，其余空位按原顺序填充，避免不同语言环境对同分行排序不一致。
+
+同一分钟内仅生成时间变化时不发帧、不递增版本。每到整分钟，即使没有上报也重新计算当前窗口。若只需滑动，增量内容仅有 `at`。若有数据过期，同时下发修正后的汇总和排行变化，包含中位数、活跃分钟数和移除项。无需额外 HTTP 轮询。
+
+客户端按作用域和 `epoch` 隔离基线，丢弃旧订阅和重复帧。若缺少基线、版本跳跃或乱序，仅对受影响的工作区以新 `epoch` 重发订阅。旧客户端未声明增量能力，仍收到完整快照。旧服务端忽略新字段时，新客户端仍接受连续的无版本快照。部署时先升级所有服务端的项目隐私修复，再启用增量客户端。客户端也会在写入组织缓存前移除旧服务端的设备和项目排行。
 
 ---
 
@@ -118,6 +138,6 @@ Windows 版 Codex 通过 PowerShell 执行钩子。安装器使用 `&` 调用 No
 
 ## 5. 前端看板单连接推送与可见性保活（`@toktaken/web`）
 
-- `RealtimeTelemetryWsManager` 在单个浏览器标签页内维护唯一一条 `/api/v1/ws/realtime` 连接，切换个人/组织工作区通过发送 `subscribe` / `unsubscribe` 帧复用同一连接，并将收到的 `snapshot` 直接写入 TanStack Query 缓存（`queryClient.setQueryData`）。
+- `RealtimeTelemetryWsManager` 在每个浏览器标签页内维护一条 `/api/v1/ws/realtime` 连接，每个工作区只合并一次增量。同一工作区的后续订阅者立即复用最新视图。写入 TanStack Query 缓存前取消同一查询的 HTTP 请求，防止迟到的结果覆盖新数据。最后一个订阅者离开时发送 `unsubscribe` 并清理基线。
 - **取消固定 15s HTTP 轮询**：连接正常时 HTTP 轮询完全关闭（首屏优先等待 1.5s 内到达的首帧 WS `snapshot`，实现 0 额外 `GET` 请求）；仅当 WS 握手失败进入 `fallback` 模式时才自动启用 30s 低频 HTTP 轮询兜底。
 - **标签页可见性节能**：仅在 `document.visibilityState === 'visible'` 时每 45s 发送保活 Ping；标签页切入后台满 **3 分钟** 自动断开 WebSocket，切回前台时立即重连拉取最新快照。

@@ -8,21 +8,34 @@ export class RealtimeTelemetryWsManager {
   private readonly wsUrl: string
   private readonly scheduler = new RealtimeWsScheduler()
   private readonly registry = new rt.RealtimeSubscriptionRegistry()
+  private epoch = 0
   private ws: WebSocket | null = null
   private state: rt.RealtimeWsConnectionState = 'connecting'
   private readonly snapshotListeners = new Set<rt.RealtimeSnapshotListener>()
+  private readonly invalidationListeners = new Set<
+    (target: rt.RealtimeWsTarget, revoked: boolean) => void
+  >()
   private readonly statusListeners = new Set<rt.RealtimeStatusListener>()
 
   constructor(apiBaseUrl: string) {
     this.wsUrl = rt.resolveRealtimeWsUrl(apiBaseUrl)
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.handleVisibilityChange)
+    if (typeof document !== 'undefined')
+      document.addEventListener('visibilitychange', this.handleVisibilityChange)
   }
 
   getState = (): rt.RealtimeWsConnectionState => this.state
 
   onSnapshot = (listener: rt.RealtimeSnapshotListener): (() => void) => {
     this.snapshotListeners.add(listener)
+    for (const entry of this.registry.values()) {
+      if (entry.latest) listener(entry.latest)
+    }
     return () => this.snapshotListeners.delete(listener)
+  }
+
+  onInvalidated = (listener: (target: rt.RealtimeWsTarget, revoked: boolean) => void) => {
+    this.invalidationListeners.add(listener)
+    return () => this.invalidationListeners.delete(listener)
   }
 
   onStatusChange = (listener: rt.RealtimeStatusListener): (() => void) => {
@@ -30,11 +43,17 @@ export class RealtimeTelemetryWsManager {
     return () => this.statusListeners.delete(listener)
   }
 
-  subscribe(target: rt.RealtimeWsTarget): () => void {
+  subscribe(target: rt.RealtimeWsTarget, listener?: rt.RealtimeSnapshotListener): () => void {
     this.scheduler.clear('grace')
-    const key = this.registry.retain(target)
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.send(rt.toRealtimeScopeFrame('subscribe', target))
+    const entry = this.registry.retain(target)
+    const notify = (message: rt.RealtimeWsSnapshotMessage) => {
+      if (rt.matchesRealtimeTarget(message, target)) listener?.(message)
+    }
+    if (listener) this.snapshotListeners.add(notify)
+    if (entry.count > 1) {
+      if (entry.latest) listener?.(entry.latest)
+    } else if (this.ws?.readyState === WebSocket.OPEN) {
+      this.requestBaseline(entry)
     } else if (!this.ws && !this.scheduler.hasPendingReconnect && !rt.isDocumentHidden()) {
       this.connect()
     }
@@ -43,7 +62,8 @@ export class RealtimeTelemetryWsManager {
     return () => {
       if (!active) return
       active = false
-      if (!this.registry.release(key)) return
+      this.snapshotListeners.delete(notify)
+      if (!this.registry.release(entry)) return
       this.send(rt.toRealtimeScopeFrame('unsubscribe', target))
       if (this.registry.size === 0) {
         this.scheduler.scheduleGraceClose(() => {
@@ -61,13 +81,17 @@ export class RealtimeTelemetryWsManager {
     this.scheduler.clear('grace')
     this.scheduler.resetBackoff()
     if (this.registry.size === 0 || rt.isDocumentHidden()) return
-    if (this.ws?.readyState === WebSocket.OPEN) return this.sendAllSubscriptions()
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      for (const entry of this.registry.values()) if (!entry.latest) this.requestBaseline(entry)
+      return
+    }
     this.closeSocket()
     this.connect()
   }
 
   private connect(): void {
-    if (typeof WebSocket === 'undefined' || this.ws || rt.isDocumentHidden() || !this.registry.size) return
+    if (typeof WebSocket === 'undefined' || this.ws || rt.isDocumentHidden() || !this.registry.size)
+      return
     if (this.state !== 'fallback') this.setState('connecting')
     let socket: WebSocket
     try {
@@ -81,26 +105,48 @@ export class RealtimeTelemetryWsManager {
 
     socket.onopen = () => {
       if (this.ws !== socket) return
-      this.sendAllSubscriptions()
+      for (const entry of this.registry.values()) this.requestBaseline(entry)
       if (!rt.isDocumentHidden()) this.startPing()
     }
     socket.onmessage = (event) => {
       if (this.ws !== socket) return
       const msg = rt.parseRealtimeServerMessage(event.data)
-      if (msg?.type === 'snapshot') {
-        delivered = true
-        this.scheduler.resetBackoff()
-        for (const listener of this.snapshotListeners) listener(msg)
-        this.setState('connected')
-      } else if (msg?.type === 'error' && !delivered) {
-        this.setState('fallback')
+      if (!msg || msg.type === 'pong') return
+      if (msg.type === 'error' && !msg.scope) {
+        if (!delivered) this.setState('fallback')
+        return
       }
+      if (msg.scope !== 'personal' && msg.scope !== 'organization') return
+      const entry = this.registry.find(msg.scope, msg.organizationId)
+      if (!entry || (msg.epoch !== undefined && msg.epoch !== entry.epoch)) return
+      if (msg.type === 'error') {
+        delete entry.latest
+        const revoked = msg.code === 'E_ORGANIZATION_NOT_FOUND'
+        this.invalidationListeners.forEach((fn) => fn(entry.target, revoked))
+        if (!delivered) this.setState('fallback')
+        return
+      }
+      const next = rt.mergeRealtimeFrame(entry, msg)
+      if (!next) return
+      if (next === 'resync') {
+        this.requestBaseline(entry)
+        this.invalidationListeners.forEach((fn) => fn(entry.target, false))
+        return
+      }
+      entry.latest = next
+      delivered = true
+      this.scheduler.resetBackoff()
+      for (const listener of this.snapshotListeners) listener(next)
+      this.setState('connected')
     }
     socket.onclose = () => {
       if (this.ws !== socket) return
       this.ws = null
+      this.registry.clearBaselines()
       this.scheduler.stopPing()
-      this.setState(!delivered ? 'fallback' : this.state === 'connected' ? 'connecting' : this.state)
+      this.setState(
+        !delivered ? 'fallback' : this.state === 'connected' ? 'connecting' : this.state
+      )
       if (this.registry.size > 0 && !rt.isDocumentHidden()) this.retryConnect()
     }
   }
@@ -117,15 +163,23 @@ export class RealtimeTelemetryWsManager {
     else if (!this.ws && this.registry.size > 0) this.reconnect()
   }
 
-  private retryConnect = (): void => this.scheduler.scheduleReconnect(() => this.registry.size > 0 && this.connect())
-  private startPing = (): void => this.scheduler.resetPing(() => this.send({ type: 'ping', ts: Date.now() }))
-  private sendAllSubscriptions = (): void => this.registry.targets().forEach((t) => this.send(rt.toRealtimeScopeFrame('subscribe', t)))
+  private retryConnect = (): void =>
+    this.scheduler.scheduleReconnect(() => this.registry.size > 0 && this.connect())
+  private startPing = (): void =>
+    this.scheduler.resetPing(() => this.send({ type: 'ping', ts: Date.now() }))
+  private requestBaseline(entry: rt.RealtimeSubscription): void {
+    delete entry.latest
+    entry.epoch = ++this.epoch
+    this.send({ type: 'subscribe', ...entry.target, mode: 'delta', epoch: entry.epoch })
+  }
 
   private closeSocket(): void {
     this.scheduler.stopPing()
     this.scheduler.clear('hidden')
     const socket = this.ws
     this.ws = null
+    this.registry.clearBaselines()
+    if (this.registry.size) this.setState('connecting')
     rt.detachAndCloseWebSocket(socket)
   }
 
