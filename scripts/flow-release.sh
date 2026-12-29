@@ -36,7 +36,8 @@ chmod 600 "$TMPDIR/deploy_key"
 printf '%s\n' "$DEPLOY_HOST_KEY" > "$TMPDIR/known_hosts"
 chmod 600 "$TMPDIR/known_hosts"
 
-echo "[flow-release] Triggering production deployment on ${DEPLOY_HOST} for release tag ${TAG}..."
+GIT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+echo "[flow-release] Triggering production deployment on ${DEPLOY_HOST} for release tag ${TAG} (commit ${GIT_SHA})..."
 ssh \
   -i "$TMPDIR/deploy_key" \
   -o IdentitiesOnly=yes \
