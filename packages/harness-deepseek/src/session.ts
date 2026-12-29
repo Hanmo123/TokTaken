@@ -1,7 +1,14 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import * as zlib from 'node:zlib'
-import type { TelemetryRequestInput, TelemetryTurnIngestInput } from '@toktaken/shared'
+import { elapsedMs, estimateGapMs, type TurnActivity } from '@toktaken/harness-core'
+import {
+  isTelemetryTiming,
+  type TelemetryRequestInput,
+  type TelemetryTurnIngestInput,
+  type TelemetryTurnStatus,
+} from '@toktaken/shared'
+import { Execution, type ExecutionData } from './execution.js'
 
 export const id = 'deepseek-harness'
 const hash = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 32)
@@ -58,25 +65,92 @@ interface Event {
   type: string
   seq: number
   time: number
-  data: Route & {
-    inherited?: boolean
-    interrupted?: boolean
-    reason?: { kind?: string }
-    usage?: Usage
-    stream?: StreamEntry[]
-    message?: { source?: Route }
-  }
-}
-interface Item {
-  seq: number
-  end: number
-  request: TelemetryRequestInput
+  data: Route &
+    ExecutionData & {
+      turn?: number | null
+      compactionId?: string
+      error?: string
+      inherited?: boolean
+      interrupted?: boolean
+      reason?: { kind?: string }
+      usage?: Usage
+      stream?: StreamEntry[]
+      message?: { source?: Route }
+    }
 }
 interface Turn {
   start: number
   seq: number
-  items: Item[]
+  turnNumber: number | null | undefined
+  execution: Execution
+  requests: TelemetryRequestInput[]
+  lastRequestSeq: number
 }
+
+function openTurn(e: Event): Turn {
+  return {
+    start: e.time,
+    seq: e.seq,
+    turnNumber: e.data.turn,
+    execution: new Execution(),
+    requests: [],
+    lastRequestSeq: -1,
+  }
+}
+
+function validTimestamp(time: unknown): time is number {
+  // The API accepts four-digit ISO years. Epoch milliseconds are not durations.
+  return (
+    typeof time === 'number' && Number.isSafeInteger(time) && time >= 0 && time < 253402300800000
+  )
+}
+
+function streamSpan(stream?: StreamEntry[]) {
+  if (!stream?.length) return
+  const start = stream[0]?.time ?? stream[0]?.time0
+  if (!validTimestamp(start)) return
+  let end = start
+  for (const entry of stream) {
+    const time = entry?.time ?? entry?.time0
+    if (!validTimestamp(time) || time < end) return
+    end = time
+    if (entry.time === undefined) {
+      if (!Array.isArray(entry.dt)) return
+      for (const delta of entry.dt) {
+        if (!isTelemetryTiming(delta)) return
+        end += delta
+      }
+    }
+    if (!validTimestamp(end) || !isTelemetryTiming(end - start)) return
+  }
+  return { start, end }
+}
+
+function requestTiming(e: Event, activity: TurnActivity, compactStart?: number) {
+  const compact = e.type === 'compaction/summary'
+  const span = compact ? { start: compactStart, end: e.time } : streamSpan(e.data.stream)
+  const durationMs = elapsedMs(span?.start, span?.end)
+  const start = span?.start ?? e.time
+  if (durationMs) {
+    activity.work(start, span?.end)
+  } else {
+    // A lone opening chunk is not a measured latency. Only estimate the local
+    // tail up to this same attempt's settlement, never from a turn or prior step.
+    const first = e.data.stream?.[0]
+    if (
+      !compact &&
+      span &&
+      e.data.stream?.length === 1 &&
+      first?.chunk?.type === 'block-start' &&
+      estimateGapMs(start, e.time)
+    ) {
+      activity.work(start, e.time, 'main', true)
+    }
+    activity.markIncomplete()
+  }
+  return { startedAt: iso(start), durationMs }
+}
+
 const identifier = (s: unknown, max: number) =>
   typeof s === 'string' && s.length <= max && /^[\w.:+/@-]+$/.test(s) ? s : undefined
 
@@ -91,11 +165,11 @@ function request(
   e: Event,
   route: Route,
   subagent: boolean,
-  compactStart?: number
-): Item | undefined {
+  timing: ReturnType<typeof requestTiming>
+): TelemetryRequestInput | undefined {
   const x = e.data
   const sample = x.usage ?? x.stream?.findLast((s) => s.chunk?.type === 'usage')?.chunk?.usage
-  if (!sample) return
+  if (sample == null) return
   const {
     inputTokens,
     outputTokens,
@@ -107,9 +181,12 @@ function request(
   const usage = { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }
   const total = Object.values(usage).reduce((a, b) => a + b, 0)
   if (
+    !Number.isSafeInteger(total) ||
     !Object.values(usage).every((n) => Number.isSafeInteger(n) && n >= 0) ||
     (reasoningTokens !== undefined &&
-      (!Number.isSafeInteger(reasoningTokens) || reasoningTokens < 0 || reasoningTokens > outputTokens)) ||
+      (!Number.isSafeInteger(reasoningTokens) ||
+        reasoningTokens < 0 ||
+        reasoningTokens > outputTokens)) ||
     (totalTokens != null && total !== totalTokens)
   )
     throw Error('Invalid token usage')
@@ -119,26 +196,14 @@ function request(
   const model = identifier(source?.model ?? route.model, 128)
   const provider = identifier(source?.provider ?? route.provider, 64)
   if (!model) throw Error('Missing model')
-  const first = x.stream?.[0]
-  const last = x.stream?.at(-1)
-  const streamEnd = last?.time ??
-    (last?.time0 != null && last.dt ? last.dt.reduce((t, delta) => t + delta, last.time0) : undefined)
-  const end = streamEnd ?? e.time
-  const start = compact ? (compactStart ?? end)
-    : streamEnd == null ? end : (first?.time ?? first?.time0 ?? end)
   const status = requestStatus(e)
   return {
-    seq: e.seq,
-    end,
-    request: {
-      model,
-      ...(provider ? { provider } : {}),
-      type: compact ? 'compact' : subagent ? 'subagent' : 'main',
-      startedAt: iso(start),
-      durationMs: Math.max(0, end - start),
-      usage: reasoningTokens === undefined ? usage : { ...usage, reasoningTokens },
-      ...(status ? { status } : {}),
-    },
+    model,
+    ...(provider ? { provider } : {}),
+    type: compact ? 'compact' : subagent ? 'subagent' : 'main',
+    ...timing,
+    usage: reasoningTokens === undefined ? usage : { ...usage, reasoningTokens },
+    ...(status ? { status } : {}),
   }
 }
 
@@ -155,51 +220,111 @@ export async function parseSession(file: string, filter?: string) {
   const sessionId = 'dsh-' + hash(header.id)
   if (filter && filter !== sessionId && filter !== header.id) return
   const subagent = header.origin === 'subagent' || header.delegationDepth > 0
-  const turns: (Turn & { end: number; status: NonNullable<TelemetryTurnIngestInput['status']> })[] =
-    []
+  const parts: { seq: number; turn: TelemetryTurnIngestInput }[] = []
   let current: Turn | undefined
+  let compact: { start: number; id: string | undefined; standalone?: Turn } | undefined
   let route: Route = {}
-  let compactStart: number | undefined
   let cut = -1
+  let previousSeq: number | undefined
+
+  function close(t: Turn, end: number, status: TelemetryTurnStatus) {
+    if (!t.requests.length) return
+    const start = t.seq > cut ? t.start : Date.parse(t.requests[0]!.startedAt!)
+    parts.push({
+      // Retain the last billable event as the watermark, only after settlement.
+      seq: t.lastRequestSeq,
+      turn: {
+        sessionId,
+        // The old first part owns this key, even when the turn exceeded 500 requests.
+        turnId: `${sessionId}-${t.seq}-0`,
+        harness: id,
+        startedAt: iso(start),
+        endedAt: iso(end),
+        ...t.execution.duration(start, end),
+        status,
+        requests: t.requests,
+      },
+    })
+  }
+
   for (const line of rows) {
     const e: Event = JSON.parse(line)
-    if (!Number.isSafeInteger(e.seq) || !Number.isSafeInteger(e.time)) throw Error('Invalid event')
+    if (
+      typeof e.type !== 'string' ||
+      !e.type ||
+      !e.data ||
+      typeof e.data !== 'object' ||
+      Array.isArray(e.data) ||
+      !Number.isSafeInteger(e.seq) ||
+      e.seq < 0 ||
+      !validTimestamp(e.time) ||
+      (previousSeq !== undefined && e.seq !== previousSeq + 1)
+    )
+      throw Error('Invalid event')
+    previousSeq = e.seq
+    if (
+      current &&
+      e.data.turn != null &&
+      current.turnNumber != null &&
+      e.data.turn !== current.turnNumber &&
+      /^(turn|step|assistant|tool|compaction|llm)\//.test(e.type)
+    ) {
+      throw Error('Mismatched turn')
+    }
     switch (e.type) {
       case 'session/end-seed':
         // Untagged boundaries are also written on ordinary session resume.
-        if (e.data.inherited === true) cut = e.seq
+        if (e.data.inherited === true) {
+          cut = e.seq
+          parts.length = 0
+          if (current)
+            current = { ...openTurn(e), seq: current.seq, turnNumber: current.turnNumber }
+        }
+        compact = undefined
         break
       case 'request/context':
       case 'model/selection':
         route = e.data
         break
       case 'turn/start':
-        if (current) throw Error('Overlapping turns')
-        current = { start: e.time, seq: e.seq, items: [] }
-        compactStart = undefined
+        if (current || compact) throw Error('Overlapping turns')
+        current = openTurn(e)
         break
       case 'compaction/start':
-        compactStart = e.time
+        if (compact) throw Error('Overlapping compactions')
+        compact = { start: e.time, id: e.data.compactionId }
         break
       case 'compaction/end':
-        compactStart = undefined
+        if (compact) {
+          if (compact.id !== e.data.compactionId) throw Error('Mismatched compaction')
+          const owner = current ?? compact.standalone
+          owner?.execution.activity.work(compact.start, e.time)
+          if (compact.standalone)
+            close(compact.standalone, e.time, e.data.error ? 'error' : 'completed')
+        }
+        compact = undefined
         break
       case 'compaction/summary':
       case 'assistant/message':
       case 'assistant/attempt': {
-        const item = request(e, route, subagent, compactStart)
-        if (!item) break
-        item.request.requestId = 'dsh-' + hash(JSON.stringify([header.id, e.seq]))
-        if (current) current.items.push(item)
-        else if (e.type === 'compaction/summary')
-          turns.push({
-            start: compactStart ?? e.time,
-            seq: e.seq,
-            items: [item],
-            end: e.time,
-            status: 'completed',
-          })
-        else throw Error('Missing turn start')
+        if (e.type === 'compaction/summary') {
+          if (compact && compact.id !== e.data.compactionId) throw Error('Mismatched compaction')
+          if (!current) {
+            // The summary sequence is the legacy standalone turn identity.
+            compact ??= { start: e.time, id: e.data.compactionId }
+            compact.standalone ??= { ...openTurn(e), start: compact.start }
+          }
+        }
+        const owner = current ?? (e.type === 'compaction/summary' ? compact?.standalone : undefined)
+        if (!owner) throw Error('Missing turn start')
+        // Failed attempts can carry stream evidence even without billable usage.
+        const timing = requestTiming(e, owner.execution.activity, compact?.start)
+        const item = request(e, route, subagent, timing)
+        if (item) {
+          item.requestId = 'dsh-' + hash(JSON.stringify([header.id, e.seq]))
+          owner.requests.push(item)
+          owner.lastRequestSeq = e.seq
+        }
         break
       }
       case 'turn/end': {
@@ -210,35 +335,16 @@ export async function parseSession(file: string, filter?: string) {
             : ['interrupted', 'aborted', 'forked', 'cancelled'].includes(reason)
               ? 'cancelled'
               : 'completed'
-        if (current) turns.push({ ...current, end: e.time, status })
+        if (!current) throw Error('Missing turn start')
+        close(current, e.time, status)
         current = undefined
+        compact = undefined
         break
       }
+      default:
+        current?.execution.observe(e.type, e.time, e.data, current.start, header.id)
     }
   }
   if (header.isSeeded && cut < 0) throw Error('Missing inherited boundary')
-  const parts: { seq: number; turn: TelemetryTurnIngestInput }[] = []
-  // Only closed turns can be checkpointed. The API accepts 500 requests per turn.
-  for (const t of turns) {
-    const items = t.items.filter((item) => item.seq > cut)
-    for (let n = 0; n < items.length; n += 500) {
-      const part = items.slice(n, n + 500)
-      const start = n === 0 && t.seq > cut ? t.start : Date.parse(part[0]!.request.startedAt!)
-      const end = n + 500 >= items.length ? t.end : part.at(-1)!.end
-      parts.push({
-        seq: part.at(-1)!.seq,
-        turn: {
-          sessionId,
-          turnId: sessionId + '-' + t.seq + '-' + n / 500,
-          harness: id,
-          startedAt: iso(start),
-          endedAt: iso(end),
-          durationMs: Math.max(0, end - start),
-          status: t.status,
-          requests: part.map((item) => item.request),
-        },
-      })
-    }
-  }
   return { sessionId, parts }
 }

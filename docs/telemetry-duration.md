@@ -35,7 +35,7 @@ Request 的 `durationMs` 是该请求的延迟，`ttftMs` 是首个 Token 的延
 1. 统计推理、首字等待、流式传输、工具和 MCP 执行、构建和测试、仍在运行的子代理，以及有调度记录的自动重试退避。带起止证据的区间不按静默时长截断。40 分钟没有输出的构建、6 分钟的网络等待都完整计入。
 2. 通过调用 ID 区分分支。等待人工审批、授权、输入或显式暂停时，只暂停对应分支。明确的全局暂停或休眠停止所有分支。先扣除各分支暂停区间，再对有效区间取并集。三个并发 10 秒的工具合计 10 秒。A 等待审批时，B 的执行仍计入。缺少恢复事件时，暂停持续到该 Turn 结束。时钟倒退不视为恢复。
 3. 仅在缺少请求起点或终点且同一轮有相邻观测时，允许 `estimateGapMs` 采用不超过 30 秒的完整间隔。更长的未知间隔取 0，不取前 30 秒。其余无证据的空白不计时。估算不跨任何显式等待。负值、不可解析时间、超出物理范围的区间不计入，保留其他有效片段。
-4. 只在宿主保证排除人工等待且其总时长与观测一致时才允许 `native`。目前五种适配器均无此保证。Codex 的 `duration_ms`、Claude Code 的 `turn_duration.durationMs` 不能单独证明工作时间。不得从用户输入、工具输出正文或无日志推断审批、睡眠或恢复。
+4. 只在宿主保证排除人工等待且其总时长与观测一致时才允许 `native`。目前六种适配器均无此保证。Codex 的 `duration_ms`、Claude Code 的 `turn_duration.durationMs` 不能单独证明工作时间。不得从用户输入、工具输出正文或无日志推断审批、睡眠或恢复。
 
 | Turn 的 `durationSource` | 含义 | 查询传入 `maxTurnDurationMs` 时 |
 | --- | --- | --- |
@@ -54,6 +54,9 @@ Request 的 `durationMs` 是该请求的延迟，`ttftMs` 是首个 Token 的延
 | Antigravity | 按 `USER_INPUT` 分段。校验 SQLite `steps.metadata` 与 Token 数，使用创建、首字、完成时间。对齐 `PLANNER_RESPONSE.tool_calls` 与后续 `GENERIC` 步骤，分开推理和工具时间。`ask_question` 等待至后续规划恢复。 | JSONL 通常只有创建时间，工具按步骤顺序对应，缺少独立授权时间。仅最新分段允许用近邻 Stop 时钟估算。继续执行或尚未空闲时延后结算。 |
 | Pi | `message.role=user` 分段。使用助手的请求 `durationMs` 或消息时间至写入时间。按 `toolCall.id` 和 `toolResult.toolCallId` 配对，优先使用结果的独立 `durationMs`。 | 扩展可自定义交互工具。识别 `ask_user`、`ask_question`、`request_user_input`、`request_permission`，普通工具内部未记录的审批无法拆分。 |
 | OpenCode | 按用户消息分段。读取 v1 `message` 和 v2 `session_message` 的 `time.created/streamed/completed`，以及 v1 `part` 或内嵌工具的 `callID`、`state.time.start/end`。助手耗时截止到首次工具派发。`question` 只暂停自身分支。 | `idle` 标记自然结束，不补齐工作时间。只有消息而缺少工具记录时，无法识别消息内部的隐式权限等待。 |
+| DeepSeek Harness（`deepseek-harness`） | 仅历史同步。v4 按 `turn/start` 和 `turn/end` 分段。对 `assistant/message`、`assistant/attempt` 的 `stream` 读取 `time` 或 `time0` 加累计 `dt`。按 `retryId` 配对 `llm/retry` 和 `llm/retry-started`，退避时长以调度延迟为上限。按 `callId` 和 `message.toolCallId` 配对 `tool/call` 和 `tool/result`，按审批 ID 关联 `approval/asked` 和 `approval/decided`。同轮本会话的 `job/settled` 使用 `startedAt` 和 `finishedAt`。`compaction/start` 到 `compaction/summary` 计入请求，至 `compaction/end` 计入轮次。 | `ask_user_question` 和 `exit_plan_mode` 视为等待用户。审批缺少调用 ID 时保守暂停所有分支。工具内未记录的等待无法拆分。`step/start` 不代表请求发出时间，不上报 TTFT。只有开头 `block-start` 时，至本次结算的短间隔仅可用于估算 Turn。 |
+
+DeepSeek 每个逻辑轮次只上报一条记录，超过 500 个请求也不拆分。保留旧首段的 `-0` 后缀及基于会话和事件序号的请求 ID。同一设备重放已完整入库的旧轮次时，首段键命中后整轮跳过，已有分段保持原状。若旧分段仅部分入库，重放无法自动补齐或去重，详见 [DeepSeek 同步说明](../packages/harness-deepseek/README.md)。
 
 ### 2.4 摄取边界与兼容性
 
