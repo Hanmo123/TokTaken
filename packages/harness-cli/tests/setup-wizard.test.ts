@@ -745,7 +745,7 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
       assert.equal(exitCode, 0)
       assert.match(stdout, /TokTaken CLI/)
       assert.match(stdout, /运行状态/)
-      assert.match(stdout, /已启用0个 \/ 共5个 Harness/)
+      assert.match(stdout, /已启用0个 \/ 共6个 Harness/)
       assert.match(stdout, /WebSocket/)
       assert.match(stdout, /无积压数据/)
       assert.match(stdout, /本地 WebSocket 进程/)

@@ -320,7 +320,7 @@ test('selective sync cannot claim delivery to every enabled upstream', async (t)
   assert.equal(f.seen.size, 2)
 })
 
-test('all six adapters isolate partial progress, skip verified inputs and recover rolled-back cursors', async (t) => {
+test('all seven adapters isolate partial progress, skip verified inputs and recover rolled-back cursors', async (t) => {
   const f = await setup(t)
   const registry = createDefaultHarnessRegistry({ homeDir: f.homeDir })
   const ts = Date.parse(recent)
@@ -424,6 +424,35 @@ test('all six adapters isolate partial progress, skip verified inputs and recove
       ],
     ],
     [
+      'openclaw',
+      [
+        'agents/main/sessions/openclaw-session.jsonl',
+        [
+          { type: 'session', id: sid, timestamp: recent },
+          {
+            type: 'message',
+            id: 'u',
+            timestamp: recent,
+            message: { role: 'user', content: 'hi', timestamp: ts },
+          },
+          {
+            type: 'message',
+            id: 'a',
+            parentId: 'u',
+            timestamp: recent,
+            message: {
+              role: 'assistant',
+              provider: 'openai',
+              model: 'gpt-5',
+              timestamp: ts + 10,
+              stopReason: 'end_turn',
+              usage: { input: 10, output: 1 },
+            },
+          },
+        ],
+      ],
+    ],
+    [
       'deepseek-harness',
       [
         'session.v4.jsonl.zstd',
@@ -514,6 +543,12 @@ test('all six adapters isolate partial progress, skip verified inputs and recove
           return { ...event, seq: i + 4, time: ts + 100 + i }
         case 'pi':
           return { ...event, id: 'extra-' + i }
+        case 'openclaw':
+          return {
+            ...event,
+            id: 'extra-' + i,
+            ...(event.parentId ? { parentId: 'extra-' + (i - 1) } : { parentId: 'a' }),
+          }
         case 'antigravity-cli':
           return { ...event, step_index: i + 2 }
         case 'codex':

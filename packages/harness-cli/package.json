@@ -41,6 +41,7 @@
     "@toktaken/harness-codex": "workspace:*",
     "@toktaken/harness-core": "workspace:*",
     "@toktaken/harness-deepseek": "workspace:*",
+    "@toktaken/harness-openclaw": "workspace:*",
     "@toktaken/harness-opencode": "workspace:*",
     "@toktaken/harness-pi": "workspace:*",
     "@toktaken/shared": "workspace:*"

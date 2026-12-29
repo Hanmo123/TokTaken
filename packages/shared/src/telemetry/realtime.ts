@@ -39,7 +39,7 @@ export interface TelemetryRealtimeRequestItem {
  * channel (`/api/v1/ws/ingest`) and HTTP fallback (`POST /api/v1/ingest/realtime`).
  */
 export interface TelemetryRealtimeIngestInput {
-  /** Optional harness identifier (e.g. "claude-code", "antigravity-cli", "opencode", "pi") */
+  /** Optional harness identifier (e.g. "claude-code", "antigravity-cli", "opencode", "openclaw", "pi") */
   harness?: string
   /** Optional project key used for per-project real-time rankings */
   projectKey?: string

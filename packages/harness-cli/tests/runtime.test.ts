@@ -38,7 +38,7 @@ it('installs all five adapters outside npx, survives eviction, and diagnoses mis
     })
   assert.equal(await run('install', 'all'), 0)
   await rm(path.join(dir, '_npx'), { recursive: true })
-  assert.equal(registry.listPlugins().length, 5)
+  assert.equal(registry.listPlugins().length, 6)
   assert.equal((await registry.require('dsh').getStatus()).installed, false)
   for (const adapter of registry.listPlugins()) {
     assert.equal((await adapter.getStatus()).hookRuntime, 'managed', adapter.id)
