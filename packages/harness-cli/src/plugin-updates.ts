@@ -121,7 +121,7 @@ export async function collectHarnessStatuses(
 ): Promise<HarnessStatusInfo[]> {
   const expectedPluginVersion = options.expectedPluginVersion ?? CLI_VERSION
   return Promise.all(
-    registry.list().map((adapter) =>
+    registry.listPlugins().map((adapter) =>
       adapter.getStatus({
         expectedPluginVersion,
         ...(options.targetDir ? { targetDir: options.targetDir } : {}),

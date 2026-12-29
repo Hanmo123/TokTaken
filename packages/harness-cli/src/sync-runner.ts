@@ -168,6 +168,11 @@ export async function runHistoricalSync(
         { cursorStore, logger }
       )
       progress.clear()
+      if (collected.skippedReason) {
+        if (syncAdapters.length === 1) throw new Error(collected.skippedReason)
+        writeOut(ui.statusLine('warn', `Skipped ${adapter.id}: ${collected.skippedReason}`) + '\n')
+        continue
+      }
 
       const requestsFound = collected.turns.reduce((sum, turn) => sum + turn.requests.length, 0)
       adapterStats.push({

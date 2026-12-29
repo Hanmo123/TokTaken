@@ -20,7 +20,8 @@ export function resolveRelaySocketPath(
   stateDir: string,
   platform: NodeJS.Platform = process.platform
 ): string {
-  const normalizedStateDir = path.resolve(stateDir)
+  const paths = platform === 'win32' ? path.win32 : path.posix
+  const normalizedStateDir = paths.resolve(stateDir)
   const hash = crypto
     .createHash('sha256')
     .update(normalizedStateDir)
@@ -31,9 +32,10 @@ export function resolveRelaySocketPath(
     return `\\\\.\\pipe\\toktaken-relay-${hash}`
   }
 
-  const candidatePath = path.join(normalizedStateDir, 'relay.sock')
+  const candidatePath = paths.join(normalizedStateDir, 'relay.sock')
   if (Buffer.byteLength(candidatePath, 'utf8') > 90) {
-    const tmpCandidate = path.join(os.tmpdir(), `tt-relay-${hash}.sock`)
+    const tmpDir = process.platform === 'win32' ? '/tmp' : os.tmpdir()
+    const tmpCandidate = paths.join(tmpDir, `tt-relay-${hash}.sock`)
     if (Buffer.byteLength(tmpCandidate, 'utf8') > 100) {
       return `/tmp/tt-relay-${hash}.sock`
     }

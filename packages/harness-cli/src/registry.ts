@@ -2,6 +2,7 @@ import { createAntigravityCliAdapter } from '@toktaken/harness-antigravity'
 import { createClaudeCodeAdapter } from '@toktaken/harness-claude-code'
 import { createCodexAdapter } from '@toktaken/harness-codex'
 import { HarnessRegistry } from '@toktaken/harness-core'
+import { createDeepSeekAdapter } from '@toktaken/harness-deepseek'
 import { createOpenCodeAdapter } from '@toktaken/harness-opencode'
 import { createPiAdapter } from '@toktaken/harness-pi'
 
@@ -16,5 +17,6 @@ export function createDefaultHarnessRegistry(options: { homeDir?: string } = {})
   registry.register(createCodexAdapter(options))
   registry.register(createPiAdapter(options))
   registry.register(createOpenCodeAdapter(options))
+  registry.register(createDeepSeekAdapter(options))
   return registry
 }
