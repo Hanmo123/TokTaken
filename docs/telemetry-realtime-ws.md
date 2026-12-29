@@ -55,6 +55,8 @@
 1. **上报通道 `wss://<host>/api/v1/ws/ingest`**：
    - `Upgrade` 握手通过 `Authorization: Bearer <deviceKey>`（或 `X-TokTaken-Device-Key`）完成一次性鉴权。
    - 同时承载 `{ type: 'realtime', payload }` 实时脉冲帧与 `{ type: 'turns', seq, turns }` 完结 Turn 落库帧（返回 `turns_ack` / `turns_error`）。
+   - HTTP 与 WebSocket 共用持久化确认规则。单条回执的 `sessionId`、`turnId` 必须与请求一致，`duplicate` 必须是布尔值。批量回执（包括仅含一条的 `turns_ack`）还须按原顺序逐条匹配，`results.length` 和 `totalTurns` 均等于发送条数，`acceptedTurns`、`duplicateTurns` 分别等于 `duplicate` 为假、为真的条数。
+   - 客户端先校验整批，再更新该上游的投递状态。无效回执按 `E_INVALID_ACK` 暂缓重试，保留整批待确认记录，不消耗单条死信重试次数。历史同步仅在会话内全部 Turn 获得所有启用上游的有效确认后提交游标。
    - 同时提供无状态 `POST /api/v1/ingest/realtime`（`204 No Content`）与 `POST /api/v1/ingest/turns/batch`，当客户端所处网络代理拦截 WebSocket Upgrade 时自动无缝回退 HTTP。
 2. **看板推送通道 `wss://<host>/api/v1/ws/realtime`**：
    - `Upgrade` 握手复用浏览器 `web` Session Cookie 鉴权。

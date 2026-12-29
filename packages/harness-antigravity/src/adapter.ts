@@ -669,7 +669,9 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
     return {
       turns: allTurns,
       scannedSessions,
-      cursorUpdates,
+      ...(options.since
+        ? { cursorUpdates: [], partialCursorUpdates: cursorUpdates }
+        : { cursorUpdates }),
     }
   }
 

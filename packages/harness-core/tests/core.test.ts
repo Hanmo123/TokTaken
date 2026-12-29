@@ -572,7 +572,7 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
     }
   })
 
-  it('flushes multi-turn spool chunks via /api/v1/ingest/turns/batch and isolates a single 422 bad turn via per-turn fallback', async () => {
+  it('flushes multi-turn spool chunks via /api/v1/ingest/turns/batch and isolates a single 422 bad turn via bisection', async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-batch-flush-'))
     try {
       const paths = resolveReporterPaths({
@@ -690,8 +690,7 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
       assert.equal(batchSummary.remaining, 0)
       assert.deepEqual(recordedEndpoints, ['http://127.0.0.1:3333/api/v1/ingest/turns/batch'])
 
-      // 2. 422 single-bad-turn isolation: 1 poisoned turn in a batch of 3 falls back to per-turn
-      // so the 2 valid turns succeed and only the 1 poisoned turn is moved to dead-letter.
+      // The rejected batch splits into two turns and one turn. Only split the pair if rejected.
       recordedEndpoints.length = 0
       poisonedTurnId = 'batch:bad:2'
 
@@ -706,12 +705,11 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
       assert.equal(isolatedSummary.dropped, 1)
       assert.equal(isolatedSummary.deferred, 0)
       assert.equal(isolatedSummary.remaining, 0)
-      assert.deepEqual(recordedEndpoints, [
+      assert.deepEqual(recordedEndpoints.slice(0, 2), [
         'http://127.0.0.1:3333/api/v1/ingest/turns/batch',
-        'http://127.0.0.1:3333/api/v1/ingest/turns',
-        'http://127.0.0.1:3333/api/v1/ingest/turns',
-        'http://127.0.0.1:3333/api/v1/ingest/turns',
+        'http://127.0.0.1:3333/api/v1/ingest/turns/batch',
       ])
+      assert.ok([3, 5].includes(recordedEndpoints.length))
     } finally {
       await rm(tmpDir, { recursive: true, force: true })
     }
@@ -807,7 +805,7 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
       },
     })
 
-    await client.ingestTurn(sampleTurn())
+    await client.ingestTurn(sampleTurn({ sessionId: 'sess-ver-1', turnId: 'turn-ver-1' }))
     const versionInfo = await client.fetchCliVersion()
 
     assert.equal(requests.length, 2)

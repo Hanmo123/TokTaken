@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { TelemetryTurnIngestInput } from '@toktaken/shared'
-import { LEGACY_TURN_REQUEST_LIMIT } from './normalizer.js'
+import { LEGACY_TURN_REQUEST_LIMIT, sanitizeTurnPayload } from './normalizer.js'
 import type { SpoolEntry, SpoolTargetDelivery } from './types.js'
 
 export const DEFAULT_MAX_SPOOL_FILES = 50_000
@@ -17,6 +17,8 @@ export interface SpoolStoreOptions {
 }
 
 export interface SpoolEnqueueOptions {
+  /** Normalize before writing, while still matching pre-normalization spool filenames. */
+  sanitize?: boolean
   /** Target upstream names that should receive this turn. */
   targetUpstreams?: readonly string[]
   /** Optional pre-seeded per-upstream delivery states (e.g. partial sync delivery). */
@@ -82,9 +84,14 @@ export class DiskSpoolStore {
     const results: SpoolEntry[] = []
     let wroteNewFiles = false
 
-    for (const [idx, payload] of payloads.entries()) {
+    for (const [idx, raw] of payloads.entries()) {
+      const payload = options.sanitize ? sanitizeTurnPayload(raw) : raw
       const hash = computeTurnHash(payload)
-      const existingFilename = existingByHash.get(hash)
+      // An old entry with a NUL in an ID has a different filename from a
+      // freshly sanitized scan. Reuse the old file and its per-target states.
+      const existingFilename =
+        existingByHash.get(hash) ??
+        (options.sanitize ? existingByHash.get(computeTurnHash(raw)) : undefined)
 
       if (existingFilename) {
         const existing = await this.readEntryFile(existingFilename)
@@ -114,6 +121,7 @@ export class DiskSpoolStore {
             }
           }
           if (changed) await this.updateEntry(existing)
+          existingByHash.set(hash, existingFilename)
           results.push(existing)
           emitBatchProgress(options.onProgress, idx + 1, total)
           continue
@@ -182,6 +190,25 @@ export class DiskSpoolStore {
       }
     }
     return counts
+  }
+
+  // A rate limit applies to the whole upstream, including new files and the next CLI process.
+  // Keep this separate from the *.json turn queue and from payload failure counts.
+  private retryPath(upstream: string): string {
+    const key = crypto.createHash('sha256').update(upstream).digest('hex').slice(0, 16)
+    return path.join(this.spoolDir, '.retry-after-' + key)
+  }
+
+  async isRateLimited(upstream: string): Promise<boolean> {
+    const raw = await readFile(this.retryPath(upstream), 'utf8').catch(() => '')
+    const delay = Number(raw) - Date.now()
+    return delay > 0 && delay <= 3_600_000
+  }
+
+  async deferUpstream(upstream: string, delayMs: number): Promise<void> {
+    const jitter = Math.floor(Math.random() * 250)
+    const delay = Math.min(3_600_000, Math.max(0, delayMs) + jitter)
+    await this.writeAtomicRaw(this.retryPath(upstream), Date.now() + delay)
   }
 
   async updateEntry(entry: SpoolEntry): Promise<SpoolEntry> {

@@ -1308,7 +1308,7 @@ describe('toktaken CLI', () => {
         writeOut: () => {},
       })
 
-      assert.equal(syncResult.exitCode, 0)
+      assert.equal(syncResult.exitCode, 1)
       assert.equal(prodDelivered.length, 12)
       assert.equal(stagingAttemptCalls, 1) // tripped on chunk 1, NOT retried on chunks 2 & 3!
       assert.equal(syncResult.flushSummary?.dropped, 0)

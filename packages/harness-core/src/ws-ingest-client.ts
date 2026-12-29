@@ -13,7 +13,9 @@ import {
 import { WebSocket, type ClientOptions, type RawData } from 'ws'
 import {
   IngestHttpError,
+  retryAfterMs,
   TokTakenIngestClient,
+  validateBatchAck,
   type TokTakenTransportClient,
 } from './client.js'
 import type { ReporterLogger } from './types.js'
@@ -210,6 +212,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         this.authFailedError = connectError
         throw connectError
       }
+      if (connectError instanceof IngestHttpError && connectError.status === 429) throw connectError
       return this.fallbackHttpTurnsBatch(turns)
     }
 
@@ -227,22 +230,12 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         this.authFailedError = connectError
         throw connectError
       }
+      if (connectError instanceof IngestHttpError && connectError.status === 429) throw connectError
       return this.fallbackHttpSingleTurn(payload)
     }
 
     const batch = await this.sendTurnsOverSocket(socket, [payload])
-    const first = batch.results[0]
-    if (first) {
-      return first
-    }
-    return {
-      turnId: payload.turnId,
-      sessionId: payload.sessionId,
-      deviceId: 'ws',
-      acceptedRequests: batch.acceptedRequests,
-      duplicate: batch.duplicateTurns > 0,
-      driver: batch.driver,
-    }
+    return batch.results[0]!
   }
 
   async close(): Promise<void> {
@@ -339,7 +332,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
       return this.fallbackHttpTurnsBatch(turns)
     }
 
-    return new Promise<TelemetryTurnBatchIngestResponse>((resolve, reject) => {
+    const ack = await new Promise<TelemetryTurnBatchIngestResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingTurns.delete(seq)
         reject(
@@ -373,6 +366,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         }
       })
     })
+    return validateBatchAck(turns, ack)
   }
 
   private ensureConnected(): Promise<WebSocket> {
@@ -455,7 +449,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
 
       const onUnexpectedResponse = (
         req: { destroy?: () => void },
-        res: { statusCode?: number; resume?: () => void }
+        res: { statusCode?: number; headers?: { 'retry-after'?: string }; resume?: () => void }
       ) => {
         if (settled) return
         settled = true
@@ -465,6 +459,18 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         req?.destroy?.()
 
         const status = res.statusCode ?? 0
+
+        if (status === 429) {
+          reject(
+            new IngestHttpError({
+              message: 'WebSocket ingest upgrade rate limited',
+              status,
+              retryable: true,
+              retryAfterMs: retryAfterMs(res.headers?.['retry-after'] ?? null),
+            })
+          )
+          return
+        }
 
         if (status === 401 || status === 403) {
           const authErr = new IngestHttpError({
@@ -640,12 +646,22 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
 
     if (parsed.type === 'turns_error') {
       const authFailure = Boolean(parsed.authFailure)
-      const status = authFailure ? 401 : parsed.retryable ? 503 : 422
+      const validation =
+        parsed.code === 'E_VALIDATION_ERROR' ||
+        parsed.code === 'E_INVALID_TELEMETRY_PAYLOAD' ||
+        parsed.code === 'E_VALIDATION_FAILURE'
+      // Unknown gateway errors are transient. Only explicit payload failures
+      // qualify for per-turn isolation and dead-lettering.
+      let status = 503
+      if (authFailure) status = 401
+      else if (parsed.code === 'E_TELEMETRY_INGEST_FAILED') status = 500
+      else if (parsed.code === 'E_RATE_LIMIT_EXCEEDED') status = 429
+      else if (validation && parsed.retryable === false) status = 422
       const err = new IngestHttpError({
         message: parsed.message,
         status,
         code: parsed.code,
-        retryable: authFailure ? true : parsed.retryable,
+        retryable: status !== 422,
         authFailure,
       })
       if (authFailure) {
@@ -670,7 +686,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         parsed.code === 'E_INVALID_TELEMETRY_PAYLOAD'
       const err = new IngestHttpError({
         message: parsed.message,
-        status: isAuthCode ? 401 : isValidationCode ? 422 : 500,
+        status: isAuthCode ? 401 : isValidationCode ? 422 : 503,
         code: parsed.code,
         retryable: !isValidationCode,
         authFailure: isAuthCode,

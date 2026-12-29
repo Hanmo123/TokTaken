@@ -61,6 +61,8 @@ export function createDeepSeekAdapter(options: { homeDir?: string } = {}): Harne
         logger.warn(skippedReason)
         return { ...result, scannedSessions: 0, skippedReason }
       }
+      if (opts.since) result.partialCursorUpdates = []
+      const updates = result.partialCursorUpdates ?? result.cursorUpdates
       const seen = new Set<string>()
       for (const [index, file] of files.entries()) {
         try {
@@ -82,9 +84,8 @@ export function createDeepSeekAdapter(options: { homeDir?: string } = {}): Harne
             result.turns.push(turn)
             last = seq
           }
-          // A date-filtered scan may omit earlier turns, so it cannot establish a watermark.
-          if (last >= 0 && !opts.since)
-            result.cursorUpdates.push({
+          if (last >= 0)
+            updates.push({
               sessionId,
               lastStepIndex: last,
               updatedAt: new Date().toISOString(),

@@ -351,7 +351,9 @@ export class PiHarnessAdapter implements HarnessAdapter {
     return {
       turns,
       scannedSessions,
-      cursorUpdates,
+      ...(options.since
+        ? { cursorUpdates: [], partialCursorUpdates: cursorUpdates }
+        : { cursorUpdates }),
     }
   }
 

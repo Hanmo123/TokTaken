@@ -474,7 +474,13 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
       scannedSessions,
       turns: filtered.length,
     })
-    return { turns: filtered, scannedSessions, cursorUpdates }
+    return {
+      turns: filtered,
+      scannedSessions,
+      ...(options.since
+        ? { cursorUpdates: [], partialCursorUpdates: cursorUpdates }
+        : { cursorUpdates }),
+    }
   }
 
   private processLines(lines: readonly TranscriptLine[], options: ProcessOptions): ProcessResult {

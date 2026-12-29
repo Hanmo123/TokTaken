@@ -368,7 +368,9 @@ export class OpenCodeHarnessAdapter implements HarnessAdapter {
     return {
       turns,
       scannedSessions,
-      cursorUpdates,
+      ...(options.since
+        ? { cursorUpdates: [], partialCursorUpdates: cursorUpdates }
+        : { cursorUpdates }),
     }
   }
 

@@ -226,16 +226,26 @@ function readGitOriginRepoSlug(gitRoot: string): string | null {
   }
 }
 
+function description(value: string | undefined, maxLength: number): string {
+  return truncateString(value?.replaceAll('\0', '').trim() ?? '', maxLength)
+}
+
+export function sanitizedTurnIdentity(input: TelemetryTurnIngestInput) {
+  const sessionId = boundIdentifier(input.sessionId || 'unknown-session', 128)
+  const turnId = boundIdentifier(input.turnId || `${sessionId}:turn`, 128)
+  const harness = description(input.harness, 64) || 'unknown'
+  return { sessionId, turnId, harness }
+}
+
 /**
  * Ensures a turn payload strictly obeys TokTaken's `ingestTurnValidator` and
  * `TelemetryIngestService` invariants (non-negative integers, reasoningTokens <= outputTokens,
  * valid ISO-8601 timestamps, field length bounds, deduplicated requestIds).
  */
 export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryTurnIngestInput {
-  const sessionId = boundIdentifier(input.sessionId.trim() || 'unknown-session', 128)
-  const turnId = boundIdentifier(input.turnId.trim() || `${sessionId}:turn`, 128)
-  const harness = truncateString(input.harness.trim() || 'unknown', 64)
-
+  const { sessionId, turnId, harness } = sanitizedTurnIdentity(input)
+  const harnessVersion = description(input.harnessVersion, 64)
+  const projectKey = description(input.projectKey, 128)
   const endedAt = toValidIsoTimestamp(input.endedAt) ?? new Date().toISOString()
   const startedAt = input.startedAt ? toValidIsoTimestamp(input.startedAt) : undefined
   const durationMs = normalizedTiming(input.durationMs) ?? 0
@@ -248,8 +258,8 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
       rawReq.sequence !== undefined && rawReq.sequence <= 2_147_483_647
         ? toNonNegativeInt(rawReq.sequence)
         : index
-    const baseRequestId = rawReq.requestId?.trim()
-      ? boundIdentifier(rawReq.requestId.trim(), 128)
+    const baseRequestId = rawReq.requestId
+      ? boundIdentifier(rawReq.requestId, 128)
       : boundIdentifier(`${turnId}:${sequence}`, 128)
     let requestId = baseRequestId
     let dedupAttempt = 0
@@ -286,11 +296,15 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
     const reqStartedAt = rawReq.startedAt ? toValidIsoTimestamp(rawReq.startedAt) : undefined
     const ttftMs = rawReq.ttftMs === undefined ? undefined : normalizedTiming(rawReq.ttftMs)
 
+    const provider = description(rawReq.provider, 64)
+    const subagentRole = description(rawReq.subagentRole, 64)
+    const reasoningEffort = description(rawReq.reasoningEffort, 32).toLowerCase()
+    const errorCode = description(rawReq.errorCode, 64)
     const reqTags = sanitizeTags(rawReq.tags)
     const normalizedReq: TelemetryRequestInput = {
       requestId,
       sequence,
-      model: truncateString(rawReq.model.trim() || 'unknown', 128),
+      model: description(rawReq.model, 128) || 'unknown',
       type: rawReq.type,
       durationMs: normalizedTiming(rawReq.durationMs) ?? 0,
       usage: {
@@ -301,17 +315,11 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
         ...(cacheWriteTiers && cacheWriteTiers.length > 0 ? { cacheWriteTiers } : {}),
         ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
       },
-      ...(rawReq.provider?.trim() ? { provider: truncateString(rawReq.provider.trim(), 64) } : {}),
-      ...(rawReq.subagentRole?.trim()
-        ? { subagentRole: truncateString(rawReq.subagentRole.trim(), 64) }
-        : {}),
-      ...(rawReq.reasoningEffort?.trim()
-        ? { reasoningEffort: truncateString(rawReq.reasoningEffort.trim().toLowerCase(), 32) }
-        : {}),
+      ...(provider ? { provider } : {}),
+      ...(subagentRole ? { subagentRole } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(rawReq.status ? { status: rawReq.status } : {}),
-      ...(rawReq.errorCode?.trim()
-        ? { errorCode: truncateString(rawReq.errorCode.trim(), 64) }
-        : {}),
+      ...(errorCode ? { errorCode } : {}),
       ...(rawReq.httpStatus !== undefined &&
       Number.isInteger(rawReq.httpStatus) &&
       rawReq.httpStatus >= 100 &&
@@ -339,15 +347,9 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
       ? { durationSource: durationMs ? input.durationSource : 'unknown' }
       : {}),
     requests,
-    ...(input.parentTurnId?.trim()
-      ? { parentTurnId: boundIdentifier(input.parentTurnId.trim(), 128) }
-      : {}),
-    ...(input.harnessVersion?.trim()
-      ? { harnessVersion: truncateString(input.harnessVersion.trim(), 64) }
-      : {}),
-    ...(input.projectKey?.trim()
-      ? { projectKey: truncateString(input.projectKey.trim(), 128) }
-      : {}),
+    ...(input.parentTurnId ? { parentTurnId: boundIdentifier(input.parentTurnId, 128) } : {}),
+    ...(harnessVersion ? { harnessVersion } : {}),
+    ...(projectKey ? { projectKey } : {}),
     ...(input.status ? { status: input.status } : {}),
     ...(startedAt ? { startedAt } : {}),
     ...(turnTags ? { tags: turnTags } : {}),
@@ -379,9 +381,9 @@ function sanitizeTags(tags?: Record<string, string>): Record<string, string> | u
   if (!tags) return undefined
   const cleaned: Record<string, string> = {}
   for (const [key, value] of Object.entries(tags)) {
-    const trimmedKey = key.trim()
+    const trimmedKey = description(key, 64)
     if (!trimmedKey || typeof value !== 'string') continue
-    cleaned[truncateString(trimmedKey, 64)] = truncateString(value, 256)
+    cleaned[trimmedKey] = truncateString(value.replaceAll('\0', ''), 256)
   }
   return Object.keys(cleaned).length > 0 ? cleaned : undefined
 }
@@ -412,12 +414,25 @@ const STANDALONE_HASH_DIGEST_LENGTH = 32
  * Bounds an identifier to `maxLength` characters without losing uniqueness or
  * leaking raw base64/JWT token fragments from overlong provider cursors.
  *
- * - Values within `maxLength` are returned verbatim (100% compatible with existing IDs).
+ * - NUL-free values within `maxLength` are returned verbatim (100% compatible with existing IDs).
  * - Overlong colon-delimited IDs with a short leading scope (e.g. `<sessionId>:<longToken>`)
  *   preserve the leading scope and hash the full value: `<scope>:h:<24-hex sha256>`.
  * - Other overlong values collapse to a deterministic hash: `h:<32-hex sha256>`.
  */
 export function boundIdentifier(value: string, maxLength: number): string {
+  // Hash the original bytes, including every NUL position. Never alias "a\0b" to "ab".
+  if (value.includes('\0')) {
+    const digest = createHash('sha256')
+      .update(value)
+      .digest('hex')
+      .slice(0, STANDALONE_HASH_DIGEST_LENGTH)
+    if (maxLength <= digest.length + 3) return digest.slice(0, Math.max(0, maxLength))
+    const prefix = value
+      .replaceAll('\0', '')
+      .trim()
+      .slice(0, maxLength - digest.length - 3)
+    return prefix + ':h:' + digest
+  }
   if (value.length <= maxLength) {
     return value
   }

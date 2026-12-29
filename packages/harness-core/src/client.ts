@@ -43,6 +43,7 @@ export class IngestHttpError extends Error {
   readonly code: string
   readonly retryable: boolean
   readonly authFailure: boolean
+  readonly retryAfterMs: number | undefined
 
   constructor(options: {
     message: string
@@ -50,6 +51,7 @@ export class IngestHttpError extends Error {
     code?: string
     retryable: boolean
     authFailure?: boolean
+    retryAfterMs?: number
   }) {
     super(options.message)
     this.name = 'IngestHttpError'
@@ -57,7 +59,59 @@ export class IngestHttpError extends Error {
     this.code = options.code ?? `HTTP_${options.status}`
     this.retryable = options.retryable
     this.authFailure = Boolean(options.authFailure)
+    this.retryAfterMs = options.retryAfterMs
   }
+}
+
+function invalidAck(): IngestHttpError {
+  return new IngestHttpError({
+    message: 'Ingest acknowledgement does not match the submitted turns.',
+    status: 0,
+    code: 'E_INVALID_ACK',
+    retryable: true,
+  })
+}
+
+export function validateTurnAck(
+  turn: TelemetryTurnIngestInput,
+  ack: TelemetryTurnIngestResponse
+): TelemetryTurnIngestResponse {
+  if (
+    ack?.sessionId !== turn.sessionId ||
+    ack.turnId !== turn.turnId ||
+    typeof ack.duplicate !== 'boolean'
+  ) {
+    throw invalidAck()
+  }
+  return ack
+}
+
+export function validateBatchAck(
+  turns: readonly TelemetryTurnIngestInput[],
+  ack: TelemetryTurnBatchIngestResponse
+): TelemetryTurnBatchIngestResponse {
+  if (
+    !Array.isArray(ack?.results) ||
+    ack.results.length !== turns.length ||
+    ack.totalTurns !== turns.length
+  ) {
+    throw invalidAck()
+  }
+  let duplicates = 0
+  for (const [i, turn] of turns.entries()) {
+    if (validateTurnAck(turn, ack.results[i]!).duplicate) duplicates++
+  }
+  if (ack.duplicateTurns !== duplicates || ack.acceptedTurns !== turns.length - duplicates) {
+    throw invalidAck()
+  }
+  return ack
+}
+
+/** Delay-seconds or an HTTP date. Cap untrusted server hints at one hour. */
+export function retryAfterMs(header: string | null, now = Date.now()): number {
+  const value = header?.trim() ?? ''
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now
+  return Number.isNaN(ms) ? 1000 : Math.max(0, Math.min(ms, 3_600_000))
 }
 
 export interface TokTakenIngestClientOptions {
@@ -85,7 +139,7 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
   }
 
   async ingestTurn(payload: TelemetryTurnIngestInput): Promise<TelemetryTurnIngestResponse> {
-    return this.postIngestJson<TelemetryTurnIngestResponse>('/api/v1/ingest/turns', payload)
+    return validateTurnAck(payload, await this.postIngestJson('/api/v1/ingest/turns', payload))
   }
 
   async ingestTurnsBatch(
@@ -102,9 +156,10 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
       }
     }
 
-    return this.postIngestJson<TelemetryTurnBatchIngestResponse>('/api/v1/ingest/turns/batch', {
+    return validateBatchAck(
       turns,
-    })
+      await this.postIngestJson('/api/v1/ingest/turns/batch', { turns })
+    )
   }
 
   /**
@@ -321,6 +376,9 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
           code: apiErr?.code ?? `HTTP_${status}`,
           retryable,
           authFailure,
+          ...(status === 429
+            ? { retryAfterMs: retryAfterMs(response.headers.get('retry-after')) }
+            : {}),
         })
       }
 
@@ -329,7 +387,7 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
         throw new IngestHttpError({
           message: 'Unexpected empty response body from TokTaken ingest endpoint.',
           status: response.status,
-          code: 'E_INVALID_RESPONSE',
+          code: 'E_INVALID_ACK',
           retryable: true,
         })
       }

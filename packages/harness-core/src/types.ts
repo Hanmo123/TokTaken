@@ -204,6 +204,8 @@ export interface HarnessSyncOutput {
   turns: TelemetryTurnIngestInput[]
   scannedSessions: number
   cursorUpdates: SessionCursor[]
+  /** Watermarks valid only for this date-filtered scan. */
+  partialCursorUpdates?: SessionCursor[]
 }
 
 export interface HarnessInstallOptions {

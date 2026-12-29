@@ -503,7 +503,9 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     return {
       turns,
       scannedSessions,
-      cursorUpdates,
+      ...(options.since
+        ? { cursorUpdates: [], partialCursorUpdates: cursorUpdates }
+        : { cursorUpdates }),
     }
   }
 
