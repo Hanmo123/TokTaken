@@ -126,7 +126,10 @@ export abstract class TelemetryStoreContract {
   abstract querySummary(query: TelemetrySummaryQuery): Promise<TelemetrySummaryMetrics>
 
   /**
-   * Execute a grouped breakdown aggregation across a single telemetry dimension.
+   * Group requests across the full range before selecting leaders or applying a page.
+   * keyPage uses an exclusive cursor over immutable dimension keys. Drivers must support
+   * pages of 1,000 groups (10,000 for pairs) and return a short page only at the end.
+   * Without keyPage this returns the existing token-ordered display slice.
    */
   abstract queryBreakdown(query: TelemetryBreakdownQuery): Promise<TelemetryBreakdownItem[]>
 

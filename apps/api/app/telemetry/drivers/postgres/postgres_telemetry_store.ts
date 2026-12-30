@@ -1,4 +1,8 @@
 import db from '@adonisjs/lucid/services/db'
+import {
+  ACTIVE_OWNER_COUNT_SQL,
+  selectBreakdownGroups,
+} from '#telemetry/drivers/postgres/postgres_breakdown_selection'
 import type { PostgresTelemetryDriverConfig } from '#config/telemetry'
 import {
   TelemetryStoreContract,
@@ -62,7 +66,6 @@ import {
 
 const REQUEST_INSERT_CHUNK_SIZE = 100
 const BATCH_INSERT_CHUNK_SIZE = 200
-const DEFAULT_BREAKDOWN_LIMIT = 12
 const DEFAULT_RECENT_TURNS_LIMIT = 20
 
 const TURN_DIRECT_DIMENSION_SQL: Readonly<Partial<Record<TelemetryDimension, string>>> = {
@@ -688,17 +691,11 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
     const secExpr = query.secondaryDimension
       ? getDimensionExpression(query.secondaryDimension)
       : null
-    const maxLimit = secExpr ? 10000 : 1000
-    const limit = Math.max(1, Math.min(maxLimit, query.limit ?? DEFAULT_BREAKDOWN_LIMIT))
     const requestWhere = buildRequestWhereClause(query.timeRange, query.filters)
 
     const secondarySelect = secExpr ? `,\n        ${secExpr} AS secondary_key` : ''
     const groupByClause = secExpr ? '1, 2' : '1'
-    const orderByClause = secExpr
-      ? 'total_tokens DESC, dim_key ASC, secondary_key ASC'
-      : 'total_tokens DESC, dim_key ASC'
-
-    const result = await connection.rawQuery(
+    const selection = selectBreakdownGroups(
       `
       SELECT
         ${dimExpr} AS dim_key${secondarySelect},
@@ -720,15 +717,17 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
           THEN (SUM(output_tokens) FILTER (WHERE duration_ms > 0 AND output_tokens > 0))::double precision * 1000.0
             / SUM(duration_ms) FILTER (WHERE duration_ms > 0 AND output_tokens > 0)
           ELSE NULL
-        END AS output_tokens_per_sec
+        END AS output_tokens_per_sec${query.includeActiveOwnerCount ? ACTIVE_OWNER_COUNT_SQL : ''}
       FROM ${this.safeRequestsTable}
       WHERE ${requestWhere.sql}
       GROUP BY ${groupByClause}
-      ORDER BY ${orderByClause}
-      LIMIT ?
       `,
-      [...requestWhere.bindings, limit]
+      query
     )
+    const result = await connection.rawQuery(selection.sql, [
+      ...requestWhere.bindings,
+      ...selection.bindings,
+    ])
 
     const rows = (result.rows ?? []) as Array<Record<string, unknown>>
     if (rows.length === 0) {
@@ -785,7 +784,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       )
     }
 
-    {
+    if (query.includeTurnCount !== false || shouldFetchTurnDuration) {
       const turnWhere = buildTurnWhereClause(query.timeRange, query.filters, this.safeRequestsTable)
       const maxTurnDurationMs = shouldFetchTurnDuration
         ? normalizeTurnDurationCap(query.maxTurnDurationMs)
@@ -879,6 +878,9 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       return {
         key,
         ...(secondaryKey !== undefined ? { secondaryKey } : {}),
+        ...(query.includeActiveOwnerCount
+          ? { activeOwnerCount: toSafeNumber(row.active_owner_count) }
+          : {}),
         requestCount: toSafeNumber(row.request_count),
         turnCount: turnStatsByKey.get(rowKey)?.count ?? 0,
         errorCount: toSafeNumber(row.error_count),

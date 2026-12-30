@@ -1,4 +1,8 @@
 import db from '@adonisjs/lucid/services/db'
+import {
+  ACTIVE_OWNER_COUNT_SQL,
+  selectBreakdownGroups,
+} from '#telemetry/drivers/postgres/postgres_breakdown_selection'
 import type { QueryClientContract } from '@adonisjs/lucid/types/database'
 import {
   BUCKET_INTERVAL_SECONDS,
@@ -42,7 +46,6 @@ import {
 
 export const MAX_HYBRID_DIRTY_HOURS = 72
 
-const DEFAULT_BREAKDOWN_LIMIT = 12
 const MIN_TZ_OFFSET_SECONDS = -43_200
 const MAX_TZ_OFFSET_SECONDS = 50_400
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -465,17 +468,7 @@ export class PostgresRollupQueryRouter {
     }
 
     const hasSecondary = Boolean(query.secondaryDimension)
-    const maxLimit = hasSecondary ? 10_000 : 1_000
-    const limit = Math.max(1, Math.min(maxLimit, query.limit ?? DEFAULT_BREAKDOWN_LIMIT))
-
-    const primaryRows = await this.executeBreakdownRequestCluster(
-      connection,
-      plan,
-      query.dimension,
-      query.secondaryDimension,
-      query.filters,
-      limit
-    )
+    const primaryRows = await this.executeBreakdownRequestCluster(connection, plan, query)
 
     if (primaryRows.length === 0) {
       return []
@@ -486,27 +479,33 @@ export class PostgresRollupQueryRouter {
     const isCapped30m =
       includeTurnDuration && normalizeTurnDurationCap(query.maxTurnDurationMs) !== null
 
-    const turnStatsByRowKey = await this.executeBreakdownTurnStatsCluster(
-      connection,
-      plan,
-      turnMode,
-      query.dimension,
-      query.secondaryDimension,
-      query.filters,
-      uniqueDimKeys,
-      includeTurnDuration,
-      isCapped30m
-    )
+    const turnStatsByRowKey =
+      query.includeTurnCount === false && !includeTurnDuration
+        ? null
+        : await this.executeBreakdownTurnStatsCluster(
+            connection,
+            plan,
+            turnMode,
+            query.dimension,
+            query.secondaryDimension,
+            query.filters,
+            uniqueDimKeys,
+            includeTurnDuration,
+            isCapped30m
+          )
 
     return primaryRows.map((row) => {
       const key = String(row.dim_key ?? '')
       const secondaryKey = hasSecondary ? String(row.secondary_key ?? '') : undefined
       const rowKey = hasSecondary ? `${key}\u0000${secondaryKey ?? ''}` : key
-      const turnStats = turnStatsByRowKey.get(rowKey)
+      const turnStats = turnStatsByRowKey?.get(rowKey)
 
       return {
         key,
         ...(secondaryKey !== undefined ? { secondaryKey } : {}),
+        ...(query.includeActiveOwnerCount
+          ? { activeOwnerCount: toSafeNumber(row.active_owner_count) }
+          : {}),
         requestCount: toSafeNumber(row.request_count),
         turnCount: turnStats?.turnCount ?? 0,
         errorCount: toSafeNumber(row.error_count),
@@ -1214,11 +1213,9 @@ export class PostgresRollupQueryRouter {
   private async executeBreakdownRequestCluster(
     connection: QueryClientContract,
     plan: RollupWindowPlan,
-    dimension: TelemetryDimension,
-    secondaryDimension: TelemetryDimension | undefined,
-    filters: TelemetryFilter | undefined,
-    limit: number
+    query: TelemetryBreakdownQuery
   ): Promise<Array<Record<string, unknown>>> {
+    const { dimension, secondaryDimension, filters, includeActiveOwnerCount } = query
     const rollupDimExpr = REQUEST_ROLLUP_DIMENSION_SQL[dimension]!
     const rollupSecExpr = secondaryDimension
       ? REQUEST_ROLLUP_DIMENSION_SQL[secondaryDimension]!
@@ -1230,9 +1227,9 @@ export class PostgresRollupQueryRouter {
     const rawSecSelect = rawSecExpr ? `,\n          ${rawSecExpr} AS secondary_key` : ''
     const groupByClause = secondaryDimension ? '1, 2' : '1'
     const outerSecSelect = secondaryDimension ? ',\n        secondary_key' : ''
-    const orderByClause = secondaryDimension
-      ? 'total_tokens DESC, dim_key ASC, secondary_key ASC'
-      : 'total_tokens DESC, dim_key ASC'
+    // Retain owners through the raw edge aggregation so a contributor spanning
+    // several hours or days is counted exactly once in the outer dimension group.
+    const ownerColumn = includeActiveOwnerCount ? ', owner_user_id' : ''
 
     const branches: string[] = []
     const bindings: SqlBindingValue[] = []
@@ -1246,7 +1243,7 @@ export class PostgresRollupQueryRouter {
       branches.push(
         `
         SELECT
-          ${rollupDimExpr} AS dim_key${rollupSecSelect},
+          ${rollupDimExpr} AS dim_key${rollupSecSelect}${ownerColumn},
           request_count,
           error_count,
           input_tokens,
@@ -1275,7 +1272,7 @@ export class PostgresRollupQueryRouter {
       branches.push(
         `
         SELECT
-          ${rawDimExpr} AS dim_key${rawSecSelect},
+          ${rawDimExpr} AS dim_key${rawSecSelect}${ownerColumn},
           COUNT(*)::bigint AS request_count,
           COUNT(*) FILTER (WHERE status <> 'ok')::bigint AS error_count,
           COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
@@ -1294,15 +1291,13 @@ export class PostgresRollupQueryRouter {
           COALESCE(SUM(duration_ms) FILTER (WHERE duration_ms > 0 AND output_tokens > 0), 0)::bigint AS speed_duration_sum_ms
         FROM ${this.safeRequestsTable}
         WHERE ${rawWhere.sql}
-        GROUP BY ${groupByClause}
+        GROUP BY ${groupByClause}${ownerColumn}
         `
       )
       bindings.push(...rawWhere.bindings)
     }
 
-    bindings.push(limit)
-
-    const res = await connection.rawQuery(
+    const selection = selectBreakdownGroups(
       `
       WITH stitched_bd AS (
         ${branches.join('\n        UNION ALL\n')}
@@ -1335,14 +1330,13 @@ export class PostgresRollupQueryRouter {
           THEN COALESCE(SUM(speed_output_tokens_sum), 0)::double precision * 1000.0
             / SUM(speed_duration_sum_ms)::double precision
           ELSE NULL
-        END AS output_tokens_per_sec
+        END AS output_tokens_per_sec${includeActiveOwnerCount ? ACTIVE_OWNER_COUNT_SQL : ''}
       FROM stitched_bd
       GROUP BY ${groupByClause}
-      ORDER BY ${orderByClause}
-      LIMIT ?
       `,
-      bindings
+      query
     )
+    const res = await connection.rawQuery(selection.sql, [...bindings, ...selection.bindings])
 
     return (res.rows ?? []) as Array<Record<string, unknown>>
   }

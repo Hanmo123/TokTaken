@@ -130,6 +130,14 @@ export interface TelemetryBreakdownQuery {
   secondaryDimension?: TelemetryDimension
   filters?: TelemetryFilter
   limit?: number
+  /** Read a bounded page in ascending (key, secondaryKey) order instead of token order. */
+  keyPage?: { after?: { key: string; secondaryKey?: string } }
+  /** Count distinct owners contributing positive tokens across the entire window. */
+  includeActiveOwnerCount?: boolean
+  /** Keep the union of the top token pairs in each direction, including ties, before paging. */
+  topPairs?: { perKey: number; perSecondaryKey?: number }
+  /** Skip turn aggregation for request-only comparisons. When false turnCount is zero. */
+  includeTurnCount?: boolean
   /** When true, also aggregates reliable per-group `avgTurnDurationMs` from `telemetry_turns` */
   includeTurnDuration?: boolean
   /** Optional legacy/estimated/unknown turn cap (ms) applied when `includeTurnDuration` is enabled */
@@ -140,6 +148,7 @@ export interface TelemetryBreakdownQuery {
 
 export interface TelemetryBreakdownItem {
   key: string
+  activeOwnerCount?: number
   secondaryKey?: string
   label?: string
   requestCount: number
