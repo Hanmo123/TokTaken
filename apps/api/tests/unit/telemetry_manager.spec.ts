@@ -161,6 +161,7 @@ class InMemoryTelemetryStore extends TelemetryStoreContract {
 
 const sampleConfig: TelemetryConfig = {
   default: 'postgres',
+  realtime: { seedPageSize: 1_000, dashboardMaxBufferedBytes: 1_048_576 },
   drivers: {
     postgres: {
       connection: 'pg',

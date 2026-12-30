@@ -67,7 +67,10 @@ import {
   MAX_EFFORT_TOP_MODELS,
 } from '#services/personal_models_tools_aggregator'
 import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_contract'
-import { RealtimeTelemetryStoreContract } from '#telemetry/realtime/realtime_store_contract'
+import {
+  RealtimeTelemetryStoreContract,
+  type RealtimeBucketPayload,
+} from '#telemetry/realtime/realtime_store_contract'
 
 const BUCKET_SECONDS: Readonly<Record<TimeBucketInterval, number>> = {
   '1m': 60,
@@ -306,6 +309,54 @@ export default class TelemetryAnalyticsService {
     )
     for (const row of rows) row.label = snapshot.projectNames[row.key] ?? row.label
     return snapshot
+  }
+
+  async getPersonalRealtimeBuckets(userId: number, nowMs = Date.now()) {
+    const [, personalDevices] = await Promise.all([
+      this.realtimeStore.ensureHydrated(this.telemetryStore, nowMs),
+      this.deviceRepository.listPersonalByOwner(userId),
+    ])
+
+    return this.#withProjectLabels(
+      userId,
+      this.realtimeStore.buildPersonalBucketSnapshot(
+        userId,
+        personalDevices.map((device) => ({ id: device.id, name: device.name })),
+        nowMs
+      )
+    )
+  }
+
+  async getPersonalRealtimeBucketDelta(
+    userId: number,
+    changes: Parameters<RealtimeTelemetryStoreContract['buildPersonalBucketDelta']>[2],
+    nowMs = Date.now()
+  ) {
+    const personalDevices = await this.deviceRepository.listPersonalByOwner(userId)
+    return this.#withProjectLabels(
+      userId,
+      this.realtimeStore.buildPersonalBucketDelta(
+        userId,
+        personalDevices.map((device) => ({ id: device.id, name: device.name })),
+        changes,
+        nowMs
+      )
+    )
+  }
+
+  /**
+   * The realtime store only knows project IDs. Visible project labels are replaced with the
+   * owner's directory names (alias, masked label, short code) in one batched lookup.
+   */
+  async #withProjectLabels(userId: number, payload: RealtimeBucketPayload) {
+    const visible = payload.labels.filter((label) => label[0] === 'project' && label[2] !== null)
+    if (!visible.length) return payload
+    const names = await this.projects.names(
+      userId,
+      visible.map((label) => label[1])
+    )
+    for (const label of visible) label[2] = names[label[1]] ?? label[2]
+    return payload
   }
 
   async getOrganizationRealtime(

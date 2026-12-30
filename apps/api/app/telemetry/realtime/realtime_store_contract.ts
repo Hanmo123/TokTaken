@@ -1,5 +1,7 @@
 import type {
   OverviewRealtimeResponse,
+  RealtimeBucketLabel,
+  RealtimeBucketRow,
   TelemetryRealtimeIngestInput,
   TelemetryTurnIngestRecord,
 } from '@toktaken/shared'
@@ -36,7 +38,23 @@ export interface RealtimeMemberLabel {
   displayName: string
 }
 
-export type RealtimeUsersDirtyListener = (userIds: ReadonlySet<number>) => void
+export interface RealtimeBucketChange {
+  ownerUserId: number
+  minuteBucketMs: number
+  deviceId?: string
+  projectKey?: string
+  labelOnly?: 'device'
+}
+
+export interface RealtimeBucketPayload {
+  buckets: RealtimeBucketRow[]
+  labels: RealtimeBucketLabel[]
+}
+
+export type RealtimeUsersDirtyListener = (
+  userIds: ReadonlySet<number>,
+  changes?: readonly RealtimeBucketChange[]
+) => void
 
 /**
  * Abstract port for TokTaken's 35-minute ephemeral real-time request store
@@ -70,6 +88,38 @@ export abstract class RealtimeTelemetryStoreContract {
     members: ReadonlyArray<RealtimeMemberLabel>,
     nowMs?: number
   ): OverviewRealtimeResponse
+
+  buildPersonalBucketSnapshot(
+    _userId: number,
+    _devices: ReadonlyArray<RealtimeDeviceLabel>,
+    _nowMs?: number
+  ): RealtimeBucketPayload {
+    return { buckets: [], labels: [] }
+  }
+
+  buildPersonalBucketDelta(
+    _userId: number,
+    _devices: ReadonlyArray<RealtimeDeviceLabel>,
+    _changes: readonly RealtimeBucketChange[],
+    _nowMs?: number
+  ): RealtimeBucketPayload {
+    return { buckets: [], labels: [] }
+  }
+
+  buildOrganizationBucketSnapshot(
+    _members: ReadonlyArray<RealtimeMemberLabel>,
+    _nowMs?: number
+  ): RealtimeBucketPayload {
+    return { buckets: [], labels: [] }
+  }
+
+  buildOrganizationBucketDelta(
+    _members: ReadonlyArray<RealtimeMemberLabel>,
+    _changes: readonly RealtimeBucketChange[],
+    _nowMs?: number
+  ): RealtimeBucketPayload {
+    return { buckets: [], labels: [] }
+  }
 
   abstract onUsersDirty(listener: RealtimeUsersDirtyListener): () => void
 

@@ -645,6 +645,22 @@ test.group('Telemetry v2 protocol, privacy and directory', (group) => {
       const frame = await socket.next()
       if (frame.type !== 'snapshot') throw new Error('Missing snapshot')
       assert.deepEqual(frame.data.projectNames, { [projectId]: 'de***mo' })
+      // Minute-bucket feeds carry the same private names as labels.
+      socket.ws.send(
+        JSON.stringify({
+          type: 'subscribe',
+          scope: 'personal',
+          mode: 'delta',
+          bucketMode: 'minuteBuckets',
+          epoch: 2,
+        })
+      )
+      const buckets = await socket.next((msg) => msg.type === 'minute_snapshot')
+      if (buckets.type !== 'minute_snapshot') throw new Error('Missing bucket snapshot')
+      assert.deepEqual(
+        buckets.labels.filter((label) => label[0] === 'project'),
+        [['project', projectId, 'de***mo']]
+      )
       const edit = await client
         .patch(directory + '/' + projectId)
         .loginAs(owner)
@@ -656,6 +672,11 @@ test.group('Telemetry v2 protocol, privacy and directory', (group) => {
       const merged = applyRealtimeDelta(frame.data, delta.data)
       assert.equal(merged.rankings.projects?.[0]?.label, 'Renamed')
       assert.deepEqual(merged.totals, frame.data.totals)
+      const renamed = await socket.next((msg) => msg.type === 'minute_delta')
+      if (renamed.type !== 'minute_delta') throw new Error('Missing bucket delta')
+      assert.equal(renamed.baseVersion, buckets.version)
+      assert.deepEqual(renamed.buckets, [])
+      assert.deepEqual(renamed.labels, [['project', projectId, 'Renamed']])
     } finally {
       await socket.close()
       await session.cleanup()
