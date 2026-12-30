@@ -51,6 +51,8 @@ export default await Env.create(new URL('../', import.meta.url), {
   TELEMETRY_EMBEDDED_ROLLUP_WORKER: Env.schema.boolean.optional(),
   TELEMETRY_ROLLUP_WORKER_INTERVAL_MS: Env.schema.number.optional(),
   TELEMETRY_ROLLUP_READS_ENABLED: Env.schema.boolean.optional(),
+  TELEMETRY_REALTIME_SEED_PAGE_SIZE: Env.schema.number.optional(),
+  TELEMETRY_REALTIME_WS_MAX_BUFFERED_BYTES: Env.schema.number.optional(),
 
   // Optional Apache Doris Configuration (used when TELEMETRY_STORE_DRIVER=doris)
   DORIS_FE_HTTP_URL: Env.schema.string.optional(),

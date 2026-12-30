@@ -33,10 +33,12 @@ import DashboardSubscriptions, {
   type DashboardSession,
 } from '#telemetry/realtime/dashboard_subscriptions'
 import type { RealtimeTelemetryStoreContract } from '#telemetry/realtime/realtime_store_contract'
+import type { RealtimeBucketChange } from '#telemetry/realtime/realtime_store_contract'
 import { ingestRealtimeValidator, ingestTurnBatchValidator } from '#validators/telemetry'
 
 const DIRTY_PUSH_DEBOUNCE_MS = 200
 const DEVICE_REVOKED_WS_CLOSE_CODE = 4001
+const SLOW_DASHBOARD_CLOSE_CODE = 1013
 
 type UpgradeableHttpServer = HttpServer | HttpsServer
 
@@ -46,6 +48,7 @@ interface DashboardClientSession extends DashboardSession {
 
 export interface RealtimeWsGatewayOptions {
   pushDebounceMs?: number
+  maxDashboardBufferedBytes?: number
 }
 
 /**
@@ -63,7 +66,9 @@ export default class RealtimeWsGateway {
   readonly #ingestSocketsByDeviceId = new Map<string, Set<WebSocket>>()
   readonly #dashboard: DashboardSubscriptions
   readonly #pendingDirtyUserIds = new Set<number>()
+  readonly #pendingBucketChanges = new Map<string, RealtimeBucketChange>()
   readonly #pushDebounceMs: number
+  readonly #maxDashboardBufferedBytes: number
 
   #dirtyFlushTimer: ReturnType<typeof setTimeout> | null = null
   #flushInFlight = false
@@ -89,6 +94,10 @@ export default class RealtimeWsGateway {
       telemetryStore
     )
     this.#pushDebounceMs = options.pushDebounceMs ?? DIRTY_PUSH_DEBOUNCE_MS
+    this.#maxDashboardBufferedBytes = Math.max(
+      1,
+      Math.trunc(options.maxDashboardBufferedBytes ?? 1_048_576)
+    )
     this.#ingestWss = new WebSocketServer({
       noServer: true,
       maxPayload: REALTIME_WS_MAX_PAYLOAD_BYTES,
@@ -114,8 +123,8 @@ export default class RealtimeWsGateway {
         this.#dashboard.memberRemoved(organizationId, userId)
       }
     )
-    this.#unsubscribeDirtyUsers = realtimeStore.onUsersDirty((dirtyUserIds) => {
-      this.#scheduleDirtyPush(dirtyUserIds)
+    this.#unsubscribeDirtyUsers = realtimeStore.onUsersDirty((dirtyUserIds, changes) => {
+      this.#scheduleDirtyPush(dirtyUserIds, changes)
     })
   }
 
@@ -177,6 +186,7 @@ export default class RealtimeWsGateway {
       this.#dirtyFlushTimer = null
     }
     this.#pendingDirtyUserIds.clear()
+    this.#pendingBucketChanges.clear()
 
     this.#unsubscribeDeviceInvalidation()
     this.#unsubscribeDirtyUsers()
@@ -465,7 +475,7 @@ export default class RealtimeWsGateway {
       ws,
       userId,
       subscriptions: new Map(),
-      send: (message) => sendJson(ws, message),
+      send: (message) => sendJson(ws, message, this.#maxDashboardBufferedBytes),
     }
 
     ws.on('error', () => {
@@ -539,12 +549,22 @@ export default class RealtimeWsGateway {
             : 0
       }
       if (parsed.scope === 'personal') {
-        this.#dashboard.subscribe(session, { scope: 'personal' }, epoch)
+        this.#dashboard.subscribe(
+          session,
+          { scope: 'personal' },
+          epoch,
+          parsed.bucketMode === 'minuteBuckets' ? 'minuteBuckets' : 'legacy'
+        )
         return
       }
       if (parsed.scope === 'organization') {
         const orgId = typeof parsed.organizationId === 'number' ? parsed.organizationId : Number.NaN
-        this.#subscribeOrganization(session, orgId, epoch)
+        this.#subscribeOrganization(
+          session,
+          orgId,
+          epoch,
+          parsed.bucketMode === 'minuteBuckets' ? 'minuteBuckets' : 'legacy'
+        )
         return
       }
 
@@ -592,7 +612,8 @@ export default class RealtimeWsGateway {
   #subscribeOrganization(
     session: DashboardClientSession,
     organizationId: number,
-    epoch?: number
+    epoch?: number,
+    mode: 'legacy' | 'minuteBuckets' = 'legacy'
   ): void {
     if (!Number.isSafeInteger(organizationId) || organizationId <= 0) {
       sendJson(session.ws, {
@@ -605,16 +626,22 @@ export default class RealtimeWsGateway {
       return
     }
 
-    this.#dashboard.subscribe(session, { scope: 'organization', organizationId }, epoch)
+    this.#dashboard.subscribe(session, { scope: 'organization', organizationId }, epoch, mode)
   }
 
-  #scheduleDirtyPush(dirtyUserIds: ReadonlySet<number>): void {
+  #scheduleDirtyPush(
+    dirtyUserIds: ReadonlySet<number>,
+    changes: readonly RealtimeBucketChange[] = []
+  ): void {
     if (!this.#dashboard.active || dirtyUserIds.size === 0) {
       return
     }
 
     for (const userId of dirtyUserIds) {
       this.#pendingDirtyUserIds.add(userId)
+    }
+    for (const change of changes) {
+      this.#pendingBucketChanges.set(realtimeBucketChangeKey(change), change)
     }
 
     this.#ensureFlushTimer()
@@ -646,9 +673,11 @@ export default class RealtimeWsGateway {
 
     this.#flushInFlight = true
     const users = new Set(this.#pendingDirtyUserIds)
+    const changes = [...this.#pendingBucketChanges.values()]
     this.#pendingDirtyUserIds.clear()
+    this.#pendingBucketChanges.clear()
     try {
-      await this.#dashboard.dirty(users)
+      await this.#dashboard.dirty(users, changes)
     } catch {
       // Snapshot push failures should not crash the background debounce loop.
     } finally {
@@ -677,6 +706,16 @@ function firstHeaderValue(value: string | string[] | undefined): string | null {
     return value[0] ?? null
   }
   return null
+}
+
+function realtimeBucketChangeKey(change: RealtimeBucketChange): string {
+  return [
+    change.ownerUserId,
+    change.minuteBucketMs,
+    change.deviceId ?? '',
+    change.projectKey ?? '',
+    change.labelOnly ?? '',
+  ].join('\0')
 }
 
 function extractClientIp(req: IncomingMessage): string | null {
@@ -712,15 +751,36 @@ function parseJsonObject(rawData: RawData): Record<string, unknown> | null {
 
 function sendJson(
   ws: WebSocket,
-  payload: TelemetryIngestWsServerMessage | TelemetryRealtimeWsServerMessage
-): void {
+  payload: TelemetryIngestWsServerMessage | TelemetryRealtimeWsServerMessage,
+  maxBufferedBytes?: number
+): boolean {
   if (ws.readyState !== WebSocket.OPEN) {
-    return
+    return false
   }
   try {
-    ws.send(JSON.stringify(payload))
+    const encoded = JSON.stringify(payload)
+    if (
+      maxBufferedBytes !== undefined &&
+      ws.bufferedAmount + Buffer.byteLength(encoded, 'utf8') > maxBufferedBytes
+    ) {
+      closeSlowDashboardSocket(ws)
+      return false
+    }
+    ws.send(encoded)
+    return true
   } catch {
     // Ignore transient send errors on closing sockets.
+    return false
+  }
+}
+
+function closeSlowDashboardSocket(ws: WebSocket): void {
+  try {
+    ws.close(SLOW_DASHBOARD_CLOSE_CODE, 'Slow dashboard client. Reconnect to resync.')
+    const timeout = setTimeout(() => ws.terminate(), 1_000)
+    timeout.unref?.()
+  } catch {
+    ws.terminate()
   }
 }
 

@@ -298,6 +298,33 @@ export default class TelemetryAnalyticsService {
     )
   }
 
+  async getPersonalRealtimeBuckets(userId: number, nowMs = Date.now()) {
+    const [, personalDevices] = await Promise.all([
+      this.realtimeStore.ensureHydrated(this.telemetryStore, nowMs),
+      this.deviceRepository.listPersonalByOwner(userId),
+    ])
+
+    return this.realtimeStore.buildPersonalBucketSnapshot(
+      userId,
+      personalDevices.map((device) => ({ id: device.id, name: device.name })),
+      nowMs
+    )
+  }
+
+  async getPersonalRealtimeBucketDelta(
+    userId: number,
+    changes: Parameters<RealtimeTelemetryStoreContract['buildPersonalBucketDelta']>[2],
+    nowMs = Date.now()
+  ) {
+    const personalDevices = await this.deviceRepository.listPersonalByOwner(userId)
+    return this.realtimeStore.buildPersonalBucketDelta(
+      userId,
+      personalDevices.map((device) => ({ id: device.id, name: device.name })),
+      changes,
+      nowMs
+    )
+  }
+
   async getOrganizationRealtime(
     userId: number,
     organizationId: number

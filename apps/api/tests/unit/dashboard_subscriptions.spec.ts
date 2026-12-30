@@ -38,7 +38,11 @@ test('in-flight subscribe serializes writes, shares a diff, and releases the las
   let calls = 0
   let current = 7
   const hub = new DashboardSubscriptions(
-    { getPersonalRealtime: async () => (++calls === 1 ? first.promise : view(current)) },
+    {
+      getPersonalRealtime: async () => (++calls === 1 ? first.promise : view(current)),
+      getPersonalRealtimeBuckets: async () => ({ buckets: [], labels: [] }),
+      getPersonalRealtimeBucketDelta: async () => ({ buckets: [], labels: [] }),
+    },
     {} as OrganizationRepository,
     {} as RealtimeTelemetryStoreContract,
     {} as TelemetryStoreContract
@@ -86,7 +90,11 @@ test('unsubscribe during authorization discards stale reads, including across ra
   const first = Promise.withResolvers<OverviewRealtimeResponse>()
   let calls = 0
   const hub = new DashboardSubscriptions(
-    { getPersonalRealtime: async () => (++calls === 1 ? first.promise : view(12)) },
+    {
+      getPersonalRealtime: async () => (++calls === 1 ? first.promise : view(12)),
+      getPersonalRealtimeBuckets: async () => ({ buckets: [], labels: [] }),
+      getPersonalRealtimeBucketDelta: async () => ({ buckets: [], labels: [] }),
+    },
     {} as OrganizationRepository,
     {} as RealtimeTelemetryStoreContract,
     {} as TelemetryStoreContract
@@ -100,6 +108,82 @@ test('unsubscribe during authorization discards stale reads, including across ra
     await new Promise<void>((resolve) => setImmediate(resolve))
     assert.lengthOf(messages, 1)
     assert.include(messages[0]!, { type: 'snapshot', epoch: 2, version: 1 })
+  } finally {
+    hub.close()
+  }
+})
+
+test('slow minute-bucket readers are released, healthy readers advance, and resubscribe gets a fresh baseline', async ({
+  assert,
+}) => {
+  let tokens = 1000
+  const currentMinute = Math.floor(Date.now() / 60_000)
+  const hub = new DashboardSubscriptions(
+    {
+      getPersonalRealtime: async () => view(tokens),
+      getPersonalRealtimeBuckets: async () => ({
+        buckets: [['total', '', currentMinute, tokens, tokens * 1000, 1]],
+        labels: [],
+      }),
+      getPersonalRealtimeBucketDelta: async () => ({
+        buckets: [['total', '', currentMinute, tokens, tokens * 1000, 1]],
+        labels: [],
+      }),
+    },
+    {} as OrganizationRepository,
+    {} as RealtimeTelemetryStoreContract,
+    {} as TelemetryStoreContract
+  )
+  const create = (slow = false) => {
+    const messages: TelemetryRealtimeWsServerMessage[] = []
+    const session: DashboardSession = {
+      userId: 1,
+      subscriptions: new Map(),
+      send: (message) => {
+        if (slow && message.type === 'minute_delta') return false
+        messages.push(message)
+        return true
+      },
+    }
+    return { session, messages }
+  }
+  const slow = create(true)
+  const healthy = create()
+  const target = { scope: 'personal' } as const
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
+  try {
+    hub.subscribe(slow.session, target, 1, 'minuteBuckets')
+    hub.subscribe(healthy.session, target, 2, 'minuteBuckets')
+    await settle()
+    assert.deepEqual(
+      slow.messages.map((message) => message.type),
+      ['minute_snapshot']
+    )
+    assert.deepEqual(
+      healthy.messages.map((message) => message.type),
+      ['minute_snapshot']
+    )
+
+    tokens = 1600
+    await hub.dirty(new Set([1]), [
+      {
+        ownerUserId: 1,
+        minuteBucketMs: currentMinute * 60_000,
+        deviceId: 'device-a',
+        projectKey: 'project-a',
+      },
+    ])
+    await settle()
+    assert.equal(slow.session.subscriptions.size, 0)
+    assert.equal(healthy.session.subscriptions.size, 1)
+    assert.equal(healthy.messages.at(-1)?.type, 'minute_delta')
+
+    const reconnect = create()
+    hub.subscribe(reconnect.session, target, 3, 'minuteBuckets')
+    await settle()
+    const baseline = reconnect.messages.at(-1)
+    assert.equal(baseline?.type, 'minute_snapshot')
+    if (baseline?.type === 'minute_snapshot') assert.equal(baseline.buckets[0]?.[3], 1600)
   } finally {
     hub.close()
   }
