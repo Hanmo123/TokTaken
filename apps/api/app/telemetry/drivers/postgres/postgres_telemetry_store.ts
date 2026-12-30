@@ -12,6 +12,7 @@ import {
   type FlushDirtyRollupsResult,
   type RollupQueueStatus,
   type RealtimeSeedRecord,
+  type RealtimeSeedQueryOptions,
   type RepriceTelemetryOptions,
   type RepriceTelemetryResult,
 } from '#telemetry/contracts/telemetry_store_contract'
@@ -1086,14 +1087,35 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
     }
   }
 
-  override async queryRecentRealtimeSeeds(sinceIso: string): Promise<RealtimeSeedRecord[]> {
+  override async queryRecentRealtimeSeeds(
+    sinceIso: string,
+    options: RealtimeSeedQueryOptions = {}
+  ): Promise<RealtimeSeedRecord[]> {
     const connection = db.connection(this.config.connection)
+    const limit = Math.max(1, Math.trunc(options.limit ?? 1_000))
+    const cursorClause = options.after
+      ? `AND (occurred_at, device_id::text, session_id, turn_id, request_id) <
+          (?::timestamptz, ?, ?, ?, ?)`
+      : ''
+    const bindings: (string | number)[] = [sinceIso]
+    if (options.after) {
+      bindings.push(
+        options.after.occurredAt,
+        options.after.deviceId,
+        options.after.sessionId,
+        options.after.turnId,
+        options.after.requestId
+      )
+    }
+    bindings.push(limit + 1)
     const result = await connection.rawQuery(
       `
       SELECT
         device_id::text AS device_id,
         owner_user_id,
         request_id,
+        session_id,
+        turn_id,
         occurred_at,
         project_key,
         harness,
@@ -1102,9 +1124,11 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         cost_nano_usd
       FROM ${this.safeRequestsTable}
       WHERE occurred_at >= ?
-      ORDER BY occurred_at DESC
+      ${cursorClause}
+      ORDER BY occurred_at DESC, device_id::text DESC, session_id DESC, turn_id DESC, request_id DESC
+      LIMIT ?
       `,
-      [sinceIso]
+      bindings
     )
 
     const rows = (result.rows ?? []) as Array<Record<string, unknown>>
@@ -1112,6 +1136,8 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       deviceId: String(row.device_id ?? ''),
       ownerUserId: toSafeNumber(row.owner_user_id),
       requestId: String(row.request_id ?? ''),
+      sessionId: String(row.session_id ?? ''),
+      turnId: String(row.turn_id ?? ''),
       occurredAt: toIsoString(row.occurred_at),
       projectKey: row.project_key ? String(row.project_key) : null,
       harness: row.harness ? String(row.harness) : null,

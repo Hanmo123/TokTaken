@@ -43,9 +43,17 @@ export interface TelemetryRollupWorkerConfig {
 
 export type TelemetryRollupWorkerMode = 'disabled' | 'embedded' | 'external'
 
+export interface TelemetryRealtimeConfig {
+  /** Maximum number of durable request observations fetched per cold-start seed page. */
+  seedPageSize: number
+  /** Maximum queued server-to-client JSON bytes before a slow dashboard socket is closed. */
+  dashboardMaxBufferedBytes: number
+}
+
 export interface TelemetryConfig {
   default: TelemetryStoreDriverName
   rollupWorker?: TelemetryRollupWorkerConfig
+  realtime: TelemetryRealtimeConfig
   drivers: {
     postgres: PostgresTelemetryDriverConfig
     doris: DorisTelemetryDriverConfig
@@ -67,6 +75,16 @@ const telemetryConfig: TelemetryConfig = {
     enabled: rollupWorkerMode === 'embedded',
     intervalMs: Math.max(250, env.get('TELEMETRY_ROLLUP_WORKER_INTERVAL_MS') ?? 5_000),
     batchSize: 100,
+  },
+
+  realtime: {
+    seedPageSize: Math.max(1, Math.trunc(env.get('TELEMETRY_REALTIME_SEED_PAGE_SIZE') ?? 1_000)),
+    // A typical JSON snapshot is much smaller. The default leaves room for occasional
+    // larger ranking payloads while bounding per-socket queued application data.
+    dashboardMaxBufferedBytes: Math.max(
+      1,
+      Math.trunc(env.get('TELEMETRY_REALTIME_WS_MAX_BUFFERED_BYTES') ?? 1_048_576)
+    ),
   },
 
   drivers: {

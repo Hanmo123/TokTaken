@@ -518,12 +518,20 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         durationMs: 2000,
         requests: [
           {
+            requestId: `cold-req-other-${suffix}`,
+            model: 'claude-sonnet-4-6',
+            type: 'main',
+            startedAt: turnIso,
+            durationMs: 2000,
+            usage: { inputTokens: 25_000, outputTokens: 5_000 },
+          },
+          {
             requestId: `cold-req-${suffix}`,
             model: 'claude-sonnet-4-6',
             type: 'main',
             startedAt: turnIso,
             durationMs: 2000,
-            usage: { inputTokens: 50_000, outputTokens: 10_000 },
+            usage: { inputTokens: 25_000, outputTokens: 5_000 },
           },
         ],
       } satisfies TelemetryTurnIngestInput)
@@ -536,7 +544,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     hydratedRes.assertStatus(200)
     const hydrated = unwrapData<OverviewRealtimeResponse>(hydratedRes.body())
     assert.equal(hydrated.totals.totalTokens, 60_000)
-    assert.equal(hydrated.totals.requestCount, 1)
+    assert.equal(hydrated.totals.requestCount, 2)
     assert.closeTo(hydrated.totals.estimatedCostUsd, 0.3, 1e-4)
     assert.equal(hydrated.rankings.projects?.[0]?.key, 'hydrated-project')
   })
@@ -922,6 +930,149 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         ownerSession.cleanup(),
         outsiderSession.cleanup(),
       ])
+    }
+  })
+
+  test('minute-bucket WS sends compact absolute updates alongside the legacy protocol and keeps organizations private', async ({
+    assert,
+  }) => {
+    const session = await createWebSessionCookie(owner)
+    const socket = await connectWs<TelemetryRealtimeWsServerMessage>(
+      (await resolveWsBaseUrl()) + REALTIME_WS_DASHBOARD_PATH,
+      { Cookie: session.cookieHeader }
+    )
+    const ingest = await connectWs<TelemetryIngestWsServerMessage>(
+      (await resolveWsBaseUrl()) + REALTIME_WS_INGEST_PATH,
+      { Authorization: `Bearer ${ownerDeviceKey}` }
+    )
+    let reconnected: WsMessageQueue<TelemetryRealtimeWsServerMessage> | null = null
+    const privateProjectIds = ['private-project-a', 'private-project-b', 'private-project-c']
+    try {
+      socket.ws.send(
+        JSON.stringify({
+          type: 'subscribe',
+          scope: 'personal',
+          mode: 'delta',
+          epoch: 71,
+        } satisfies TelemetryRealtimeWsClientMessage)
+      )
+      socket.ws.send(
+        JSON.stringify({
+          type: 'subscribe',
+          scope: 'personal',
+          mode: 'delta',
+          bucketMode: 'minuteBuckets',
+          epoch: 72,
+        } satisfies TelemetryRealtimeWsClientMessage)
+      )
+      const [legacy, compact] = await Promise.all([
+        socket.next((message) => message.type === 'snapshot' && message.epoch === 71),
+        socket.next((message) => message.type === 'minute_snapshot' && message.epoch === 72),
+      ])
+      assert.equal(legacy.type, 'snapshot')
+      assert.equal(compact.type, 'minute_snapshot')
+      assert.include(socket.ws.extensions, 'permessage-deflate')
+      assert.isBelow(JSON.stringify(compact).length, JSON.stringify(legacy).length)
+
+      for (const [index, inputTokens] of [1000, 1500, 1600].entries()) {
+        ingest.ws.send(
+          JSON.stringify({
+            type: 'realtime',
+            seq: index + 1,
+            payload: {
+              projectKey: privateProjectIds[index],
+              requests: [
+                {
+                  requestId: `bucket-same-request-${suffix}`,
+                  model: 'gpt-5.2',
+                  inputTokens,
+                  outputTokens: 0,
+                },
+              ],
+            },
+          } satisfies TelemetryIngestWsClientMessage)
+        )
+      }
+      await Promise.all(
+        [1, 2, 3].map((seq) =>
+          ingest.next((message) => message.type === 'realtime_ack' && message.seq === seq)
+        )
+      )
+
+      const bucketDelta = await socket.next(
+        (message) =>
+          message.type === 'minute_delta' &&
+          message.epoch === 72 &&
+          message.buckets.some((row) => row[0] === 'total' && row[3] === 1600)
+      )
+      assert.equal(bucketDelta.type, 'minute_delta')
+      if (bucketDelta.type === 'minute_delta') {
+        assert.equal(
+          bucketDelta.baseVersion,
+          compact.type === 'minute_snapshot' ? compact.version : -1
+        )
+        assert.equal(bucketDelta.buckets.find((row) => row[0] === 'total')?.[3], 1600)
+        assert.isNumber(bucketDelta.buckets.find((row) => row[0] === 'total')?.[4])
+        assert.notInclude(JSON.stringify(bucketDelta), 'bucket-same-request')
+        assert.notInclude(JSON.stringify(bucketDelta), 'private-project-a')
+        assert.notInclude(JSON.stringify(bucketDelta), 'private-project-b')
+      }
+
+      const legacyDelta = await socket.next(
+        (message) => message.type === 'delta' && message.epoch === 71
+      )
+      assert.equal(legacyDelta.type, 'delta')
+
+      socket.ws.send(
+        JSON.stringify({
+          type: 'subscribe',
+          scope: 'organization',
+          organizationId: orgId,
+          mode: 'delta',
+          bucketMode: 'minuteBuckets',
+          epoch: 73,
+        } satisfies TelemetryRealtimeWsClientMessage)
+      )
+      const organizationSnapshot = await socket.next(
+        (message) =>
+          message.type === 'minute_snapshot' &&
+          message.scope === 'organization' &&
+          message.epoch === 73
+      )
+      assert.equal(organizationSnapshot.type, 'minute_snapshot')
+      if (organizationSnapshot.type === 'minute_snapshot') {
+        assert.isTrue(
+          organizationSnapshot.buckets.every((row) => row[0] === 'total' || row[0] === 'member')
+        )
+        assert.notInclude(JSON.stringify(organizationSnapshot), ownerDeviceId)
+        for (const secret of privateProjectIds)
+          assert.notInclude(JSON.stringify(organizationSnapshot), secret)
+        assert.notInclude(JSON.stringify(organizationSnapshot), 'bucket-same-request')
+      }
+
+      await socket.close()
+      reconnected = await connectWs<TelemetryRealtimeWsServerMessage>(
+        (await resolveWsBaseUrl()) + REALTIME_WS_DASHBOARD_PATH,
+        { Cookie: session.cookieHeader }
+      )
+      reconnected.ws.send(
+        JSON.stringify({
+          type: 'subscribe',
+          scope: 'personal',
+          mode: 'delta',
+          bucketMode: 'minuteBuckets',
+          epoch: 75,
+        } satisfies TelemetryRealtimeWsClientMessage)
+      )
+      const reconnectSnapshot = await reconnected.next(
+        (message) => message.type === 'minute_snapshot' && message.epoch === 75
+      )
+      assert.equal(reconnectSnapshot.type, 'minute_snapshot')
+      if (reconnectSnapshot.type === 'minute_snapshot') {
+        assert.equal(reconnectSnapshot.buckets.find((row) => row[0] === 'total')?.[3], 1600)
+      }
+    } finally {
+      await Promise.all([socket.close(), reconnected?.close(), ingest.close(), session.cleanup()])
     }
   })
   test('personal projects stay private across HTTP and legacy dashboard sockets for every role', async ({

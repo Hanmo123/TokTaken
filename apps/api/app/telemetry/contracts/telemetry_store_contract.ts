@@ -85,12 +85,30 @@ export interface RealtimeSeedRecord {
   deviceId: string
   ownerUserId: number
   requestId: string
+  /** Durable telemetry identity fields used to make equal-time pagination stable. */
+  sessionId?: string
+  turnId?: string
   occurredAt: string | number | Date
   projectKey: string | null
   harness: string | null
   model: string
   totalTokens: number
   costNanoUsd: number
+}
+
+export interface RealtimeSeedCursor {
+  occurredAt: string
+  deviceId: string
+  sessionId: string
+  turnId: string
+  requestId: string
+}
+
+export interface RealtimeSeedQueryOptions {
+  /** Exclusive keyset cursor in descending `(occurredAt, deviceId, sessionId, turnId, requestId)` order. */
+  after?: RealtimeSeedCursor
+  /** Requested page size. Drivers may return one additional row to signal another page. */
+  limit?: number
 }
 
 /**
@@ -163,10 +181,13 @@ export abstract class TelemetryStoreContract {
   abstract healthCheck(): Promise<HealthDependencyStatus>
 
   /**
-   * Optional cold-start hydration hook returning lightweight request observations
-   * since `sinceIso` to pre-populate the ephemeral 35-minute real-time store.
+   * Optional bounded cold-start hydration page ordered by the stable compound cursor.
+   * Drivers may return one row beyond `limit` to signal another page.
    */
-  async queryRecentRealtimeSeeds(_sinceIso: string): Promise<RealtimeSeedRecord[]> {
+  async queryRecentRealtimeSeeds(
+    _sinceIso: string,
+    _options: RealtimeSeedQueryOptions = {}
+  ): Promise<RealtimeSeedRecord[]> {
     return []
   }
 
