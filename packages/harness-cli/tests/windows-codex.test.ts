@@ -37,6 +37,7 @@ it(
       coalesceMs: 20,
       fetchImpl: async (url, init) => {
         const body = JSON.parse(String(init?.body))
+        if (body.labels) return Response.json({ data: body })
         if (String(url).endsWith('/ingest/realtime')) {
           realtime.push(body)
           return new Response(null, { status: 204 })
@@ -106,7 +107,7 @@ it(
     await invoke('PostToolUse')
     await t.waitFor(() => assert.equal(realtime.length, 1), { timeout: 5000 })
     assert.equal(realtime[0]?.requests[0]?.inputTokens, 42)
-    assert.equal(realtime[0]?.requests[0]?.requestId, 'session:resp')
+    assert.match(realtime[0]?.requests[0]?.requestId ?? '', /^[a-f0-9]{32}$/)
     await invoke('Stop')
     await t.waitFor(() => assert.equal(turns.length, 1), { timeout: 5000 })
     assert.equal(turns[0]?.requests[0]?.usage.outputTokens, 5)

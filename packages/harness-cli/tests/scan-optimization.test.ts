@@ -1,3 +1,4 @@
+import { identities } from './wire-fixture.js'
 import assert from 'node:assert/strict'
 import {
   appendFile,
@@ -19,7 +20,6 @@ import {
   DiskSpoolStore,
   FileCursorStore,
   resolveReporterPaths,
-  sanitizeTurnPayload,
   updateStoredConfig,
   upsertUpstreamConfig,
 } from '@toktaken/harness-core'
@@ -70,9 +70,10 @@ async function fixture(t: TestContext, id = 'claude-code') {
   const file = path.join(project, sid + '.jsonl')
   const adapter = createDefaultHarnessRegistry({ homeDir }).require(id)
   const manifest = path.join(paths.scanStateDir, id + '.json')
-  const store = new FileCursorStore(paths.cursorDir)
+  const store = new FileCursorStore(paths.cursorDir, { configDir: paths.configDir })
   const cursor = () => store.getSession(id, sid)
   await updateStoredConfig({ apiUrl: 'https://primary.test', deviceKey: 'tt_dev_abcdefgh' }, paths)
+  const ids = await identities(paths)
   const accepted = new Set<string>()
   const uploaded: Turn[] = []
   let failure = ''
@@ -80,6 +81,7 @@ async function fixture(t: TestContext, id = 'claude-code') {
     const host = new URL(String(input)).hostname
     if (host === failure) return new Response(null, { status: 503 })
     const body = JSON.parse(String(init?.body))
+    if (body.labels) return Response.json({ data: body })
     const turns: Turn[] = body.turns ?? [body]
     uploaded.push(...turns)
     const results = turns.map(({ sessionId, turnId }) => {
@@ -118,7 +120,7 @@ async function fixture(t: TestContext, id = 'claude-code') {
       { dataDir, includeReported: true },
       { cursorStore: store, logger }
     )
-    return result.turns.map(sanitizeTurnPayload)
+    return result.turns.map(ids.turn)
   }
   const ordered = (turns: Turn[]) => [...turns].sort((a, b) => a.turnId.localeCompare(b.turnId))
   const parity = async (from = 0) =>
@@ -128,7 +130,7 @@ async function fixture(t: TestContext, id = 'claude-code') {
     file,
     project,
     dataDir,
-    manifest,
+    manifest, ids,
     cursor,
     store,
     sync,
@@ -176,8 +178,8 @@ test('Claude cold, skip, append and pending completion preserve every field and 
   assert.equal(appended.scan?.transcriptBytes, Buffer.byteLength(tail + third))
   await f.parity(2)
   assert.equal(f.uploaded[0]?.harnessVersion, '1.2.3')
-  assert.match(f.uploaded[0]!.turnId, /:line:\d+$/)
-  assert.match(f.uploaded[0]!.requests[0]!.requestId!, /:line:\d+$/)
+  assert.match(f.uploaded[0]!.turnId, /^[a-f0-9]{32}$/)
+  assert.match(f.uploaded[0]!.requests[0]!.requestId!, /^[a-f0-9]{32}$/)
 
   const pending = rows(
     prompt('pending', 11000),
@@ -256,14 +258,14 @@ test('unchanged Claude parent retains links and metadata for an appended child a
   assert.equal(result.totalTurns, 2)
   assert.equal(result.scan?.skipped, 1)
   assert.equal(result.scan?.resumed, 1)
-  const expected = (await f.fresh()).filter((item) => /:(child2|first-b)$/.test(item.turnId))
+  const expected = await f.fresh()
   for (const item of f.uploaded) {
     assert.deepEqual(
       item,
       expected.find((turn) => turn.turnId === item.turnId)
     )
-    assert.equal(item.parentTurnId, sid + ':spawn')
-    assert.equal(item.harnessVersion, item.turnId.endsWith(':child2') ? '4.0' : '3.0')
+    assert.equal(item.parentTurnId, f.ids.id(sid + ':spawn'))
+    assert.equal(item.harnessVersion, item.turnId === f.ids.id(sid + ':agent:a:child2') ? '4.0' : '3.0')
   }
   assert.equal((await f.sync()).scan?.skipped, 3)
 })
@@ -360,7 +362,9 @@ test('filtered, dry-run, include-reported and failed multi-upstream scans cannot
   const retry = await f.sync()
   assert.equal(retry.totalTurns, 1)
   assert.equal(retry.flushSummary?.sent, 1)
-  await f.parity(2)
+  assert.equal(f.uploaded.length, 2)
+  assert.notEqual(f.uploaded[0]!.sessionId, f.uploaded[1]!.sessionId)
+  assert.equal(retry.flushSummary?.duplicates, 1)
   assert.equal((await f.sync()).scan?.skipped, 1)
 })
 
@@ -474,7 +478,8 @@ test('Antigravity detects sidecar changes in both SQLite sources without touchin
     db.exec("UPDATE conversation_summaries SET parent_conversation_id = 'parent-b'")
     assert.equal((await f.sync()).totalTurns, 1)
     await f.parity()
-    assert.equal(f.uploaded[0]?.parentTurnId, 'parent-b')
+    assert.equal(f.uploaded[0]?.parentTurnId, undefined)
+    assert.equal(f.uploaded[0]?.tags?.parentSessionId, f.ids.id('parent-b', 'session'))
     steps.exec('INSERT INTO steps VALUES(0, NULL)')
     const changed = await f.sync()
     assert.equal(changed.scan?.full, 1)
@@ -496,9 +501,10 @@ test('one rejected session holds only its own fingerprint and cursor', async (t)
   const failed = await f.sync({
     fetchImpl: async (_, init) => {
       const payload = JSON.parse(String(init?.body))
-      if (payload.turns || payload.sessionId === 'rejected')
+    if (payload.labels) return Response.json({ data: payload })
+      if (payload.turns || payload.sessionId === f.ids.id('rejected', 'session'))
         return new Response(null, { status: 422 })
-      return Response.json({ data: { sessionId: sid, turnId: payload.turnId, duplicate: false } })
+      return Response.json({ data: { sessionId: payload.sessionId, turnId: payload.turnId, duplicate: false } })
     },
   })
   assert.equal(failed.exitCode, 1)
@@ -507,6 +513,32 @@ test('one rejected session holds only its own fingerprint and cursor', async (t)
   const retry = await f.sync()
   assert.equal(retry.scan?.skipped, 1)
   assert.equal(retry.totalTurns, 1)
-  assert.equal(f.uploaded[0]?.sessionId, 'rejected')
+  assert.equal(f.uploaded[0]?.sessionId, f.ids.id('rejected', 'session'))
   assert.equal((await f.sync()).scan?.skipped, 2)
+})
+
+test('upgrade ignores every old checkpoint and backlog once, then skips the unchanged file', async (t) => {
+  const f = await fixture(t)
+  const old = path.dirname(f.paths.stateDir)
+  assert.equal(path.basename(f.paths.stateDir), 'v2')
+  await writeFile(f.file, complete('upgrade'))
+  // A valid previous snapshot for the exact same source file must not affect V2.
+  await f.sync()
+  for (const dir of ['scan-state', 'cursors']) {
+    await rename(path.join(f.paths.stateDir, dir), path.join(old, dir))
+  }
+  for (const dir of ['realtime-cursors', 'spool', 'dead-letter']) {
+    await mkdir(path.join(old, dir), { recursive: true })
+    await writeFile(path.join(old, dir, 'claude-code.json'), '{"old":"unmasked"}')
+  }
+  await writeFile(path.join(old, 'spool', '.retry-after-old'), String(Date.now() + 60000))
+  const fresh = await f.sync()
+  assert.equal(fresh.totalTurns, 1)
+  assert.equal(fresh.scan?.skipped, 0)
+  assert.equal(f.uploaded.length, 1)
+  assert.equal(f.uploaded[0]?.identityVersion, 2)
+  assert.equal(await new DiskSpoolStore(f.paths).count(), 0)
+  assert.equal((await f.sync()).scan?.skipped, 1)
+  assert.equal(f.uploaded.length, 0)
+  assert.equal(await readFile(path.join(old, 'spool', 'claude-code.json'), 'utf8'), '{"old":"unmasked"}')
 })

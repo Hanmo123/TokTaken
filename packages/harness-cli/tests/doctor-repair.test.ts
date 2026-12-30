@@ -50,10 +50,17 @@ async function fixture(t: TestContext, names = ['primary']) {
     },
     paths
   )
+  const config = await loadReporterConfig({ paths, env })
+  const stage = new TelemetryReporter({ config, spool, logger: { debug() {}, info() {}, warn() {}, error() {} } })
+  const enqueue = async (raw: Turn, name = 'primary') => {
+    const entries: import('@toktaken/harness-core').SpoolEntry[] = []
+    await stage.enqueueTurns([raw], { targetUpstreams: [name], onPersisted: (e) => entries.push(e) })
+    return entries[0]!
+  }
   const requests: string[] = []
   const fetchImpl: typeof fetch = async (url, init) => {
     requests.push(`${init?.method} ${url}`)
-    return Response.json({ data: { service: 'fixture' } })
+    return Response.json({ data: { service: 'toktaken-api' } })
   }
   const run = async (...args: string[]) => {
     let out = ''
@@ -84,18 +91,20 @@ async function fixture(t: TestContext, names = ['primary']) {
       })
     )
   }
-  return { paths, registry, env, spool, requests, fetchImpl, run, snapshot }
+  return { paths, registry, env, spool, enqueue, requests, fetchImpl, run, snapshot }
 }
 
 test('default and embedded doctor report mixed failures without modifying any reporter files', async (t) => {
-  const { paths, registry, env, spool, requests, fetchImpl, run, snapshot } = await fixture(t)
+  const { paths, registry, env, spool, enqueue, requests, fetchImpl, run, snapshot } = await fixture(t)
   await mkdir(paths.cursorDir, { recursive: true })
   await writeFile(path.join(paths.cursorDir, 'pi.json'), '{}')
-  await spool.enqueue(turn('pending'))
-  const dirty = turn('dirty\0id')
-  dirty.durationMs = 2_147_483_648
-  await spool.moveToDeadLetter(await spool.enqueue(dirty), 'HTTP_422: invalid timing')
-  const entry = await spool.enqueue(turn('retry'))
+  await enqueue(turn('pending'))
+  const dirty = turn('dirty')
+  const malformedTiming = await enqueue(dirty)
+  malformedTiming.payload.durationMs = Number.MAX_SAFE_INTEGER
+  await spool.moveToDeadLetter(malformedTiming, 'HTTP_422: invalid timing')
+  const entry = await enqueue(turn('retry'))
+  entry.deliveries!.primary!.attempts = 20
   await spool.moveToDeadLetter({ ...entry, attempts: 19 }, 'HTTP_500')
   const invalid = {
     'broken.json': '{"payload":',
@@ -109,25 +118,17 @@ test('default and embedded doctor report mixed failures without modifying any re
   const before = await snapshot()
   const { code, out } = await run()
   assert.equal(code, 0)
-  assert.match(out, /OK \(fixture/)
+  assert.match(out, /OK \(toktaken-api/)
   assert.match(out, /1 pending, 6 dead-letter/)
   assert.match(out, /Relay\s+:\s+stopped/)
   assert.match(out, /Harnesses/)
   assert.match(out, /6 files · 2 repairable · 4 unrepairable/)
-  assert.match(out, /legacy-nul=1/)
+  assert.doesNotMatch(out, /invalid timing/)
   assert.match(out, /out-of-range-timing=1/)
   assert.match(out, /retry-exhausted=1/)
-  assert.match(out, /HTTP_422: invalid timing/)
-  assert.match(out, /target=primary/)
   assert.match(out, /toktaken doctor --repair/)
-  for (const reason of [
-    'Malformed or truncated JSON',
-    'Missing payload',
-    'empty requests',
-    'is not configured',
-  ]) {
-    assert.ok(out.includes(reason), reason)
-  }
+  assert.doesNotMatch(out, /broken.json|tt-doctor-|tt_dev_fixture|invalid timing/)
+  assert.match(out, /corrupt-json=1/)
   assert.deepEqual(requests, ['GET https://primary.test/api/v1/health'])
   assert.deepEqual(await snapshot(), before)
   let embedded = ''
@@ -152,7 +153,7 @@ test('default and embedded doctor report mixed failures without modifying any re
   assert.equal(requests.length, 2)
   for (const [file, content] of Object.entries(invalid)) {
     assert.equal(await readFile(path.join(paths.deadLetterDir, file), 'utf8'), content)
-    assert.ok(repair.out.includes(file))
+    assert.ok(!repair.out.includes(file))
   }
   const after = await snapshot()
   assert.match((await run('--repair')).out, /0 repaired · 0 skipped · 4 unrepairable/)
@@ -162,21 +163,16 @@ test('default and embedded doctor report mixed failures without modifying any re
 })
 
 test('filtered doctor repair works offline and reporter flush sends only to the selected upstream', async (t) => {
-  const { paths, spool, env, requests, run } = await fixture(t, [
+  const { paths, spool, env, enqueue, requests, run } = await fixture(t, [
     'primary',
     'secondary',
     'tertiary',
   ])
-  const entry = await spool.enqueue(turn('multi'), {
-    deliveries: {
-      primary: { status: 'sent', attempts: 1 },
-      secondary: { status: 'dropped', attempts: 20 },
-      tertiary: { status: 'dropped', attempts: 3 },
-    },
-  })
-  for (const name of ['secondary', 'tertiary']) {
-    await spool.writeDeadLetterForUpstream(entry, name, 'server error')
-  }
+  const second = await enqueue(turn('multi'), 'secondary')
+  const entry = await enqueue(turn('multi'), 'tertiary')
+  await spool.writeDeadLetterForUpstream(second, 'secondary', 'HTTP_500')
+  await spool.writeDeadLetterForUpstream(entry, 'tertiary', 'HTTP_500')
+  await spool.remove(second.id)
   await spool.remove(entry.id)
   const sibling = path.join(paths.deadLetterDir, entry.id + '.tertiary.json')
   const before = await readFile(sibling)
@@ -193,7 +189,7 @@ test('filtered doctor repair works offline and reporter flush sends only to the 
     logger: { debug() {}, warn() {}, error() {}, info() {} },
     fetchImpl: async (url) => {
       calls.push(new URL(url.toString()).hostname)
-      return Response.json({ data: { sessionId: 'session', turnId: 'multi', duplicate: false } })
+      return Response.json({ data: { sessionId: second.payload.sessionId, turnId: second.payload.turnId, duplicate: false } })
     },
   })
   assert.equal((await reporter.flush()).sent, 1)
@@ -203,12 +199,12 @@ test('filtered doctor repair works offline and reporter flush sends only to the 
 })
 
 test('missing queues stay absent and malformed repair options never broaden the selection', async (t) => {
-  const { run, snapshot, spool } = await fixture(t)
+  const { run, snapshot, spool, enqueue } = await fixture(t)
   const initial = await snapshot()
   assert.match((await run()).out, /0 files · 0 repairable · 0 unrepairable/)
   assert.match((await run('--repair')).out, /0 repaired/)
   assert.deepEqual(await snapshot(), initial)
-  await spool.moveToDeadLetter(await spool.enqueue(turn('keep')), 'timeout')
+  await spool.moveToDeadLetter(await enqueue(turn('keep')), 'timeout')
   const before = await snapshot()
   for (const args of [
     ['--upstream', 'primary'],

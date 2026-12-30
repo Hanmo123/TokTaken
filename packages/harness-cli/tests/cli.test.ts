@@ -1,3 +1,4 @@
+import { identities } from './wire-fixture.js'
 import assert from 'node:assert/strict'
 import { access, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -85,7 +86,7 @@ describe('toktaken CLI', () => {
         async handleHook() {
           return {
             turns: [],
-            realtime: [{ requests: [{ requestId: 'disabled:r1', model: 'gpt-5.4', inputTokens: 1, outputTokens: 1 }] }],
+            realtime: [{ sessionId: 'disabled', requests: [{ requestId: 'disabled:r1', model: 'gpt-5.4', inputTokens: 1, outputTokens: 1 }] }],
             stdoutJson: {},
           }
         },
@@ -642,6 +643,7 @@ describe('toktaken CLI', () => {
 
       const ingestCalls: Array<{ url: string; auth: string | null }> = []
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         if (url.endsWith('/api/v1/health')) {
           return new Response(
@@ -828,6 +830,7 @@ describe('toktaken CLI', () => {
       const realtimeReceived: TelemetryRealtimeIngestInput[] = []
       const turnsReceived: string[] = []
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         if (url.endsWith('/api/v1/health')) {
           return new Response(
@@ -962,7 +965,7 @@ describe('toktaken CLI', () => {
         await new Promise((r) => setTimeout(r, 20))
       }
       assert.equal(realtimeReceived.length, 1)
-      assert.equal(realtimeReceived[0]?.requests[0]?.requestId, `${convId}:step:1`)
+      assert.equal(realtimeReceived[0]?.requests[0]?.requestId, (await identities(paths, env)).request(convId, `${convId}:step:1`))
 
       // 4. Invoke `hook antigravity-cli Stop --sync` -> routes spool flush through RelayServer!
       assert.equal(
@@ -982,7 +985,7 @@ describe('toktaken CLI', () => {
         }),
         0
       )
-      assert.deepEqual(turnsReceived, [`${convId}:t:0`])
+      assert.deepEqual(turnsReceived, [(await identities(paths, env)).id(`${convId}:t:0`)])
 
       // 5. `toktaken relay stop` shuts down the running relay cleanly.
       let stopOut = ''
@@ -1084,6 +1087,7 @@ describe('toktaken CLI', () => {
 
       const receivedHarnesses: string[] = []
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>
 
@@ -1219,6 +1223,7 @@ describe('toktaken CLI', () => {
       const receivedTurnIds = new Set<string>()
       let peakSpoolFiles = 0
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const spoolFiles = await readdir(paths.spoolDir).catch(() => [])
         const jsonCount = spoolFiles.filter((name) => name.endsWith('.json')).length
         if (jsonCount > peakSpoolFiles) {
@@ -1288,7 +1293,7 @@ describe('toktaken CLI', () => {
       assert.match(out1, /100% · 1,250\/1,250 · 剩余 0/)
 
       // Verify all 625 session cursors persisted and a second incremental sync finds 0 new turns.
-      const cursorStore = new FileCursorStore(paths.cursorDir)
+      const cursorStore = new FileCursorStore(paths.cursorDir, { configDir: paths.configDir })
       assert.equal((await cursorStore.getSession('codex', 'codex-sess-0000'))?.lastStepIndex, 2)
       assert.equal((await cursorStore.getSession('codex', 'codex-sess-0312'))?.lastStepIndex, 2)
       assert.equal((await cursorStore.getSession('codex', 'codex-sess-0624'))?.lastStepIndex, 2)
@@ -1332,6 +1337,7 @@ describe('toktaken CLI', () => {
       let batchCalls = 0
 
       const mockFetch: typeof fetch = async (_input, init) => {
+        if (String(_input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         batchCalls += 1
         if (failRequests || batchCalls === 2) {
           return new Response(
@@ -1386,7 +1392,7 @@ describe('toktaken CLI', () => {
       assert.match(failedOut, /提前中断/)
 
       // Chunk 1 sessions (s0, s1) committed; chunks 2 & 3 sessions (s2, s3, s4) NOT committed.
-      const cursorStore = new FileCursorStore(paths.cursorDir)
+      const cursorStore = new FileCursorStore(paths.cursorDir, { configDir: paths.configDir })
       assert.ok(await cursorStore.getSession('pi', 'pi-sess-0000'))
       assert.ok(await cursorStore.getSession('pi', 'pi-sess-0001'))
       assert.equal(await cursorStore.getSession('pi', 'pi-sess-0002'), null)
@@ -1457,6 +1463,7 @@ describe('toktaken CLI', () => {
       const stagingDelivered: string[] = []
 
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         const body = JSON.parse(String(init?.body)) as {
           turns: TelemetryTurnIngestInput[]
@@ -1517,7 +1524,7 @@ describe('toktaken CLI', () => {
       assert.equal(stagingSummary?.remaining, 12)
 
       // Cursors were NOT advanced because staging still has undelivered turns.
-      const cursorStore = new FileCursorStore(paths.cursorDir)
+      const cursorStore = new FileCursorStore(paths.cursorDir, { configDir: paths.configDir })
       assert.equal(await cursorStore.getSession('opencode', 'opencode-sess-0000'), null)
 
       // Once staging recovers, a plain spool flush drains all 12 turns to staging without re-sending to prod.
@@ -1732,7 +1739,7 @@ describe('toktaken CLI', () => {
       assert.match(doctorOut, /plugin version mismatch/)
       assert.match(doctorOut, /检测到 2 个已安装的 Harness 插件与当前 CLI/)
 
-      // 4. `toktaken update` updates ONLY the 2 outdated installed harnesses
+      // 4. `toktaken update` refreshes all installed V1 integrations once, including same-version runners
       let updateOut = ''
       const updateCode = await runCli({
         argv: ['update'],
@@ -1747,8 +1754,8 @@ describe('toktaken CLI', () => {
       assert.equal(updateCode, 0)
       assert.match(updateOut, /Antigravity CLI\s+antigravity-cli\s+v0\.1\.0 -> v/)
       assert.match(updateOut, /Claude Code\s+claude-code\s+unknown -> v/)
-      assert.doesNotMatch(updateOut, /\bcodex\b/)
-      assert.match(updateOut, /Updated 2 Harness Plugins/)
+      assert.match(updateOut, /\bcodex\b/)
+      assert.match(updateOut, /Updated 3 Harness Plugins/)
 
       // Also verify `install all` is concise by default and only shows file paths with `--verbose`
       let installAllOut = ''
@@ -1972,6 +1979,7 @@ it('estimates the legacy cutoff across a Codex rollout and uploads the whole tur
       },
       fetchImpl: async (_, init) => {
         const turn = JSON.parse(String(init?.body))
+    if (turn.labels) return Response.json({ data: turn })
         turns.push(turn)
         return Response.json({
           data: {
@@ -1992,8 +2000,8 @@ it('estimates the legacy cutoff across a Codex rollout and uploads the whole tur
   assert.equal(await sync(), 0)
   assert.equal(await sync(), 0)
   assert.equal(turns.length, 1)
-  assert.equal(turns[0]!.turnId, 'session:turn')
+  assert.equal(turns[0]!.turnId, (await identities(paths, env)).id('session:turn'))
   assert.equal(turns[0]!.requests.length, 1201)
-  assert.equal(turns[0]!.requests.at(-1)?.requestId, 'session:resp-1200')
+  assert.equal(turns[0]!.requests.at(-1)?.requestId, (await identities(paths, env)).request('session', 'session:resp-1200'))
   assert.equal(turns[0]!.requests.at(-1)?.sequence, 1200)
 })
