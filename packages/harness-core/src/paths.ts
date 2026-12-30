@@ -78,3 +78,11 @@ export function resolveReporterPaths(options: PathOptions = {}): ReporterPaths {
     logFile: path.join(stateRoot, 'logs', 'reporter.log'),
   }
 }
+
+/** Supply a stable local upstream/account ID, independent of credentials and URLs. */
+export function resolveMaskKeyPath(upstreamId: string, options: PathOptions = {}): string {
+  if (!/^[a-zA-Z0-9_-]+$/.test(upstreamId) || /^(con|prn|aux|nul|com\d|lpt\d)$/i.test(upstreamId)) {
+    throw new Error('Invalid local upstream ID')
+  }
+  return path.join(resolveReporterPaths(options).configDir, 'privacy', upstreamId, 'mask.key')
+}

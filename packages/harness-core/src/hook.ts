@@ -1,5 +1,8 @@
 // Shared hook and adapter dependencies. Keep server and WebSocket modules off this path.
 export * from './client.js'
+export * from './identity.js'
+export * from './project-mask.js'
+export * from './mask-key.js'
 export * from './config.js'
 export * from './cursor-store.js'
 export * from './logger.js'
