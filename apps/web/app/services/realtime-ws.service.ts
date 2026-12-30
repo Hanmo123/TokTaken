@@ -111,7 +111,9 @@ export class RealtimeTelemetryWsManager {
     socket.onmessage = (event) => {
       if (this.ws !== socket) return
       const msg = rt.parseRealtimeServerMessage(event.data)
-      if (!msg || msg.type === 'pong') return
+      if (!msg) return
+      this.scheduler.clearPongTimeout()
+      if (msg.type === 'pong') return
       if (msg.type === 'error' && !msg.scope) {
         if (!delivered) this.setState('fallback')
         return
@@ -166,7 +168,23 @@ export class RealtimeTelemetryWsManager {
   private retryConnect = (): void =>
     this.scheduler.scheduleReconnect(() => this.registry.size > 0 && this.connect())
   private startPing = (): void =>
-    this.scheduler.resetPing(() => this.send({ type: 'ping', ts: Date.now() }))
+    this.scheduler.resetPing(() => {
+      const socket = this.ws
+      if (!socket || socket.readyState !== WebSocket.OPEN) return
+      this.send({ type: 'ping', ts: Date.now() })
+      this.scheduler.schedulePongTimeout(() => this.handleHeartbeatTimeout(socket))
+    })
+
+  private handleHeartbeatTimeout(socket: WebSocket): void {
+    if (this.ws !== socket) return
+    this.ws = null
+    this.registry.clearBaselines()
+    this.scheduler.stopPing()
+    this.scheduler.clear('hidden')
+    rt.detachAndCloseWebSocket(socket)
+    this.setState('fallback')
+    if (this.registry.size > 0 && !rt.isDocumentHidden()) this.retryConnect()
+  }
   private requestBaseline(entry: rt.RealtimeSubscription): void {
     delete entry.latest
     entry.epoch = ++this.epoch

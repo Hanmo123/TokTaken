@@ -186,3 +186,46 @@ test('late HTTP fallback cannot overwrite WebSocket data in TanStack Query', asy
   assert.deepEqual(queryClient.getQueryData(key), live.data)
   queryClient.clear()
 })
+
+test('half-open WebSocket transitions to HTTP fallback on pong timeout and recovers via reconnect', (t) => {
+  const { manager, sockets, received } = harness(t)
+  const states = []
+  manager.onStatusChange((next) => states.push(next))
+
+  manager.subscribe(personal)
+  const [firstSocket] = sockets
+  firstSocket.open()
+  const [sub1] = firstSocket.sent
+  firstSocket.deliver(snapshot(sub1, 10))
+  assert.equal(manager.getState(), 'connected')
+
+  // First heartbeat receives pong -> socket stays healthy and connected
+  t.mock.timers.tick(45_000)
+  assert.equal(firstSocket.sent.at(-1).type, 'ping')
+  firstSocket.deliver({ type: 'pong', ts: Date.now() })
+  t.mock.timers.tick(10_000)
+  assert.equal(manager.getState(), 'connected')
+  assert.equal(sockets.length, 1)
+
+  // Second heartbeat gets NO response (half-open TCP) -> drops stale socket & enters HTTP fallback
+  t.mock.timers.tick(35_000)
+  assert.equal(firstSocket.sent.at(-1).type, 'ping')
+  t.mock.timers.tick(10_000)
+  assert.equal(firstSocket.readyState, 3)
+  assert.equal(manager.getState(), 'fallback')
+  assert.ok(states.includes('fallback'))
+
+  // Late frames on the detached stale socket are safely ignored
+  assert.equal(firstSocket.onmessage, null)
+
+  // Backoff timer opens a replacement socket, re-subscribes, and returns to connected
+  t.mock.timers.tick(1_000)
+  assert.equal(sockets.length, 2)
+  const secondSocket = sockets[1]
+  secondSocket.open()
+  const [sub2] = secondSocket.sent
+  assert.equal(sub2.type, 'subscribe')
+  secondSocket.deliver(snapshot(sub2, 42))
+  assert.equal(manager.getState(), 'connected')
+  assert.equal(received.at(-1).data.totals.totalTokens, 42)
+})
