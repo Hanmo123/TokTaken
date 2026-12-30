@@ -326,6 +326,12 @@ const routes = {
     tokens: [[0,"api"],[0,"v1"],[0,"me"],[0,"projects"]],
     types: placeholder as Registry['projects.index']['types'],
   },
+  'projects.show': {
+    methods: ["GET","HEAD"],
+    pattern: '/api/v1/me/projects/:projectId',
+    tokens: [[0,"api"],[0,"v1"],[0,"me"],[0,"projects"],[1,"projectId"]],
+    types: placeholder as Registry['projects.show']['types'],
+  },
   'projects.update': {
     methods: ["PATCH"],
     pattern: '/api/v1/me/projects/:projectId',

@@ -103,6 +103,7 @@ export interface ApiDefinition {
   }
   projects: {
     index: typeof routes['projects.index']
+    show: typeof routes['projects.show']
     update: typeof routes['projects.update']
   }
   ingest: {

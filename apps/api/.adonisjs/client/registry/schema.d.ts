@@ -697,6 +697,19 @@ export interface Registry {
       rawResponse: ExtractRawResponse<Awaited<ReturnType<import('#controllers/projects_controller').default['index']>>> | { status: 422; response: { errors: SimpleError[] } }
     }
   }
+  'projects.show': {
+    methods: ["GET","HEAD"]
+    pattern: '/api/v1/me/projects/:projectId'
+    types: {
+      body: {}
+      paramsTuple: [ParamValue]
+      params: { projectId: ParamValue }
+      query: ExtractQueryForGet<InferInput<(typeof import('#validators/project').projectParamsValidator)>>
+      response: ExtractResponse<Awaited<ReturnType<import('#controllers/projects_controller').default['show']>>>
+      errorResponse: ExtractErrorResponse<Awaited<ReturnType<import('#controllers/projects_controller').default['show']>>> | { status: 422; response: { errors: SimpleError[] } }
+      rawResponse: ExtractRawResponse<Awaited<ReturnType<import('#controllers/projects_controller').default['show']>>> | { status: 422; response: { errors: SimpleError[] } }
+    }
+  }
   'projects.update': {
     methods: ["PATCH"]
     pattern: '/api/v1/me/projects/:projectId'

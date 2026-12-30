@@ -57,6 +57,7 @@ export type ScannedRoutes = {
     'analytics.organization': { paramsTuple: [ParamValue]; params: {'id': ParamValue} }
     'telemetry.labels': { paramsTuple?: []; params?: {} }
     'projects.index': { paramsTuple?: []; params?: {} }
+    'projects.show': { paramsTuple: [ParamValue]; params: {'projectId': ParamValue} }
     'projects.update': { paramsTuple: [ParamValue]; params: {'projectId': ParamValue} }
     'ingest.realtime.store': { paramsTuple?: []; params?: {} }
     'ingest.turns.store': { paramsTuple?: []; params?: {} }
@@ -95,6 +96,7 @@ export type ScannedRoutes = {
     'analytics.personal': { paramsTuple?: []; params?: {} }
     'analytics.organization': { paramsTuple: [ParamValue]; params: {'id': ParamValue} }
     'projects.index': { paramsTuple?: []; params?: {} }
+    'projects.show': { paramsTuple: [ParamValue]; params: {'projectId': ParamValue} }
   }
   HEAD: {
     'health.show': { paramsTuple?: []; params?: {} }
@@ -129,6 +131,7 @@ export type ScannedRoutes = {
     'analytics.personal': { paramsTuple?: []; params?: {} }
     'analytics.organization': { paramsTuple: [ParamValue]; params: {'id': ParamValue} }
     'projects.index': { paramsTuple?: []; params?: {} }
+    'projects.show': { paramsTuple: [ParamValue]; params: {'projectId': ParamValue} }
   }
   POST: {
     'auth.logout': { paramsTuple?: []; params?: {} }
