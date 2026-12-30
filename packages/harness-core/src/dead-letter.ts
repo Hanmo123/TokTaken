@@ -1,9 +1,14 @@
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { TURN_DURATION_SOURCES, type TelemetryTurnIngestInput as Turn } from '@toktaken/shared'
+import {
+  isTelemetryTiming,
+  TURN_DURATION_SOURCES,
+  type TelemetryTurnIngestInput as Turn,
+} from '@toktaken/shared'
 import { sanitizeTurnPayload, toValidIsoTimestamp } from './normalizer.js'
-import { computeLegacyTurnHash, computeTurnHash, DiskSpoolStore, isSafeSpoolId } from './spool.js'
+import { isWireTurn } from './wire.js'
+import { safeErrorCode, computeTurnHash, DiskSpoolStore, isSafeSpoolId } from './spool.js'
 import type {
   ReporterPaths,
   ResolvedUpstreamConfig,
@@ -13,7 +18,7 @@ import type {
 
 type DeadLetterOptions = {
   paths: Pick<ReporterPaths, 'spoolDir' | 'deadLetterDir'>
-  upstreams: readonly Pick<ResolvedUpstreamConfig, 'name' | 'enabled'>[]
+  upstreams: readonly Pick<ResolvedUpstreamConfig, 'name' | 'enabled' | 'localId'>[]
 }
 type Archive = SpoolEntry & { failedUpstream?: string }
 
@@ -93,18 +98,11 @@ async function processDeadLetters(
         continue
       }
       const hash = computeTurnHash(payload)
-      const rawHash = computeTurnHash(record.payload)
-      const legacyHash = computeLegacyTurnHash(payload)
-      const legacyRawHash = computeLegacyTurnHash(record.payload)
       let existing: SpoolEntry | undefined
       if (activeById.has(record.id)) {
         existing = await readActive(paths.spoolDir, record.id, payload, true)
       } else {
-        const candidateIds = new Set<string>()
-        for (const h of [hash, rawHash, legacyHash, legacyRawHash]) {
-          for (const cid of activeByHash.get(h) ?? []) candidateIds.add(cid)
-        }
-        for (const cid of candidateIds) {
+        for (const cid of activeByHash.get(hash) ?? []) {
           const matched = await readActive(paths.spoolDir, cid, payload, false)
           if (matched) {
             existing = matched
@@ -114,29 +112,14 @@ async function processDeadLetters(
       }
       item.status = 'repairable'
       if (!writer) continue
-      const entry = mergeEntry(existing, record, payload, selected, upstreams)
+      const entry = mergeEntry(existing, record, payload, selected)
 
-      // A legacy archive may cover several dropped targets in a single file.
-      // Retain the original payload and the unselected failures atomically.
-      const partial = selected.length !== item.targets.length
-      const remaining = partial
-        ? {
-            ...record,
-            deliveries: Object.fromEntries(
-              Object.entries(record.deliveries!).filter(([name]) => !selected.includes(name))
-            ),
-          }
-        : undefined
-      // Even if cleanup fails after the write, subsequent archives must re-read
-      // this spool file before merging another target into the same turn.
-      indexActive(entry.id, hash, rawHash, legacyHash, legacyRawHash)
-      await writer.commitDeadLetterRepair(entry, file, original, remaining)
+      indexActive(entry.id, hash)
+      await writer.commitDeadLetterRepair(entry, file, original)
       item.status = 'repaired'
-      item.explanation = partial
-        ? `Restored ${selected.join(', ')}. Other failures remain archived.`
-        : existing
-          ? 'Merged with the existing spool entry.'
-          : 'Restored to the spool.'
+      item.explanation = existing
+        ? 'Merged with the existing spool entry.'
+        : 'Restored to the spool.'
     } catch (error) {
       if (error instanceof InvalidRecord) {
         item.categories.push(error.category)
@@ -144,7 +127,7 @@ async function processDeadLetters(
       } else {
         item.status = item.status === 'repairable' ? 'failed' : 'unrepairable'
         item.categories.push(item.status === 'failed' ? 'repair-failed' : 'unreadable')
-        item.explanation = error instanceof Error ? error.message : 'File operation failed.'
+        item.explanation = 'File operation failed.'
       }
     }
   }
@@ -217,8 +200,7 @@ function parseRecord(
     throw new InvalidRecord('corrupt-json', 'Malformed or truncated JSON.')
   }
   if (!isObject(parsed)) throw new InvalidRecord('invalid-record', 'Expected a JSON object.')
-  if (typeof parsed.lastError === 'string') item.failureReason = parsed.lastError
-  if (typeof parsed.failedUpstream === 'string') item.targets = [parsed.failedUpstream]
+  if (typeof parsed.lastError === 'string') item.failureReason = safeErrorCode(parsed.lastError)
   if (!isObject(parsed.payload))
     throw new InvalidRecord('missing-payload', 'Missing payload object.')
   if (!isSafeSpoolId(parsed.id))
@@ -230,32 +212,22 @@ function parseRecord(
     if (typeof record.failedUpstream !== 'string' || !record.failedUpstream.trim()) {
       throw new InvalidRecord('invalid-record', 'Invalid failedUpstream field.')
     }
-  } else if (item.file.startsWith(record.id + '.') && item.file !== record.id + '.json') {
-    // Configured names are filename-safe and can themselves contain dots.
-    item.targets = [item.file.slice(record.id.length + 1, -5)]
-  } else if (states.length) {
-    item.targets = states.filter(([, s]) => s.status === 'dropped').map(([name]) => name)
-    const pending = states.filter(([, s]) => s.status === 'pending')
-    if (!item.targets.length && pending.length === 1) item.targets = [pending[0]![0]]
-  } else if (upstreams.length === 1) {
-    item.targets = [upstreams[0]!.name]
   }
-  if (!item.targets.length) {
-    throw new InvalidRecord(
-      'ambiguous-upstream',
-      'Cannot identify a failed target without guessing.'
-    )
-  }
+  if (states.length !== 1 || (record.failedUpstream && record.failedUpstream !== states[0]?.[0]))
+    throw new InvalidRecord('ambiguous-upstream', 'A V2 archive must have one target.')
+  item.targets = [states[0]![0]]
   for (const name of item.targets) {
     const state = record.deliveries?.[name]
     if (!item.failureReason && typeof state?.lastError === 'string')
-      item.failureReason = state.lastError
+      item.failureReason = safeErrorCode(state.lastError)
     if (state?.status === 'sent' || state?.status === 'duplicate') {
       throw new InvalidRecord('already-delivered', `Upstream "${name}" already confirmed delivery.`)
     }
     const target = upstreams.find((u) => u.name === name)
     if (!target)
       throw new InvalidRecord('unconfigured-upstream', `Upstream "${name}" is not configured.`)
+    if (!record.upstreamId || record.upstreamId !== target.localId)
+      throw new InvalidRecord('unconfigured-upstream', 'Upstream binding changed.')
     if (!target.enabled)
       throw new InvalidRecord('disabled-upstream', `Upstream "${name}" is disabled.`)
   }
@@ -290,9 +262,6 @@ function validId(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0
 }
 
-// Legacy dead letters can contain timings rejected by signed 32-bit storage.
-// Keep that compatibility rule local to recovery, including for otherwise valid long durations.
-const MAX_LEGACY_MS = 2_147_483_647
 function normalizedPayload(raw: Turn): Turn {
   for (const key of ['sessionId', 'turnId', 'harness'] as const) {
     if (!validId(raw[key])) {
@@ -337,15 +306,12 @@ function normalizedPayload(raw: Turn): Turn {
   ) {
     throw new InvalidRecord('invalid-payload', 'Invalid turn status or duration source.')
   }
+  if (!isWireTurn(raw)) throw new InvalidRecord('invalid-identity', 'Not a V2 payload.')
   let payload: Turn
   try {
     payload = sanitizeTurnPayload(raw)
   } catch {
     throw new InvalidRecord('invalid-payload', 'Cannot normalize the recorded payload.')
-  }
-  if (raw.durationMs > MAX_LEGACY_MS) {
-    payload.durationMs = 0
-    payload.durationSource = 'unknown'
   }
   for (const req of payload.requests) {
     if (!validUsage(req.usage)) {
@@ -354,26 +320,14 @@ function normalizedPayload(raw: Turn): Turn {
         'Normalized token usage exceeds the safe integer range.'
       )
     }
-    if (req.durationMs > MAX_LEGACY_MS) req.durationMs = 0
-    if (req.ttftMs != null && req.ttftMs > MAX_LEGACY_MS) req.ttftMs = null
   }
   return payload
-}
-
-function containsNul(value: unknown): boolean {
-  if (typeof value === 'string') return value.includes('\0')
-  if (Array.isArray(value)) return value.some(containsNul)
-  return (
-    isObject(value) &&
-    Object.entries(value).some(([key, v]) => key.includes('\0') || containsNul(v))
-  )
 }
 
 function classify(record: Archive, payload: Turn, item: DeadLetterDiagnostic): string[] {
   const raw = record.payload
   const categories: string[] = []
-  if (containsNul(raw)) categories.push('legacy-nul')
-  const invalidTime = (ms: unknown) => ms != null && (!validCount(ms) || ms > MAX_LEGACY_MS)
+  const invalidTime = (ms: unknown) => ms != null && !isTelemetryTiming(ms)
   if (
     invalidTime(raw.durationMs) ||
     raw.requests.some((req) => invalidTime(req.durationMs) || invalidTime(req.ttftMs))
@@ -429,21 +383,12 @@ function mergeEntry(
   existing: SpoolEntry | undefined,
   record: Archive,
   payload: Turn,
-  selected: string[],
-  upstreams: DeadLetterOptions['upstreams']
+  selected: string[]
 ): SpoolEntry {
   const deliveries: Record<string, SpoolTargetDelivery> = Object.create(null)
-  if (existing && !existing.deliveries) {
-    // Legacy active entries implicitly targeted every enabled upstream.
-    for (const u of upstreams) {
-      if (u.enabled) deliveries[u.name] = { status: 'pending', attempts: existing.attempts }
-    }
-  }
-  // A dead-letter snapshot may predate sibling acknowledgements. Never resurrect
-  // pending siblings from the archive. The active spool has the latest state.
-  for (const [name, state] of Object.entries(record.deliveries ?? {})) {
-    if (state.status !== 'pending') deliveries[name] = state
-  }
+  if (existing && record.upstreamId !== existing.upstreamId)
+    throw new InvalidRecord('spool-conflict', 'Different upstream binding.')
+  // Keep any newer confirmation from an interrupted repair.
   Object.assign(deliveries, existing?.deliveries)
   for (const name of selected) {
     const status = deliveries[name]?.status
@@ -454,6 +399,7 @@ function mergeEntry(
     ? { ...existing, deliveries }
     : {
         id: record.id,
+        upstreamId: record.upstreamId!,
         harness: payload.harness,
         createdAt: typeof record.createdAt === 'string' ? record.createdAt : payload.endedAt,
         attempts: 0,

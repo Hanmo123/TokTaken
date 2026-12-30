@@ -1,5 +1,7 @@
+import { setTimeout as wait } from 'node:timers/promises'
 import { spawn } from 'node:child_process'
 import type { TelemetryTurnIngestInput } from '@toktaken/shared'
+import { E_CLIENT_UPGRADE_REQUIRED, isWireId, type WireId } from '@toktaken/shared'
 import {
   IngestHttpError,
   TokTakenIngestClient,
@@ -8,12 +10,10 @@ import {
   validateTurnAck,
   type TokTakenTransportClient,
 } from './client.js'
-import { DEFAULT_UPSTREAM_NAME, normalizeUpstreamName } from './config.js'
-import {
-  LEGACY_TURN_REQUEST_LIMIT,
-  sanitizedTurnIdentity,
-  sanitizeTurnPayload,
-} from './normalizer.js'
+import { DEFAULT_UPSTREAM_NAME, normalizeUpstreamName, validLocalId, validMode } from './config.js'
+import { sanitizedTurnIdentity } from './normalizer.js'
+import { transformTurnToV2, upstreamMaskKey } from './wire.js'
+import { ProjectLabelStore } from './project-label-store.js'
 import { DiskSpoolStore, isPendingForUpstream } from './spool.js'
 import type {
   FlushProgress,
@@ -82,19 +82,6 @@ function* splitByBodySize(items: PreparedFlushItem[]): Generator<PreparedFlushIt
   if (batch.length) yield batch
 }
 
-// A proxy body limit or an older server's array validator can reject a complete turn.
-// Keep it recoverable without splitting the logical turn or blocking unrelated spool items.
-function isTurnSizeRejection(error: IngestHttpError, turn: TelemetryTurnIngestInput): boolean {
-  if (error.status === 413) return true
-  return (
-    error.status === 422 &&
-    turn.requests.length > LEGACY_TURN_REQUEST_LIMIT &&
-    (error.code === 'HTTP_422' ||
-      error.code === 'E_VALIDATION_ERROR' ||
-      error.code === 'E_VALIDATION_FAILURE')
-  )
-}
-
 interface PreparedFlushItem {
   entry: SpoolEntry
   deliveries: Record<string, SpoolTargetDelivery>
@@ -105,7 +92,7 @@ function selectSample(items: PreparedFlushItem[], name: string): PreparedFlushIt
   return items.reduce((best, item) => {
     const a = best.deliveries[name]!.lastAttemptAt ?? ''
     const b = item.deliveries[name]!.lastAttemptAt ?? ''
-    return b < a || (a === b && item.entry.payload.turnId > best.entry.payload.turnId) ? item : best
+    return b <= a ? item : best
   })
 }
 
@@ -122,6 +109,13 @@ export interface TelemetryReporterOptions {
 }
 
 export interface EnqueueTurnsOptions {
+  /** Join ACKs drained before source discovery without rehashing or persisting raw IDs. */
+  onPrepared?: (
+    source: TelemetryTurnIngestInput,
+    payload: TelemetryTurnIngestInput,
+    target: string
+  ) => boolean
+  onPersisted?: (entry: SpoolEntry) => void
   /** Restrict enqueued turns to specific upstream name(s) instead of all enabled upstreams. */
   targetUpstreams?: readonly string[]
   /** Optional progress callback invoked while staging turns into the local spool. */
@@ -129,6 +123,9 @@ export interface EnqueueTurnsOptions {
 }
 
 export interface FlushOptions {
+  historical?: boolean
+  /** Drain labels once at the end of a multi-chunk sync. */
+  deferLabels?: boolean
   run?: FlushRun
   /** Final per-target disposition after persistence, including confirmations from earlier runs. */
   onDelivery?: (
@@ -154,6 +151,7 @@ export class TelemetryReporter {
   private readonly logger: ReporterLogger
   private readonly allUpstreams: ResolvedUpstreamConfig[]
   private readonly clientByUpstream: Map<string, TokTakenTransportClient>
+  private readonly projectLabelStore: ProjectLabelStore
 
   constructor(options: TelemetryReporterOptions) {
     this.config = options.config
@@ -161,6 +159,7 @@ export class TelemetryReporter {
     this.logger = options.logger
     this.allUpstreams = resolveConfiguredUpstreams(options.config)
     this.clientByUpstream = new Map()
+    this.projectLabelStore = new ProjectLabelStore(options.spool.stateDirectory())
 
     const primaryName =
       this.allUpstreams.find((u) => u.primary)?.name ??
@@ -251,39 +250,86 @@ export class TelemetryReporter {
 
     const skippedCount = total - validTurns.length
     let rejected = 0
-    const persisted = await this.spool.enqueueBatch(validTurns, {
-      sanitize: true,
-      targetUpstreams: targets,
-      onRejected: () => {
-        rejected += 1
-      },
-      ...(options.onProgress
-        ? {
-            onProgress: (step) => {
-              const completed = Math.min(total, step.completed + skippedCount)
-              options.onProgress?.({
-                completed,
-                total,
-                remaining: Math.max(0, total - completed),
-              })
-            },
-          }
-        : {}),
-    })
-
-    for (const entry of persisted) {
-      const id = sanitizedTurnIdentity(entry.payload)
-      persistedTurnKeys.add(JSON.stringify([id.harness, id.sessionId, id.turnId]))
+    const persistedSources = new Map<string, Set<string>>()
+    const queuedSources = new Set<string>()
+    for (const upstream of this.allUpstreams.filter((item) => targets.includes(item.name))) {
+      if (!validMode(upstream.projectNameMode) || !validLocalId(upstream.localId)) {
+        rejected += validTurns.length
+        this.logger.error('Telemetry paused because the project-name mode is invalid', {
+          upstream: upstream.name,
+        })
+        continue
+      }
+      let key: Uint8Array
+      try {
+        key = await upstreamMaskKey(upstream)
+      } catch {
+        rejected += validTurns.length
+        this.logger.error('Telemetry paused because the local privacy key is unavailable', {
+          upstream: upstream.name,
+        })
+        continue
+      }
+      const transformed: TelemetryTurnIngestInput[] = []
+      const sourceByWire = new Map<string, TelemetryTurnIngestInput>()
+      const desiredLabels = new Map<WireId, string | null>()
+      for (const turn of validTurns) {
+        const result = transformTurnToV2(turn, key, upstream.projectNameMode, (reason) =>
+          this.logger.warn('Dropped request', { reason })
+        )
+        if (!result.ok) {
+          rejected += 1
+          this.logger.warn('Dropped telemetry item during local identity conversion', {
+            reason: result.reason,
+            upstream: upstream.name,
+          })
+          continue
+        }
+        if (options.onPrepared?.(turn, result.payload, upstream.name) === false) continue
+        transformed.push(result.payload)
+        sourceByWire.set(wireTurnKey(result.payload), turn)
+        if (isWireId(result.payload.projectId)) {
+          desiredLabels.set(result.payload.projectId, result.projectLabel ?? null)
+        }
+      }
+      const persisted = await this.spool.enqueueBatch(transformed, {
+        upstreamId: upstream.localId,
+        targetUpstreams: [upstream.name],
+        onRejected: () => {
+          rejected += 1
+        },
+      })
+      if (desiredLabels.size) {
+        await this.projectLabelStore
+          .stage(upstream, desiredLabels)
+          .catch(() => this.logger.warn('Could not stage project labels'))
+      }
+      for (const entry of persisted) {
+        const source = sourceByWire.get(wireTurnKey(entry.payload))
+        if (!source) continue
+        const raw = sanitizedTurnIdentity(source)
+        const keyForRaw = JSON.stringify(raw)
+        const sourceKey = JSON.stringify([raw.harness, raw.sessionId, raw.turnId])
+        const saved = persistedSources.get(sourceKey) ?? new Set<string>()
+        saved.add(upstream.name)
+        persistedSources.set(sourceKey, saved)
+        queuedSources.add(keyForRaw)
+        options.onPersisted?.(entry)
+      }
     }
+    for (const [key, saved] of persistedSources)
+      if (saved.size === targets.length) persistedTurnKeys.add(key)
+    const completed = Math.min(total, skippedCount + queuedSources.size)
+    options.onProgress?.({ completed, total, remaining: total - completed })
 
     if (rejected > 0) {
-      this.logger.warn(
-        'Spool capacity reached; rejected new turns without advancing session cursors',
-        { rejected, persisted: persisted.length }
-      )
+      this.logger.warn('Rejected new turns without advancing session cursors', {
+        rejected,
+        persisted: queuedSources.size,
+      })
     }
 
-    return { queued: persisted.length, rejected, persistedTurnKeys }
+    return { queued: queuedSources.size, rejected, persistedTurnKeys }
   }
 
   async enqueueTurns(
@@ -300,21 +346,45 @@ export class TelemetryReporter {
       return { status: 'skipped', turnId: turn.turnId }
     }
 
-    const entry = await this.spool.enqueue(turn, {
-      sanitize: true,
-      targetUpstreams: targets.map((u) => u.name),
+    const entries: SpoolEntry[] = []
+    const { queued, rejected } = await this.enqueueTurnsDetailed([turn], {
+      onPersisted: (entry) => entries.push(entry),
     })
+    if (!queued) return { status: 'skipped', turnId: turn.turnId }
     const run = new FlushRun()
-    const summary = await this.flushEntries([entry], targets, { run })
+    const summary = await this.flushEntries(entries, targets, { run })
     const error = targets.map((u) => run.state(u.name).lastError).find(Boolean)
-    const status = summary.deferred
-      ? 'spooled'
-      : summary.dropped
-        ? 'skipped'
-        : summary.sent
-          ? 'sent'
-          : 'duplicate'
+    const status =
+      summary.deferred || rejected
+        ? 'spooled'
+        : summary.dropped
+          ? 'skipped'
+          : summary.sent
+            ? 'sent'
+            : 'duplicate'
     return { status, turnId: sanitizedTurnIdentity(turn).turnId, ...(error ? { error } : {}) }
+  }
+
+  async flushProjectLabels(targets = this.getEnabledUpstreams()) {
+    if (this.config.disabled) return
+    await Promise.all(
+      targets.map(async (upstream) => {
+        if (!validLocalId(upstream.localId) || !validMode(upstream.projectNameMode)) return
+        if (!upstream.enabled) return
+        try {
+          if (
+            (await this.spool.upgradeRequired(upstream.localId)) ||
+            (await this.spool.isRateLimited(upstream.localId))
+          )
+            return
+          await this.projectLabelStore.flush(upstream, this.clientByUpstream.get(upstream.name)!)
+        } catch (error) {
+          if (isUpgradeError(error))
+            await this.pause(new FlushRun().state(upstream.name), upstream.name, error)
+          else this.logger.warn('Project label registration deferred')
+        }
+      })
+    )
   }
 
   async flush(options: FlushOptions = {}): Promise<FlushSummary> {
@@ -330,7 +400,7 @@ export class TelemetryReporter {
     const configured = new Set(this.allUpstreams.map((u) => u.name))
     const stats = targets.map(({ name, apiUrl }): UpstreamFlushSummary => ({
       name,
-      apiUrl,
+      apiUrl: new URL(apiUrl).origin,
       sent: 0,
       duplicates: 0,
       deferred: 0,
@@ -361,7 +431,19 @@ export class TelemetryReporter {
         progress(0)
         await Promise.all(
           stats.map(async ({ name }) => {
-            if (await this.spool.isRateLimited(name)) run.state(name).paused = true
+            const upstream = targets.find((u) => u.name === name)!
+            const state = run.state(name)
+            if (!validMode(upstream.projectNameMode) || !upstream.localId) {
+              state.paused = true
+              state.lastError = 'E_INVALID_PROJECT_NAME_MODE'
+            } else if (await this.spool.upgradeRequired(upstream.localId)) {
+              state.paused = true
+              state.lastError = E_CLIENT_UPGRADE_REQUIRED
+            } else {
+              const delay = await this.spool.remainingDelay(upstream.localId)
+              if (delay && options.historical && !state.paused) await wait(delay)
+              else if (delay) state.paused = true
+            }
           })
         )
       }
@@ -372,8 +454,11 @@ export class TelemetryReporter {
           stats.map(async (summary) => {
             const name = summary.name
             const state = run.state(name)
+            const id = targets.find((u) => u.name === name)!.localId
             const due = (item: PreparedFlushItem) =>
-              item.deliveries[name]?.status === 'pending' && !state.held.has(item.entry.id)
+              item.entry.upstreamId === id &&
+              item.deliveries[name]?.status === 'pending' &&
+              !state.held.has(item.entry.id)
             const client = this.clientByUpstream.get(name)!
             const pending = chunk.filter(due)
             const batches = [...splitByBodySize(pending)]
@@ -391,7 +476,7 @@ export class TelemetryReporter {
                 }
                 return undefined
               }
-              await this.deliverBatch(remaining, client, summary, state, probe)
+              await this.deliverBatch(remaining, client, summary, state, probe, options.historical)
             }
             summary.deferred += pending.filter(
               (item) => item.deliveries[name]?.status === 'pending'
@@ -413,8 +498,15 @@ export class TelemetryReporter {
       processed += items.length
     }
 
+    if (!options.deferLabels) await this.flushProjectLabels(targets)
     const pending = await this.spool.countPendingByUpstream(targets.map((u) => u.name))
-    for (const summary of stats) summary.remaining = pending[summary.name] ?? 0
+    for (const summary of stats) {
+      summary.remaining = pending[summary.name] ?? 0
+      const target = targets.find((u) => u.name === summary.name)!
+      if (!validMode(target.projectNameMode)) summary.pauseReason = 'E_INVALID_PROJECT_NAME_MODE'
+      else if (target.localId && (await this.spool.upgradeRequired(target.localId)))
+        summary.pauseReason = E_CLIENT_UPGRADE_REQUIRED
+    }
     return { ...totals(), remaining: await this.spool.count(), upstreams: stats }
   }
 
@@ -427,7 +519,6 @@ export class TelemetryReporter {
     run: FlushRun,
     configured: Set<string>
   ): AsyncGenerator<PreparedFlushItem[]> {
-    const enabled = this.getEnabledUpstreams()
     const items: PreparedFlushItem[] = []
     if (this.config.disabled || !targets.length) return
     let total = 0
@@ -435,7 +526,10 @@ export class TelemetryReporter {
       if (total >= (options.maxItems ?? Infinity)) break
       if (
         !targets.some(
-          (u) => isPendingForUpstream(entry, u.name) && !run.state(u.name).held.has(entry.id)
+          (u) =>
+            entry.upstreamId === u.localId &&
+            isPendingForUpstream(entry, u.name) &&
+            !run.state(u.name).held.has(entry.id)
         )
       ) {
         if (entry.deliveries) {
@@ -446,25 +540,8 @@ export class TelemetryReporter {
         }
         continue
       }
-      // Old spool files predate timing guards, NUL cleaning and sometimes per-target state.
-      // Preserve their file identity and previous confirmations when normalizing for the wire.
-      const deliveries =
-        entry.deliveries ??
-        Object.fromEntries(
-          enabled.map(({ name }) => [
-            name,
-            {
-              status: 'pending' as const,
-              attempts: entry.attempts,
-              ...(entry.lastAttemptAt ? { lastAttemptAt: entry.lastAttemptAt } : {}),
-              ...(entry.lastError ? { lastError: entry.lastError } : {}),
-            },
-          ])
-        )
-      const mutated = !entry.deliveries
-      entry.payload = sanitizeTurnPayload(entry.payload)
-      entry.deliveries = deliveries
-      items.push({ entry, deliveries, mutated })
+      if (!entry.deliveries) continue
+      items.push({ entry, deliveries: entry.deliveries, mutated: false })
       total++
       if (items.length === BATCH_FLUSH_SIZE * 4) {
         yield items.splice(0)
@@ -527,15 +604,23 @@ export class TelemetryReporter {
 
   private async pause(state: UpstreamRun, name: string, error: unknown): Promise<void> {
     state.paused = true
-    state.lastError =
-      error instanceof IngestHttpError ? error.code + ': ' + error.message : String(error)
-    if (error instanceof IngestHttpError && error.status === 429) {
-      await this.spool.deferUpstream(name, error.retryAfterMs ?? 1000)
+    state.lastError = error instanceof IngestHttpError ? error.code : 'E_UPSTREAM_UNAVAILABLE'
+    const id = this.allUpstreams.find((u) => u.name === name)?.localId
+    if (id && isUpgradeError(error)) {
+      await this.spool.requireUpgrade(id)
+      this.logger.error('Upgrade TokTaken before resuming telemetry', {
+        upstream: name,
+        code: E_CLIENT_UPGRADE_REQUIRED,
+      })
+    } else if (id && error instanceof IngestHttpError && error.status === 429) {
+      await this.spool.deferUpstream(id, error.retryAfterMs ?? 1000)
     }
     this.logger.warn('Paused spool delivery for upstream', {
       upstream: name,
       ...(error instanceof IngestHttpError ? { code: error.code, status: error.status } : {}),
-      error: error instanceof Error ? error.message : String(error),
+      ...(error instanceof IngestHttpError && error.code === E_CLIENT_UPGRADE_REQUIRED
+        ? { action: 'Upgrade the TokTaken client before resuming telemetry.' }
+        : {}),
     })
   }
 
@@ -547,10 +632,12 @@ export class TelemetryReporter {
   ): Promise<void> {
     const name = stats.name
     const { entry, deliveries } = item
-    const oversized = isTurnSizeRejection(error, entry.payload)
+    const oversized = error.status === 413
     const attempts = deliveries[name]!.attempts + (oversized ? 0 : 1)
     const drop = !oversized && (error.status !== 500 || attempts >= MAX_RETRY_ATTEMPTS)
-    const reason = (error.code + ': ' + error.message).slice(0, 500)
+    const reason = ['E_VALIDATION_ERROR', 'E_VALIDATION_FAILURE'].includes(error.code)
+      ? error.code
+      : `HTTP_${error.status}`
     state.lastError = reason
     entry.attempts = Math.max(entry.attempts, attempts)
     entry.lastAttemptAt = new Date().toISOString()
@@ -581,11 +668,13 @@ export class TelemetryReporter {
     client: TokTakenTransportClient,
     stats: UpstreamFlushSummary,
     state: UpstreamRun,
-    otherSample: () => PreparedFlushItem | undefined
+    otherSample: () => PreparedFlushItem | undefined,
+    historical = false
   ): Promise<void> {
     // Breadth-first splitting checks both sides before descending further. A
     // failing site therefore stops quickly even after an earlier healthy batch.
     const queue = [batch]
+    let throttles = 0
     let probes = 0
     let consecutive500s = 0
     let confirmedSibling = false
@@ -602,6 +691,16 @@ export class TelemetryReporter {
         consecutive500s = 0
       } catch (error) {
         if (!(error instanceof IngestHttpError)) return this.pause(state, stats.name, error)
+        if (error.code === E_CLIENT_UPGRADE_REQUIRED || error.status === 426) {
+          return this.pause(state, stats.name, error)
+        }
+        if (historical && error.status === 429 && throttles++ < 3) {
+          const id = items[0]!.entry.upstreamId!
+          await this.spool.deferUpstream(id, error.retryAfterMs ?? 1000)
+          await wait(await this.spool.remainingDelay(id))
+          queue.unshift(items)
+          continue
+        }
         if (state.awaitingProbe || error.authFailure || error.code === 'E_INVALID_ACK') {
           return this.pause(state, stats.name, error)
         }
@@ -627,7 +726,7 @@ export class TelemetryReporter {
               // A one-item staging chunk has no independent control yet. Hold it
               // without charging an attempt. The next chunk gets one request.
               state.held.add(items[0]!.entry.id)
-              state.lastError = error.message
+              state.lastError = error.code
               state.awaitingProbe = true
               continue
             }
@@ -705,6 +804,7 @@ function resolveConfiguredUpstreams(config: ResolvedReporterConfig): ResolvedUps
   return [
     {
       name: DEFAULT_UPSTREAM_NAME,
+      projectNameMode: 'partial',
       apiUrl: config.apiUrl,
       deviceKey: config.deviceKey,
       enabled: true,
@@ -713,6 +813,10 @@ function resolveConfiguredUpstreams(config: ResolvedReporterConfig): ResolvedUps
       primary: true,
     },
   ]
+}
+
+function wireTurnKey(turn: TelemetryTurnIngestInput): string {
+  return JSON.stringify([turn.harness, turn.sessionId, turn.turnId])
 }
 
 function hasActivePendingDelivery(
@@ -728,3 +832,10 @@ function hasActivePendingDelivery(
 }
 
 export { isPendingForUpstream }
+
+function isUpgradeError(error: unknown) {
+  return (
+    error instanceof IngestHttpError &&
+    (error.code === E_CLIENT_UPGRADE_REQUIRED || error.status === 426)
+  )
+}

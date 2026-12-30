@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import crypto from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -64,18 +66,21 @@ export function resolveReporterPaths(options: PathOptions = {}): ReporterPaths {
         'toktaken'
       )
 
+  // V2 deliberately starts with empty mutable state. Keeping the previous root untouched
+  // prevents old cursors, queues, retry files and dead letters from being replayed.
+  const stateDir = path.join(stateRoot, 'v2')
   return {
     configDir: configRoot,
     configFile: path.join(configRoot, 'config.json'),
-    stateDir: stateRoot,
-    spoolDir: path.join(stateRoot, 'spool'),
-    deadLetterDir: path.join(stateRoot, 'dead-letter'),
-    cursorDir: path.join(stateRoot, 'cursors'),
-    scanStateDir: path.join(stateRoot, 'scan-state'),
-    realtimeCursorDir: path.join(stateRoot, 'realtime-cursors'),
-    relaySocketPath: resolveRelaySocketPath(stateRoot, platform),
-    logDir: path.join(stateRoot, 'logs'),
-    logFile: path.join(stateRoot, 'logs', 'reporter.log'),
+    stateDir,
+    spoolDir: path.join(stateDir, 'spool'),
+    deadLetterDir: path.join(stateDir, 'dead-letter'),
+    cursorDir: path.join(stateDir, 'cursors'),
+    scanStateDir: path.join(stateDir, 'scan-state'),
+    realtimeCursorDir: path.join(stateDir, 'realtime-cursors'),
+    relaySocketPath: resolveRelaySocketPath(stateDir, platform),
+    logDir: path.join(stateDir, 'logs'),
+    logFile: path.join(stateDir, 'logs', 'reporter.log'),
   }
 }
 
@@ -85,4 +90,10 @@ export function resolveMaskKeyPath(upstreamId: string, options: PathOptions = {}
     throw new Error('Invalid local upstream ID')
   }
   return path.join(resolveReporterPaths(options).configDir, 'privacy', upstreamId, 'mask.key')
+}
+
+/** Prefer the copied npx runtime, whose imports survive eviction of the npm cache. */
+export function resolvePluginCoreUrl(cliEntryPath: string): string {
+  const sibling = path.resolve(path.dirname(cliEntryPath), '../../harness-core/dist/hook.js')
+  return existsSync(sibling) ? pathToFileURL(sibling).href : new URL('./hook.js', import.meta.url).href
 }

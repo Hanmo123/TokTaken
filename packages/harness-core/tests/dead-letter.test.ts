@@ -5,13 +5,11 @@ import path from 'node:path'
 import { test, type TestContext } from 'node:test'
 import type { TelemetryTurnIngestInput as Turn } from '@toktaken/shared'
 import {
-  boundIdentifier,
   DiskSpoolStore,
   inspectDeadLetters,
   loadReporterConfig,
   repairDeadLetters,
   resolveReporterPaths,
-  sanitizeTurnPayload,
   TelemetryReporter,
   type SpoolEntry,
 } from '../src/index.js'
@@ -42,7 +40,6 @@ function turn(turnId: string): Turn {
 const dropped = { status: 'dropped', attempts: 20, lastError: 'HTTP_500' } as const
 const sent = { status: 'sent', attempts: 3, lastAttemptAt: '2026-04-12T10:01:00Z' } as const
 const pending = { status: 'pending', attempts: 0 } as const
-const duplicate = { status: 'duplicate', attempts: 1 } as const
 
 async function fixture(t: TestContext, names = ['primary']) {
   const homeDir = await mkdtemp(path.join(os.tmpdir(), 'tt-repair-'))
@@ -104,245 +101,82 @@ async function fixture(t: TestContext, names = ['primary']) {
   return { paths, spool, options, reporter, calls, archive, snapshot }
 }
 
-test('legacy archives normalize once, preserve clean IDs, and flush only after explicit delivery', async (t) => {
-  const { spool, options, reporter, calls, snapshot } = await fixture(t)
-  const clean = turn('clean')
-  const dirty = turn('a\0b')
-  dirty.sessionId = 's\0ession'
-  dirty.parentTurnId = 'p\0arent'
-  dirty.projectKey = 'p\0roject'
-  dirty.tags = { 't\0ag': 'v\0alue' }
-  dirty.durationMs = 2_147_483_648
-  const first = dirty.requests[0]!
-  first.model = 'm\0odel'
-  first.durationMs = 2_147_483_649
-  first.ttftMs = 90_000_000_000
-  first.tags = { foo: 'b\0ar' }
-  dirty.requests.push({ ...first, requestId: 'request-ab\0', sequence: 1 })
-  await spool.moveToDeadLetter(await spool.enqueue(dirty), 'rejected legacy payload')
-  const exhausted = await spool.enqueue(clean)
-  await spool.moveToDeadLetter({ ...exhausted, attempts: 19 }, 'HTTP_500')
-  const transient = await spool.enqueue(turn('network'))
-  await spool.writeDeadLetterForUpstream(transient, 'primary', 'network timeout', false)
-  await spool.remove(transient.id)
-
-  const before = await snapshot()
-  const report = await inspectDeadLetters(options)
-  assert.equal(report.repairable, 3)
-  assert.deepEqual(await snapshot(), before)
-  assert.equal(await spool.count(), 0)
-  const tags = report.items.flatMap((i) => i.categories)
-  for (const category of [
-    'legacy-nul',
-    'out-of-range-timing',
-    'sanitizable-payload',
-    'retry-exhausted',
-    'transient-failure',
-  ])
-    assert.ok(tags.includes(category), category)
-  assert.equal((await repairDeadLetters(options)).repaired, 3)
-  assert.equal(calls.length, 0)
-  assert.deepEqual(await snapshot(), [])
+test('only one V2 binding can recover a turn, and repair preserves its complete wire payload', async (t) => {
+  const { spool, options, reporter, calls, snapshot } = await fixture(t, ['primary', 'secondary'])
+  await reporter.enqueueTurns([turn('multi')])
   const entries = await spool.list()
-  assert.equal(entries.length, 3)
-  assert.equal((await repairDeadLetters(options)).repaired, 0)
-  assert.deepEqual(await spool.list(), entries)
-  assert.deepEqual(entries.find((e) => e.id === exhausted.id)!.payload, clean)
-  for (const entry of entries) assert.deepEqual(entry.deliveries, { primary: pending })
-  const fixed = entries.find(
-    (e) => e.payload.turnId === boundIdentifier(dirty.turnId, 128)
-  )!.payload
-  assert.equal(fixed.sessionId, boundIdentifier(dirty.sessionId, 128))
-  assert.equal(fixed.parentTurnId, boundIdentifier(dirty.parentTurnId!, 128))
-  assert.equal(fixed.projectKey, 'project')
-  assert.deepEqual(fixed.tags, { tag: 'value' })
-  assert.equal(fixed.durationMs, 0)
-  assert.equal(fixed.durationSource, 'unknown')
-  assert.equal(new Set(fixed.requests.map((r) => r.requestId)).size, 2)
-  for (const [i, req] of fixed.requests.entries()) {
-    assert.equal(req.requestId, boundIdentifier(dirty.requests[i]!.requestId!, 128))
-    assert.equal(req.model, 'model')
-    assert.deepEqual(req.tags, { foo: 'bar' })
-    assert.equal(req.durationMs, 0)
-    assert.equal(req.ttftMs, null)
-  }
-  assert.equal((await reporter.flush()).sent, 3)
-  assert.deepEqual(
-    calls.map((c) => c.payload),
-    entries.map((e) => e.payload)
-  )
-  assert.equal(await spool.count(), 0)
-})
-
-test('filter restores only the failed target, never stale pending siblings, then flushes in isolation', async (t) => {
-  const { paths, spool, options, calls, reporter } = await fixture(t, [
-    'primary',
-    'secondary',
-    'tertiary',
-    'late',
-    'confirmed',
-  ])
-  const original = await spool.enqueue(turn('multi'), {
-    deliveries: {
-      primary: sent,
-      secondary: dropped,
-      tertiary: dropped,
-      late: pending,
-      confirmed: duplicate,
-    },
-  })
-  for (const name of ['secondary', 'tertiary']) {
-    await spool.writeDeadLetterForUpstream(original, name, 'HTTP_500')
-  }
-  await spool.remove(original.id)
-  const sibling = path.join(paths.deadLetterDir, original.id + '.tertiary.json')
-  const before = await readFile(sibling)
-  const repair = await repairDeadLetters({ ...options, upstream: 'secondary' })
-  assert.equal(repair.repaired, 1)
-  assert.equal(repair.skipped, 1)
-  assert.deepEqual(await readFile(sibling), before)
-  assert.deepEqual((await spool.list())[0]!.deliveries, {
-    primary: sent,
-    secondary: pending,
-    tertiary: dropped,
-    confirmed: duplicate,
-  })
+  assert.equal(entries.length, 2)
+  assert.notEqual(entries[0]!.payload.sessionId, entries[1]!.payload.sessionId)
+  for (const entry of entries) await spool.moveToDeadLetter(entry, 'HTTP_500')
+  const before = await snapshot()
+  assert.equal((await inspectDeadLetters(options)).repairable, 2)
+  assert.deepEqual(await snapshot(), before)
+  const result = await repairDeadLetters({ ...options, upstream: 'secondary' })
+  assert.equal(result.skipped, 1)
+  assert.equal(result.repaired, 1)
+  assert.equal(calls.length, 0)
+  const secondary = entries.find((e) => e.deliveries?.secondary)!
+  assert.deepEqual((await spool.list())[0]!.payload, secondary.payload)
   assert.equal((await reporter.flush()).sent, 1)
-  assert.deepEqual(
-    calls.map((c) => c.name),
-    ['secondary']
-  )
+  assert.deepEqual(calls, [{ name: 'secondary', payload: secondary.payload }])
   assert.equal((await repairDeadLetters(options)).repaired, 1)
   assert.equal((await reporter.flush()).sent, 1)
-  assert.deepEqual(
-    calls.map((c) => c.name),
-    ['secondary', 'tertiary']
-  )
 })
 
-for (const match of ['id', 'raw hash', 'sanitized hash']) {
-  test(
-    'recovers after spool commit before unlink by ' + match + ' without rolling back active state',
-    async (t) => {
-      const { spool, options, snapshot } = await fixture(t, ['primary', 'secondary', 'tertiary'])
-      const raw = turn('re\0try')
-      const active = await spool.enqueue(
-        match === 'sanitized hash' ? sanitizeTurnPayload(raw) : raw,
-        {
-          deliveries: {
-            primary: duplicate,
-            secondary: pending,
-            tertiary: { ...pending, attempts: 4 },
-          },
-        }
-      )
-      const record: SpoolEntry = {
-        ...active,
-        id: match === 'id' ? active.id : 'older-archive',
-        payload: raw,
-        deliveries: { primary: pending, secondary: dropped, tertiary: dropped },
-      }
-      await spool.writeDeadLetterForUpstream(record, 'secondary', 'old failure')
-      assert.equal((await repairDeadLetters(options)).repaired, 1)
-      assert.deepEqual(await snapshot(), [])
-      assert.deepEqual(await spool.list(), [{ ...active, payload: sanitizeTurnPayload(raw) }])
-      await spool.updateEntry({ ...active, deliveries: { ...active.deliveries, secondary: sent } })
-      await spool.writeDeadLetterForUpstream(record, 'secondary', 'stale archive')
-      assert.equal((await repairDeadLetters(options)).repaired, 1)
-      assert.deepEqual((await spool.list())[0]!.deliveries?.secondary, sent)
-      assert.equal(await spool.count(), 1)
-    }
-  )
-}
-
-test('legacy combined failures survive a partial repair and converge into one active turn', async (t) => {
-  const { spool, options, snapshot } = await fixture(t, ['primary', 'secondary', 'tertiary'])
-  const entry = await spool.enqueue(turn('combined'), {
-    deliveries: { primary: sent, secondary: dropped, tertiary: dropped },
-  })
+test('interrupted repair remains idempotent and never echoes filesystem errors', async (t) => {
+  const { spool, options, reporter, snapshot } = await fixture(t)
+  await reporter.enqueueTurns([turn('disk-full')])
+  const entry = (await spool.list())[0]!
   await spool.moveToDeadLetter(entry, 'HTTP_500')
-  assert.equal((await repairDeadLetters({ ...options, upstream: 'secondary' })).repaired, 1)
-  assert.deepEqual((await inspectDeadLetters(options)).items[0]!.targets, ['tertiary'])
-  assert.equal((await repairDeadLetters({ ...options, upstream: 'secondary' })).repaired, 0)
-  assert.equal((await repairDeadLetters(options)).repaired, 1)
-  assert.deepEqual(await snapshot(), [])
-  assert.equal(await spool.count(), 1)
-  assert.deepEqual((await spool.list())[0]!.deliveries, {
-    primary: sent,
-    secondary: pending,
-    tertiary: pending,
-  })
-})
-
-test('write failure retains the exact source and a subsequent repair succeeds', async (t) => {
-  const { spool, options, snapshot } = await fixture(t)
-  await spool.moveToDeadLetter(await spool.enqueue(turn('disk-full')), 'HTTP_500')
   const before = await snapshot()
   const write = t.mock.method(DiskSpoolStore.prototype, 'updateEntry', async () => {
-    throw new Error('injected disk full')
+    throw new Error('injected disk full /private/customer')
   })
   const report = await repairDeadLetters(options)
   assert.equal(report.failed, 1)
-  assert.match(report.items[0]!.explanation, /injected disk full/)
+  assert.doesNotMatch(JSON.stringify(report), /customer/)
   assert.deepEqual(await snapshot(), before)
-  assert.equal(await spool.count(), 0)
   write.mock.restore()
+  await spool.updateEntry(entry)
   assert.equal((await repairDeadLetters(options)).repaired, 1)
-})
-
-test('corrupt, ambiguous, disabled, conflicting and invalid records are explained and preserved', async (t) => {
-  const { spool, options, archive, snapshot } = await fixture(t, ['primary', 'disabled'])
-  options.upstreams[1]!.enabled = false
-  const active = await spool.enqueue(turn('active'), { deliveries: { primary: sent } })
-  const payload = turn('other')
-  const base = { id: 'archived', failedUpstream: 'primary', payload }
-  const bad: [string, unknown][] = [
-    ['corrupt-json', '{"payload":'],
-    ['missing-payload', { id: 'bad' }],
-    ['invalid-record', { ...base, id: '../outside' }],
-    [
-      'invalid-usage',
-      { ...base, payload: { ...payload, requests: [{ ...payload.requests[0], usage: {} }] } },
-    ],
-    ['invalid-identity', { ...base, payload: { ...payload, sessionId: '' } }],
-    ['empty-requests', { ...base, payload: { ...payload, requests: [] } }],
-    ['invalid-deliveries', { ...base, deliveries: { primary: null } }],
-    ['unconfigured-upstream', { ...base, failedUpstream: 'removed' }],
-    ['disabled-upstream', { ...base, failedUpstream: 'disabled' }],
-    ['ambiguous-upstream', { ...base, failedUpstream: undefined }],
-    ['already-delivered', { ...base, deliveries: { primary: sent } }],
-    ['spool-conflict', { ...base, id: active.id }],
-  ]
-  for (const [category, data] of bad) await archive(category + '.json', data)
-  const before = await snapshot()
-  const report = await repairDeadLetters(options)
-  assert.equal(report.unrepairable, bad.length)
-  assert.equal(report.repaired, 0)
-  for (const item of report.items) {
-    assert.ok(item.categories.includes(item.file.slice(0, -5)), item.file)
-    assert.ok(item.explanation)
-  }
-  assert.deepEqual(await snapshot(), before)
-  assert.deepEqual(await spool.list(), [active])
-})
-
-test('same-turn archives merge into a live queue without resetting a pending sibling', async (t) => {
-  const { spool, options, reporter, calls } = await fixture(t, ['primary', 'one', 'two', 'other'])
-  const other = { ...pending, attempts: 5, lastError: 'timeout' }
-  const live = await spool.enqueue(turn('merge'), {
-    deliveries: { primary: sent, one: dropped, two: dropped, other },
-  })
-  for (const name of ['one', 'two']) {
-    await spool.writeDeadLetterForUpstream(live, name, 'HTTP_500')
-  }
-  assert.equal((await repairDeadLetters(options)).repaired, 2)
   assert.equal(await spool.count(), 1)
-  assert.deepEqual((await spool.list())[0]!.deliveries, {
-    primary: sent,
-    one: pending,
-    two: pending,
-    other,
-  })
-  assert.equal((await reporter.flush()).sent, 3)
-  assert.deepEqual(calls.map((c) => c.name).sort(), ['one', 'other', 'two'])
+  assert.deepEqual((await spool.list())[0]!.payload, entry.payload)
+})
+
+test('invalid, unbound, cross-account and old archives are never sent', async (t) => {
+  const { spool, options, reporter, archive, snapshot } = await fixture(t)
+  await reporter.enqueueTurns([turn('archive')])
+  const entry = (await spool.list())[0]!
+  await spool.remove(entry.id)
+  const bad = [
+    null,
+    '{',
+    { ...entry, payload: turn('raw') },
+    { ...entry, upstreamId: 'f'.repeat(32) },
+    { ...entry, deliveries: undefined },
+    { ...entry, deliveries: { primary: sent } },
+    { ...entry, deliveries: { primary: pending, second: dropped } },
+    { ...entry, payload: { ...entry.payload, requests: [] } },
+    { ...entry, payload: { ...entry.payload, projectKey: 'private' } },
+    { ...entry, payload: { ...entry.payload, tags: { notes: 'private' } } },
+    { ...entry, payload: { ...entry.payload, tags: { source: '/private/path' } } },
+    { ...entry, payload: { ...entry.payload, extra: 'private' } },
+    {
+      ...entry,
+      payload: {
+        ...entry.payload,
+        requests: [{ ...entry.payload.requests[0]!, extra: 'private' }],
+      },
+    },
+  ]
+  for (const [i, value] of bad.entries()) await archive(i + '.json', value)
+  const before = await snapshot()
+  const result = await repairDeadLetters(options)
+  assert.equal(result.unrepairable, bad.length)
+  assert.equal(await spool.count(), 0)
+  assert.deepEqual(await snapshot(), before)
+  assert.doesNotMatch(JSON.stringify(result), /private/)
+  await assert.rejects(
+    spool.enqueue(turn('raw'), { upstreamId: entry.upstreamId!, targetUpstreams: ['primary'] })
+  )
 })

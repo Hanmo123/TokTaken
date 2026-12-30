@@ -2,7 +2,9 @@ import crypto from 'node:crypto'
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { TelemetryTurnIngestInput } from '@toktaken/shared'
-import { LEGACY_TURN_REQUEST_LIMIT, sanitizeTurnPayload } from './normalizer.js'
+import { validLocalId } from './config.js'
+import { REPORTER_VERSION } from './version.js'
+import { isWireTurn } from './wire.js'
 import { orderedMap } from './stream.js'
 import type { SpoolEntry, SpoolTargetDelivery } from './types.js'
 
@@ -19,8 +21,7 @@ export interface SpoolStoreOptions {
 }
 
 export interface SpoolEnqueueOptions {
-  /** Normalize before writing, while still matching pre-normalization spool filenames. */
-  sanitize?: boolean
+  upstreamId?: string
   /** Target upstream names that should receive this turn. */
   targetUpstreams?: readonly string[]
   /** Optional pre-seeded per-upstream delivery states (e.g. partial sync delivery). */
@@ -47,8 +48,8 @@ export class SpoolCapacityError extends Error {
 /**
  * Atomic disk-backed spool for offline buffering and retries.
  * Each turn is stored as an individual JSON file sorted chronologically by filename.
- * Supports per-upstream delivery tracking so multi-upstream reporting isolates
- * retries and failures across targets without duplicating payloads on disk.
+ * Each file contains an already transformed payload and is bound to one
+ * local upstream. A retry never needs the original source IDs or HMAC key.
  */
 export class DiskSpoolStore {
   private readonly spoolDir: string
@@ -59,6 +60,10 @@ export class DiskSpoolStore {
     this.spoolDir = options.spoolDir
     this.deadLetterDir = options.deadLetterDir
     this.maxEntries = options.maxEntries ?? DEFAULT_MAX_SPOOL_FILES
+  }
+
+  stateDirectory(): string {
+    return path.dirname(this.spoolDir)
   }
 
   async enqueue(
@@ -143,32 +148,26 @@ export class DiskSpoolStore {
     const now = new Date()
     const stamp = now.getTime().toString().padStart(14, '0')
 
-    for (const [idx, raw] of payloads.entries()) {
-      const payload = options.sanitize ? sanitizeTurnPayload(raw) : raw
+    if (
+      !validLocalId(options.upstreamId) ||
+      !initialDeliveries ||
+      Object.keys(initialDeliveries).length !== 1
+    )
+      throw new Error('V2 spool entries require exactly one upstream')
+    for (const [idx, payload] of payloads.entries()) {
+      if (!isWireTurn(payload)) throw new Error('Invalid V2 spool payload')
       const hash = computeTurnHash(payload)
-      const candidateHashes = new Set<string>([hash, computeLegacyTurnHash(payload)])
-      if (options.sanitize) {
-        candidateHashes.add(computeTurnHash(raw))
-        candidateHashes.add(computeLegacyTurnHash(raw))
-      }
-
-      const candidateFiles: string[] = []
-      const seenCandidate = new Set<string>()
-      for (const h of candidateHashes) {
-        for (const file of existingByHash.get(h) ?? []) {
-          if (!seenCandidate.has(file)) {
-            seenCandidate.add(file)
-            candidateFiles.push(file)
-          }
-        }
-      }
-
+      const candidateFiles = existingByHash.get(hash) ?? []
       let matchedExisting: { entry: SpoolEntry; filename: string } | null = null
       if (candidateFiles.length > 0) {
         await drain()
         for (const candidateFile of candidateFiles) {
           const existing = await this.readEntryFile(candidateFile)
-          if (existing && sameTurnIdentity(existing.payload, payload, options.sanitize ? raw : undefined)) {
+          if (
+            existing &&
+            existing.upstreamId === options.upstreamId &&
+            sameTurnIdentity(existing.payload, payload)
+          ) {
             matchedExisting = { entry: existing, filename: candidateFile }
             break
           }
@@ -177,31 +176,6 @@ export class DiskSpoolStore {
 
       if (matchedExisting) {
         const { entry: existing, filename: existingFilename } = matchedExisting
-        // A rescan can recover the missing tail before an old queued turn is sent.
-        const previous = existing.payload
-        let changed = false
-        if (
-          previous.requests.length === LEGACY_TURN_REQUEST_LIMIT &&
-          payload.requests.length > previous.requests.length &&
-          previous.harness === payload.harness &&
-          previous.sessionId === payload.sessionId &&
-          previous.turnId === payload.turnId &&
-          previous.requests.every(
-            (req, i) => req.requestId && req.requestId === payload.requests[i]?.requestId
-          )
-        ) {
-          existing.payload = payload
-          changed = true
-        }
-        if (initialDeliveries && existing.deliveries) {
-          for (const [name, state] of Object.entries(initialDeliveries)) {
-            if (!existing.deliveries[name]) {
-              existing.deliveries[name] = state
-              changed = true
-            }
-          }
-        }
-        if (changed) await this.updateEntry(existing)
         touchedFiles.add(existingFilename)
         addHashIndex(hash, existingFilename)
         results.push(existing)
@@ -233,6 +207,7 @@ export class DiskSpoolStore {
       const filename = `${id}.json`
       const entry: SpoolEntry = {
         id,
+        upstreamId: options.upstreamId,
         harness: payload.harness,
         createdAt: now.toISOString(),
         attempts: 0,
@@ -272,7 +247,6 @@ export class DiskSpoolStore {
 
   /**
    * Counts pending spooled turns per upstream name.
-   * Legacy entries without an explicit `deliveries` map count as pending for every upstream.
    */
   async countPendingByUpstream(upstreamNames: readonly string[]): Promise<Record<string, number>> {
     const counts: Record<string, number> = {}
@@ -298,13 +272,30 @@ export class DiskSpoolStore {
     return path.join(this.spoolDir, '.retry-after-' + key)
   }
 
-  async isRateLimited(upstream: string): Promise<boolean> {
+  async upgradeRequired(id: string): Promise<boolean> {
+    return (
+      (await readFile(this.retryPath(id) + '.upgrade', 'utf8').catch(() => '')).trim() ===
+      REPORTER_VERSION
+    )
+  }
+
+  async requireUpgrade(id: string) {
+    await mkdir(this.spoolDir, { recursive: true, mode: 0o700 })
+    await writeFile(this.retryPath(id) + '.upgrade', REPORTER_VERSION, { mode: 0o600 })
+  }
+
+  async isRateLimited(upstream: string) {
+    return (await this.remainingDelay(upstream)) > 0
+  }
+
+  async remainingDelay(upstream: string): Promise<number> {
     const raw = await readFile(this.retryPath(upstream), 'utf8').catch(() => '')
     const delay = Number(raw) - Date.now()
-    return delay > 0 && delay <= 3_600_000
+    return delay > 0 && delay <= 3_600_000 ? delay : 0
   }
 
   async deferUpstream(upstream: string, delayMs: number): Promise<void> {
+    await mkdir(this.spoolDir, { recursive: true, mode: 0o700 })
     const jitter = Math.floor(Math.random() * 250)
     const delay = Math.min(3_600_000, Math.max(0, delayMs) + jitter)
     await this.writeAtomicRaw(this.retryPath(upstream), Date.now() + delay)
@@ -316,12 +307,7 @@ export class DiskSpoolStore {
   }
 
   /** Commit the spool first. An interrupted repair can safely reuse it on the next run. */
-  async commitDeadLetterRepair(
-    entry: SpoolEntry,
-    file: string,
-    original: string,
-    remaining?: SpoolEntry
-  ): Promise<void> {
+  async commitDeadLetterRepair(entry: SpoolEntry, file: string, original: string): Promise<void> {
     if (!isSafeSpoolId(entry.id) || path.basename(file) !== file || !file.endsWith('.json')) {
       throw new Error('Invalid spool or dead-letter filename.')
     }
@@ -332,11 +318,7 @@ export class DiskSpoolStore {
     if ((await readFile(source, 'utf8')) !== original) {
       throw new Error('The dead-letter file changed during repair. Inspect it again.')
     }
-    if (remaining) {
-      await this.writeAtomic(source, remaining)
-    } else {
-      await unlink(source)
-    }
+    await unlink(source)
   }
 
   async updateAttempt(entry: SpoolEntry, errorMessage: string): Promise<SpoolEntry> {
@@ -344,7 +326,7 @@ export class DiskSpoolStore {
       ...entry,
       attempts: entry.attempts + 1,
       lastAttemptAt: new Date().toISOString(),
-      lastError: errorMessage.slice(0, 500),
+      lastError: safeErrorCode(errorMessage),
     }
     await this.writeAtomic(path.join(this.spoolDir, `${entry.id}.json`), updated)
     return updated
@@ -360,7 +342,7 @@ export class DiskSpoolStore {
       ...entry,
       attempts: entry.attempts + 1,
       lastAttemptAt: new Date().toISOString(),
-      lastError: reason.slice(0, 500),
+      lastError: safeErrorCode(reason),
     }
     await this.writeAtomic(path.join(this.deadLetterDir, `${entry.id}.json`), failed)
     await this.remove(entry.id)
@@ -383,8 +365,9 @@ export class DiskSpoolStore {
       ...entry,
       failedUpstream: upstreamName,
       lastAttemptAt: new Date().toISOString(),
-      lastError: reason.slice(0, 500),
+      lastError: safeErrorCode(reason),
     }
+    if (!validEntry(payload)) throw new Error('Invalid V2 dead letter')
     await this.writeAtomicRaw(path.join(this.deadLetterDir, filename), payload)
   }
 
@@ -401,7 +384,7 @@ export class DiskSpoolStore {
     try {
       const raw = await readFile(path.join(this.spoolDir, filename), 'utf8')
       const parsed = JSON.parse(raw) as SpoolEntry
-      if (!parsed || typeof parsed !== 'object' || !parsed.id || !parsed.payload) {
+      if (!validEntry(parsed) || parsed.id + '.json' !== filename) {
         return null
       }
       return parsed
@@ -411,6 +394,7 @@ export class DiskSpoolStore {
   }
 
   private async writeAtomic(filePath: string, data: SpoolEntry): Promise<void> {
+    if (!validEntry(data)) throw new Error('Invalid V2 spool entry')
     await this.writeAtomicRaw(filePath, data)
   }
 
@@ -427,7 +411,7 @@ export class DiskSpoolStore {
 
   /**
    * Reclaims ONLY files whose per-upstream delivery map explicitly shows zero pending targets.
-   * Never deletes unconfirmed entries or legacy entries without explicit delivery state.
+   * Never deletes unconfirmed entries.
    */
   private async reclaimResolvedFiles(protectedFiles: ReadonlySet<string>): Promise<string[]> {
     const files = await this.listFiles()
@@ -458,32 +442,14 @@ export function computeTurnHash(payload: TelemetryTurnIngestInput): string {
     .slice(0, 16)
 }
 
-/** Legacy colon-delimited hash kept strictly for finding pre-upgrade spool files. */
-export function computeLegacyTurnHash(payload: TelemetryTurnIngestInput): string {
-  return crypto
-    .createHash('sha256')
-    .update(`${payload.harness}:${payload.sessionId}:${payload.turnId}`)
-    .digest('hex')
-    .slice(0, 16)
-}
-
 function sameTurnIdentity(
   existing: TelemetryTurnIngestInput,
-  candidate: TelemetryTurnIngestInput,
-  rawCandidate?: TelemetryTurnIngestInput
+  candidate: TelemetryTurnIngestInput
 ): boolean {
   if (
     existing.harness === candidate.harness &&
     existing.sessionId === candidate.sessionId &&
     existing.turnId === candidate.turnId
-  ) {
-    return true
-  }
-  if (
-    rawCandidate &&
-    existing.harness === rawCandidate.harness &&
-    existing.sessionId === rawCandidate.sessionId &&
-    existing.turnId === rawCandidate.turnId
   ) {
     return true
   }
@@ -513,7 +479,7 @@ function emitBatchProgress(
 }
 
 export function isPendingForUpstream(entry: SpoolEntry, upstreamName: string): boolean {
-  if (!entry.deliveries) return true
+  if (!entry.deliveries) return false
   const state = entry.deliveries[upstreamName]
   return Boolean(state && state.status === 'pending')
 }
@@ -533,4 +499,23 @@ function buildInitialDeliveries(
     map[name] = { status: 'pending', attempts: 0 }
   }
   return Object.keys(map).length > 0 ? map : undefined
+}
+
+function validEntry(entry: SpoolEntry) {
+  return (
+    validLocalId(entry?.upstreamId) &&
+    isSafeSpoolId(entry.id) &&
+    isWireTurn(entry.payload) &&
+    entry.deliveries &&
+    Object.keys(entry.deliveries).length === 1
+  )
+}
+
+export function safeErrorCode(code: unknown) {
+  return typeof code === 'string' &&
+    /^(?:HTTP_\d{3}|E_(?:INGEST_FAILED|VALIDATION_ERROR|VALIDATION_FAILURE|NETWORK_ERROR|CLIENT_UPGRADE_REQUIRED))$/.test(
+      code
+    )
+    ? code
+    : 'E_INGEST_FAILED'
 }

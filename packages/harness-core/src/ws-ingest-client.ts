@@ -1,4 +1,6 @@
+import { isWirePulse, requireWireTurn } from './wire.js'
 import {
+  E_CLIENT_UPGRADE_REQUIRED,
   REALTIME_WS_INGEST_PATH,
   REALTIME_WS_MAX_PAYLOAD_BYTES,
   TOKTAKEN_CLIENT_VERSION_HEADER,
@@ -6,6 +8,8 @@ import {
   type TelemetryIngestWsClientMessage,
   type TelemetryIngestWsServerMessage,
   type TelemetryRealtimeIngestInput,
+  type ProjectLabelsRequest,
+  type ProjectLabelsResponse,
   type TelemetryTurnBatchIngestResponse,
   type TelemetryTurnIngestInput,
   type TelemetryTurnIngestResponse,
@@ -54,6 +58,7 @@ export interface UpstreamWsIngestClientOptions {
   fetchImpl?: typeof fetch
   httpClient?: TokTakenIngestClient
   logger?: ReporterLogger
+  onUpgradeRequired?: () => Promise<void>
   webSocketFactory?: (url: string, options: ClientOptions) => WebSocket
 }
 
@@ -103,8 +108,29 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
   private authFailedError: IngestHttpError | null = null
   private wsUnsupportedUntil = 0
   private closed = false
+  private upgradeError: IngestHttpError | undefined
+  private realtimeUntil = 0
+  private readonly onUpgradeRequired: (() => Promise<void>) | undefined
+  private blockUpgrade() {
+    if (!this.upgradeError) {
+      this.upgradeError = new IngestHttpError({
+        code: E_CLIENT_UPGRADE_REQUIRED,
+        message: 'Upgrade TokTaken before resuming telemetry.',
+        status: 426,
+        retryable: false,
+      })
+      this.logger?.error('Upgrade TokTaken before resuming telemetry', {
+        upstream: this.upstreamName,
+      })
+      void this.onUpgradeRequired?.().catch(() => undefined)
+      this.clearKeepAliveTimers()
+      this.rejectAllPendingTurns(this.upgradeError)
+    }
+    return this.upgradeError
+  }
 
   constructor(options: UpstreamWsIngestClientOptions) {
+    this.onUpgradeRequired = options.onUpgradeRequired
     this.upstreamName = options.name ?? 'default'
     this.apiUrl = options.apiUrl.replace(/\/+$/, '')
     this.wsUrl = buildWsIngestUrl(this.apiUrl)
@@ -124,11 +150,13 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         deviceKey: this.deviceKey,
         timeoutMs: this.timeoutMs,
         clientVersion: this.clientVersion,
-        fetchImpl: createCloseAwareFetch(options.fetchImpl ?? globalThis.fetch, this.closeAbortController.signal),
+        fetchImpl: createCloseAwareFetch(
+          options.fetchImpl ?? globalThis.fetch,
+          this.closeAbortController.signal
+        ),
       })
     this.webSocketFactory =
-      options.webSocketFactory ??
-      ((url, wsOptions) => new WebSocket(url, wsOptions))
+      options.webSocketFactory ?? ((url, wsOptions) => new WebSocket(url, wsOptions))
   }
 
   isConnected(): boolean {
@@ -145,10 +173,15 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
    * Fire-and-forget safe: never throws to callers; trips auth circuit breaker on 401/403.
    */
   async sendRealtime(payload: TelemetryRealtimeIngestInput): Promise<void> {
-    if (!payload.requests || payload.requests.length === 0 || this.closed) {
+    if (!isWirePulse(payload) || payload.requests.length === 0 || this.closed) {
       return
     }
-    if (!this.deviceKey || this.authFailedError) {
+    if (
+      this.upgradeError ||
+      Date.now() < this.realtimeUntil ||
+      !this.deviceKey ||
+      this.authFailedError
+    ) {
       return
     }
 
@@ -162,6 +195,14 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
       await sendFrame(socket, JSON.stringify(frame))
       return
     } catch (error) {
+      if (error instanceof IngestHttpError && error.status === 426) {
+        this.blockUpgrade()
+        return
+      }
+      if (error instanceof IngestHttpError && error.status === 429) {
+        this.realtimeUntil = Date.now() + (error.retryAfterMs ?? 1000)
+        return
+      }
       if (error instanceof IngestHttpError && error.authFailure) {
         this.authFailedError = error
         return
@@ -171,6 +212,9 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
     try {
       await this.httpClient.ingestRealtime(payload)
     } catch (httpError) {
+      if (httpError instanceof IngestHttpError && httpError.status === 426) this.blockUpgrade()
+      if (httpError instanceof IngestHttpError && httpError.status === 429)
+        this.realtimeUntil = Date.now() + (httpError.retryAfterMs ?? 1000)
       if (httpError instanceof IngestHttpError && httpError.authFailure) {
         this.authFailedError = httpError
       }
@@ -185,6 +229,16 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
     return this.sendRealtime(payload)
   }
 
+  async registerProjectLabels(payload: ProjectLabelsRequest): Promise<ProjectLabelsResponse> {
+    if (this.upgradeError) throw this.upgradeError
+    try {
+      return await this.httpClient.registerProjectLabels(payload)
+    } catch (error) {
+      if (error instanceof IngestHttpError && error.status === 426) throw this.blockUpgrade()
+      throw error
+    }
+  }
+
   /**
    * Sends a batch of durable turns over the exact same persistent WebSocket and awaits
    * `turns_ack` (or converts `turns_error` into `IngestHttpError`).
@@ -193,6 +247,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
   async ingestTurnsBatch(
     turns: readonly TelemetryTurnIngestInput[]
   ): Promise<TelemetryTurnBatchIngestResponse> {
+    turns.forEach(requireWireTurn)
     if (turns.length === 0) {
       return {
         totalTurns: 0,
@@ -204,6 +259,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
       }
     }
 
+    if (this.upgradeError) throw this.upgradeError
     this.assertAuthenticated()
 
     let socket: WebSocket
@@ -214,7 +270,8 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         this.authFailedError = connectError
         throw connectError
       }
-      if (connectError instanceof IngestHttpError && connectError.status === 429) throw connectError
+      if (connectError instanceof IngestHttpError && [426, 429].includes(connectError.status))
+        throw connectError
       return this.fallbackHttpTurnsBatch(turns)
     }
 
@@ -222,6 +279,8 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
   }
 
   async ingestTurn(payload: TelemetryTurnIngestInput): Promise<TelemetryTurnIngestResponse> {
+    requireWireTurn(payload)
+    if (this.upgradeError) throw this.upgradeError
     this.assertAuthenticated()
 
     let socket: WebSocket
@@ -232,7 +291,8 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         this.authFailedError = connectError
         throw connectError
       }
-      if (connectError instanceof IngestHttpError && connectError.status === 429) throw connectError
+      if (connectError instanceof IngestHttpError && [426, 429].includes(connectError.status))
+        throw connectError
       return this.fallbackHttpSingleTurn(payload)
     }
 
@@ -303,6 +363,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
     try {
       return await this.httpClient.ingestTurnsBatch(turns)
     } catch (error) {
+      if (error instanceof IngestHttpError && error.status === 426) throw this.blockUpgrade()
       if (error instanceof IngestHttpError && error.authFailure) {
         this.authFailedError = error
       }
@@ -316,6 +377,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
     try {
       return await this.httpClient.ingestTurn(turn)
     } catch (error) {
+      if (error instanceof IngestHttpError && error.status === 426) throw this.blockUpgrade()
       if (error instanceof IngestHttpError && error.authFailure) {
         this.authFailedError = error
       }
@@ -368,7 +430,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
             this.pendingTurns.delete(seq)
             pending.reject(
               new IngestHttpError({
-                message: `WebSocket send error: ${err.message}`,
+                message: 'WebSocket send error',
                 status: 0,
                 code: 'E_WS_SEND_ERROR',
                 retryable: true,
@@ -382,6 +444,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
   }
 
   private ensureConnected(): Promise<WebSocket> {
+    if (this.upgradeError) return Promise.reject(this.upgradeError)
     if (this.closed) {
       return Promise.reject(new WsUpgradeFallbackError('Client is closed'))
     }
@@ -434,7 +497,9 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         } catch {
           // Ignore terminate error.
         }
-        reject(new WsUpgradeFallbackError(`WebSocket handshake timed out after ${this.timeoutMs}ms`))
+        reject(
+          new WsUpgradeFallbackError(`WebSocket handshake timed out after ${this.timeoutMs}ms`)
+        )
       }, this.timeoutMs)
       handshakeTimer.unref?.()
 
@@ -473,6 +538,10 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
 
         const status = res.statusCode ?? 0
 
+        if (status === 426) {
+          reject(this.blockUpgrade())
+          return
+        }
         if (status === 429) {
           reject(
             new IngestHttpError({
@@ -498,21 +567,11 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
           return
         }
 
-        if (
-          status === 404 ||
-          status === 405 ||
-          status === 501 ||
-          (status >= 200 && status < 400)
-        ) {
+        if (status === 404 || status === 405 || status === 501 || (status >= 200 && status < 400)) {
           this.wsUnsupportedUntil = Date.now() + this.wsUnsupportedCooldownMs
         }
 
-        reject(
-          new WsUpgradeFallbackError(
-            `WebSocket upgrade rejected with HTTP ${status}`,
-            status
-          )
-        )
+        reject(new WsUpgradeFallbackError(`WebSocket upgrade rejected with HTTP ${status}`, status))
       }
 
       const onError = (err: Error) => {
@@ -592,9 +651,12 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         this.keepAliveDeadlineTimer = setTimeout(() => {
           this.keepAliveDeadlineTimer = null
           if (this.ws !== socket) return
-          this.logger?.debug('Upstream WebSocket keep-alive timed out; terminating & reconnecting', {
-            upstream: this.upstreamName,
-          })
+          this.logger?.debug(
+            'Upstream WebSocket keep-alive timed out; terminating & reconnecting',
+            {
+              upstream: this.upstreamName,
+            }
+          )
           this.ws = null
           this.clearKeepAliveTimers()
           try {
@@ -658,6 +720,36 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
       return
     }
 
+    if (parsed.type !== 'turns_error' && parsed.type !== 'error') return
+    if (parsed.code === E_CLIENT_UPGRADE_REQUIRED) {
+      this.blockUpgrade()
+      return
+    }
+    const hint = (parsed as { retryAfterMs?: number }).retryAfterMs
+    const delay =
+      typeof hint === 'number' && Number.isFinite(hint)
+        ? Math.min(3600000, Math.max(0, hint))
+        : 1000
+    if (
+      parsed.code === 'E_RATE_LIMIT_EXCEEDED' ||
+      (hint !== undefined && (parsed as { retryable?: boolean }).retryable)
+    ) {
+      const err = new IngestHttpError({
+        status: 429,
+        code: parsed.code,
+        message: 'Rate limited',
+        retryable: true,
+        retryAfterMs: delay,
+      })
+      const pending = parsed.seq !== undefined ? this.pendingTurns.get(parsed.seq) : undefined
+      if (pending) {
+        clearTimeout(pending.timer)
+        this.pendingTurns.delete(parsed.seq!)
+        pending.reject(err)
+      } else this.realtimeUntil = Date.now() + delay
+      return
+    }
+
     if (parsed.type === 'turns_error') {
       const authFailure = Boolean(parsed.authFailure)
       const validation =
@@ -669,10 +761,9 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
       let status = 503
       if (authFailure) status = 401
       else if (parsed.code === 'E_TELEMETRY_INGEST_FAILED') status = 500
-      else if (parsed.code === 'E_RATE_LIMIT_EXCEEDED') status = 429
       else if (validation && parsed.retryable === false) status = 422
       const err = new IngestHttpError({
-        message: parsed.message,
+        message: 'Ingest rejected by upstream.',
         status,
         code: parsed.code,
         retryable: status !== 422,
@@ -696,10 +787,9 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         parsed.code === 'E_FORBIDDEN' ||
         parsed.code === 'E_INVALID_DEVICE_KEY'
       const isValidationCode =
-        parsed.code === 'E_VALIDATION_FAILURE' ||
-        parsed.code === 'E_INVALID_TELEMETRY_PAYLOAD'
+        parsed.code === 'E_VALIDATION_FAILURE' || parsed.code === 'E_INVALID_TELEMETRY_PAYLOAD'
       const err = new IngestHttpError({
-        message: parsed.message,
+        message: 'Ingest rejected by upstream.',
         status: isAuthCode ? 401 : isValidationCode ? 422 : 503,
         code: parsed.code,
         retryable: !isValidationCode,
@@ -747,7 +837,9 @@ function sendFrame(socket: WebSocket, serialized: string): Promise<void> {
 function createCloseAwareFetch(fetchImpl: typeof fetch, closeSignal: AbortSignal): typeof fetch {
   return (input, init = {}) => {
     const controller = new AbortController()
-    const signals = [init.signal, closeSignal].filter((signal): signal is AbortSignal => Boolean(signal))
+    const signals = [init.signal, closeSignal].filter((signal): signal is AbortSignal =>
+      Boolean(signal)
+    )
     const listeners = new Map<AbortSignal, () => void>()
     const abortFrom = (signal: AbortSignal) => {
       if (!controller.signal.aborted) controller.abort(signal.reason)

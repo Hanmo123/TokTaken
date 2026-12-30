@@ -84,9 +84,9 @@ test('detects writes outside the samples under coarse same-second mtime and stal
   await utimes(f.source, coarse, coarse)
   assert.equal((await (await f.open()).inspect(f.source))?.mode, 'reset')
   const manifest = path.join(f.dir, 'test.json')
-  const parsed = JSON.parse(await readFile(manifest, 'utf8'))
-  parsed.records = {}
-  await writeFile(manifest, JSON.stringify(parsed))
+  const encoded = await readFile(manifest, 'utf8')
+  assert.ok(!encoded.includes(sessionId))
+  await writeFile(manifest, encoded.slice(10))
   assert.equal((await (await f.open()).inspect(f.source))?.mode, 'reset')
 })
 

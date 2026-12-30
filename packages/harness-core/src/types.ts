@@ -1,5 +1,4 @@
 import type {
-  TelemetryRealtimeIngestInput,
   TelemetryTurnIngestInput,
 } from '@toktaken/shared'
 
@@ -22,6 +21,9 @@ export interface ReporterPaths {
 export interface StoredUpstreamConfig {
   /** Stable unique identifier (e.g. "default", "prod", "staging", "local") */
   name: string
+  /** Random local binding for privacy keys, stable across URL and credential changes. */
+  localId?: string
+  privacy?: { projectNameMode?: string }
   /** TokTaken API base URL */
   apiUrl: string
   /** Device ingestion key for this upstream */
@@ -40,10 +42,13 @@ export interface StoredReporterConfig {
   debug?: boolean
   timeoutMs?: number
   harnessOptions?: Record<string, Record<string, unknown>>
+  localProfiles?: Record<string, { localId: string; privacy: { projectNameMode: string } }>
 }
 
 export interface ResolvedUpstreamConfig {
   name: string
+  localId?: string
+  projectNameMode?: string
   apiUrl: string
   deviceKey: string | null
   enabled: boolean
@@ -90,21 +95,20 @@ export interface SpoolTargetDelivery {
 }
 
 export interface SpoolEntry {
+  upstreamId?: string
   id: string
   harness: HarnessId
   createdAt: string
   attempts: number
   lastAttemptAt?: string
   lastError?: string
-  /**
-   * Optional per-upstream delivery state map for multi-upstream fan-out.
-   * When omitted (legacy spool files), all enabled upstreams are treated as pending.
-   */
+  /** Exactly one upstream owns each V2 payload. */
   deliveries?: Record<string, SpoolTargetDelivery>
   payload: TelemetryTurnIngestInput
 }
 
 export interface UpstreamFlushSummary {
+  pauseReason?: 'E_CLIENT_UPGRADE_REQUIRED' | 'E_INVALID_PROJECT_NAME_MODE'
   name: string
   apiUrl: string
   sent: number
@@ -177,7 +181,7 @@ export interface HarnessHookOutput {
   /** Cursor updates to persist once turns are accepted into spool/API */
   cursorUpdates?: SessionCursor[]
   /** Optional real-time request-level telemetry pulses extracted mid-turn */
-  realtime?: TelemetryRealtimeIngestInput[]
+  realtime?: import('./wire.js').LocalPulse[]
   /** Optional incremental byte-offset cursors for real-time transcript readers */
   realtimeCursorUpdates?: RealtimeFileCursor[]
 }
