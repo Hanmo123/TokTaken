@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { inject } from '@adonisjs/core'
 import logger from '@adonisjs/core/services/logger'
 import { isTelemetryTiming } from '@toktaken/shared'
@@ -20,6 +21,7 @@ import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_con
 import { RealtimeTelemetryStoreContract } from '#telemetry/realtime/realtime_store_contract'
 
 const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+const MAX_REQUEST_ID_LENGTH = 128
 
 /**
  * Application service responsible for validating, normalizing, pricing, aggregating, and
@@ -50,7 +52,9 @@ export default class TelemetryIngestService {
     const ingestedAt = new Date().toISOString()
     const record = this.buildTurnIngestRecord(input, deviceContext, ingestedAt)
     const response = await this.telemetryStore.ingestTurn(record)
-    this.realtimeStore.syncFromTurnRecords([record])
+    if (!response.duplicate) {
+      this.realtimeStore.syncFromTurnRecords([record])
+    }
     return response
   }
 
@@ -63,7 +67,10 @@ export default class TelemetryIngestService {
       this.buildTurnIngestRecord(turn, deviceContext, ingestedAt)
     )
     const response = await this.telemetryStore.ingestTurnBatch(records)
-    this.realtimeStore.syncFromTurnRecords(records)
+    const acceptedRecords = records.filter((_, index) => !response.results[index]?.duplicate)
+    if (acceptedRecords.length > 0) {
+      this.realtimeStore.syncFromTurnRecords(acceptedRecords)
+    }
     return response
   }
 
@@ -99,7 +106,7 @@ export default class TelemetryIngestService {
 
     for (const [index, req] of input.requests.entries()) {
       const sequence = req.sequence ?? index
-      const requestId = req.requestId?.trim() || `${input.turnId}:${sequence}`
+      const requestId = req.requestId?.trim() || buildFallbackRequestId(input.turnId, sequence)
 
       if (seenRequestIds.has(requestId)) {
         throw new TelemetryPayloadValidationException(
@@ -136,8 +143,11 @@ export default class TelemetryIngestService {
       turnCacheWriteTokens += normalizedUsage.cacheWriteTokens
       turnReasoningTokens += normalizedUsage.reasoningTokens
       turnTotalTokens += normalizedUsage.totalTokens
-      turnCostNanoUsd += costNanoUsd
-      turnCacheSavingsNanoUsd += cacheSavingsNanoUsd
+      turnCostNanoUsd = Math.min(Number.MAX_SAFE_INTEGER, turnCostNanoUsd + costNanoUsd)
+      turnCacheSavingsNanoUsd = Math.min(
+        Number.MAX_SAFE_INTEGER,
+        turnCacheSavingsNanoUsd + cacheSavingsNanoUsd
+      )
 
       for (const [ttlKey, tokens] of Object.entries(normalizedUsage.cacheWriteByTtl)) {
         turnCacheWriteByTtl[ttlKey] = (turnCacheWriteByTtl[ttlKey] ?? 0) + tokens
@@ -236,6 +246,17 @@ export default class TelemetryIngestService {
       requests: normalizedRequests,
     }
   }
+}
+
+function buildFallbackRequestId(turnId: string, sequence: number): string {
+  const raw = `${turnId}:${sequence}`
+  if (raw.length <= MAX_REQUEST_ID_LENGTH) {
+    return raw
+  }
+  const digest = createHash('sha256').update(raw).digest('hex').slice(0, 16)
+  const suffix = `:h:${digest}`
+  const prefix = turnId.slice(0, Math.max(0, MAX_REQUEST_ID_LENGTH - suffix.length))
+  return `${prefix}${suffix}`
 }
 
 function normalizeRequestUsage(

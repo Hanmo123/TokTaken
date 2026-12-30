@@ -571,4 +571,237 @@ test.group('MemoryRealtimeTelemetryStore', () => {
     await store.ensureHydrated(backingStore, nowMs)
     assert.equal(backingStore.seedQueryCalls, 2)
   })
+
+  test('authoritative finalized turn entries ignore delayed mid-turn realtime pulses', ({
+    assert,
+  }) => {
+    const store = new MemoryRealtimeTelemetryStore(new ModelPricingService(), {
+      sweepIntervalMs: 0,
+    })
+    const nowMs = Date.parse('2026-12-28T09:10:00.000Z')
+    const device = makeDevice('dev-auth-1', 11, 'Mac')
+    const dirtyCalls: number[][] = []
+    store.onUsersDirty((users) => dirtyCalls.push([...users]))
+
+    // 1. Mid-turn pulse reports partial tokens (500)
+    const initial = store.ingestRealtime(
+      {
+        harness: 'codex',
+        requests: [
+          {
+            requestId: 'req-final-1',
+            model: 'gpt-5',
+            inputTokens: 400,
+            outputTokens: 100,
+            occurredAt: nowMs - 5_000,
+          },
+        ],
+      },
+      device,
+      nowMs
+    )
+    assert.equal(initial, 1)
+    assert.equal(store.buildPersonalSnapshot(11, [], nowMs).totals.totalTokens, 500)
+
+    // 2. Durable turn finalization promotes entry to authoritative (1,200 tokens)
+    store.syncFromTurnRecords(
+      [
+        {
+          turn: {
+            occurredAt: new Date(nowMs - 2_000).toISOString(),
+            ingestedAt: new Date(nowMs).toISOString(),
+            deviceId: device.deviceId,
+            ownerUserId: 11,
+            organizationId: null,
+            scopeType: 'personal',
+            scopeId: '11',
+            sessionId: 'sess-1',
+            turnId: 'turn-1',
+            parentTurnId: null,
+            harness: 'codex',
+            harnessVersion: null,
+            projectKey: 'proj-a',
+            status: 'completed',
+            startedAt: null,
+            endedAt: new Date(nowMs - 2_000).toISOString(),
+            durationMs: 2000,
+            durationSource: 'derived',
+            requestCount: 1,
+            errorRequestCount: 0,
+            usage: {
+              inputTokens: 1000,
+              outputTokens: 200,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              cacheWriteByTtl: {},
+              reasoningTokens: 0,
+              totalTokens: 1200,
+            },
+            costNanoUsd: 10_000_000,
+            cacheSavingsNanoUsd: 0,
+            tags: null,
+          },
+          requests: [
+            {
+              occurredAt: new Date(nowMs - 2_000).toISOString(),
+              ingestedAt: new Date(nowMs).toISOString(),
+              deviceId: device.deviceId,
+              ownerUserId: 11,
+              organizationId: null,
+              scopeType: 'personal',
+              scopeId: '11',
+              sessionId: 'sess-1',
+              turnId: 'turn-1',
+              requestId: 'req-final-1',
+              sequence: 0,
+              harness: 'codex',
+              harnessVersion: null,
+              projectKey: 'proj-a',
+              provider: 'openai',
+              model: 'gpt-5',
+              type: 'main',
+              subagentRole: null,
+              reasoningEffort: null,
+              status: 'ok',
+              errorCode: null,
+              httpStatus: 200,
+              stopReason: 'end_turn',
+              streaming: true,
+              startedAt: null,
+              ttftMs: null,
+              durationMs: 2000,
+              usage: {
+                inputTokens: 1000,
+                outputTokens: 200,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                cacheWriteByTtl: {},
+                reasoningTokens: 0,
+                totalTokens: 1200,
+              },
+              costNanoUsd: 10_000_000,
+              cacheSavingsNanoUsd: 0,
+              tags: null,
+            },
+          ],
+        },
+      ],
+      nowMs
+    )
+    assert.equal(store.buildPersonalSnapshot(11, [], nowMs).totals.totalTokens, 1200)
+    const dirtyBeforeStale = dirtyCalls.length
+
+    // 3. Delayed mid-turn pulse for the same (deviceId, requestId) MUST NOT overwrite finalized tokens
+    const staleAccepted = store.ingestRealtime(
+      {
+        harness: 'codex',
+        requests: [
+          {
+            requestId: 'req-final-1',
+            model: 'gpt-5',
+            inputTokens: 400,
+            outputTokens: 100,
+            occurredAt: nowMs - 5_000,
+          },
+        ],
+      },
+      device,
+      nowMs
+    )
+    assert.equal(staleAccepted, 0)
+    assert.equal(dirtyCalls.length, dirtyBeforeStale)
+    assert.equal(store.buildPersonalSnapshot(11, [], nowMs).totals.totalTokens, 1200)
+  })
+
+  test('evictByDevice, evictByUser, and clear during in-flight ensureHydrated never resurrect evicted entries', async ({
+    assert,
+  }) => {
+    const store = new MemoryRealtimeTelemetryStore(new ModelPricingService(), {
+      sweepIntervalMs: 0,
+    })
+    const nowMs = Date.parse('2026-12-28T10:00:00.000Z')
+    let resolveSeeds!: (rows: RealtimeSeedRecord[]) => void
+
+    class DeferredSeedStore extends SeedableTelemetryStore {
+      override queryRecentRealtimeSeeds(): Promise<RealtimeSeedRecord[]> {
+        this.seedQueryCalls += 1
+        return new Promise((resolve) => {
+          resolveSeeds = resolve
+        })
+      }
+    }
+
+    const backingStore = new DeferredSeedStore()
+    const hydrationPromise = store.ensureHydrated(backingStore, nowMs)
+
+    // Evict dev-deleted (User 1) and all of User 2 while DB seed query is still in flight
+    store.evictByDevice('dev-deleted')
+    store.evictByUser(2)
+
+    resolveSeeds([
+      {
+        deviceId: 'dev-deleted',
+        ownerUserId: 1,
+        requestId: 'r-deleted',
+        occurredAt: new Date(nowMs - MINUTE_MS).toISOString(),
+        projectKey: 'p1',
+        harness: 'codex',
+        model: 'gpt-5',
+        totalTokens: 9_999,
+        costNanoUsd: 1_000_000,
+      },
+      {
+        deviceId: 'dev-surviving',
+        ownerUserId: 1,
+        requestId: 'r-keep',
+        occurredAt: new Date(nowMs - MINUTE_MS).toISOString(),
+        projectKey: 'p1',
+        harness: 'codex',
+        model: 'gpt-5',
+        totalTokens: 321,
+        costNanoUsd: 500_000,
+      },
+      {
+        deviceId: 'dev-user-2',
+        ownerUserId: 2,
+        requestId: 'r-u2',
+        occurredAt: new Date(nowMs - MINUTE_MS).toISOString(),
+        projectKey: 'p2',
+        harness: 'codex',
+        model: 'gpt-5',
+        totalTokens: 8_888,
+        costNanoUsd: 2_000_000,
+      },
+    ])
+
+    await hydrationPromise
+
+    const snap1 = store.buildPersonalSnapshot(1, [], nowMs)
+    assert.equal(snap1.totals.totalTokens, 321)
+    assert.equal(snap1.totals.requestCount, 1)
+
+    const snap2 = store.buildPersonalSnapshot(2, [], nowMs)
+    assert.equal(snap2.totals.totalTokens, 0)
+    assert.equal(snap2.totals.requestCount, 0)
+
+    // Also verify clear() during in-flight hydration discards stale seeds completely
+    store.clear()
+    const secondHydration = store.ensureHydrated(backingStore, nowMs)
+    store.clear()
+    resolveSeeds([
+      {
+        deviceId: 'dev-ghost',
+        ownerUserId: 3,
+        requestId: 'r-ghost',
+        occurredAt: new Date(nowMs - MINUTE_MS).toISOString(),
+        projectKey: 'p3',
+        harness: 'codex',
+        model: 'gpt-5',
+        totalTokens: 777,
+        costNanoUsd: 100_000,
+      },
+    ])
+    await secondHydration
+    assert.equal(store.buildPersonalSnapshot(3, [], nowMs).totals.totalTokens, 0)
+  })
 })

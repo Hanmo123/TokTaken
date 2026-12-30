@@ -254,6 +254,21 @@ test.group(
           assert.equal(rows[0]?.turnCount, 1)
           assert.equal(rows[0]?.requestCount, 0)
           assert.equal(rows[0]?.totalTokens, 0)
+
+          // Even when includeTurnDuration is false, turn-only completion buckets MUST still appear
+          // with turnCount=1 so cross-day turns never vanish or diverge between raw & rollup reads.
+          const rowsNoDuration = await store.queryTimeSeries({
+            filters: query.filters,
+            timeRange: query.timeRange,
+            bucket: '1h',
+            groupBy: [dimension],
+            includeTurnDuration: false,
+          })
+          assert.lengthOf(rowsNoDuration, 1)
+          assert.equal(rowsNoDuration[0]?.bucketStart, '2026-03-02T05:00:00.000Z')
+          assert.equal(rowsNoDuration[0]?.turnCount, 1)
+          assert.equal(rowsNoDuration[0]?.requestCount, 0)
+          assert.isUndefined(rowsNoDuration[0]?.totalTurnDurationMs)
         }
       }
       await verify(rawStore)

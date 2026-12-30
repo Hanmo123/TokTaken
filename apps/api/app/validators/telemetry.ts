@@ -2,6 +2,9 @@ import { REALTIME_MAX_REQUESTS_PER_BATCH, TURN_DURATION_SOURCES } from '@toktake
 import vine from '@vinejs/vine'
 
 const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+/** Safe single-request upper bound preventing JS precision loss and BIGINT cost overflows. */
+const MAX_REQUEST_TOKEN_COUNT = 10_000_000_000
+const MAX_INT32 = 2_147_483_647
 
 const realtimeTimestampRule = vine.createRule((value, _options, field) => {
   if (typeof value === 'number') {
@@ -38,18 +41,23 @@ const realtimeTimestampRule = vine.createRule((value, _options, field) => {
 
 const createCacheWriteTierSchema = () =>
   vine.object({
-    ttlSeconds: vine.number().min(1).withoutDecimals(),
-    tokens: vine.number().min(0).withoutDecimals(),
+    ttlSeconds: vine.number().min(1).max(MAX_INT32).withoutDecimals(),
+    tokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals(),
   })
 
 const createRequestTokenUsageSchema = () =>
   vine.object({
-    inputTokens: vine.number().min(0).withoutDecimals(),
-    outputTokens: vine.number().min(0).withoutDecimals(),
-    cacheReadTokens: vine.number().min(0).withoutDecimals().optional(),
-    cacheWriteTokens: vine.number().min(0).withoutDecimals().optional(),
+    inputTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals(),
+    outputTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals(),
+    cacheReadTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals().optional(),
+    cacheWriteTokens: vine
+      .number()
+      .min(0)
+      .max(MAX_REQUEST_TOKEN_COUNT)
+      .withoutDecimals()
+      .optional(),
     cacheWriteTiers: vine.array(createCacheWriteTierSchema()).maxLength(16).optional(),
-    reasoningTokens: vine.number().min(0).withoutDecimals().optional(),
+    reasoningTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals().optional(),
   })
 
 // Preserve malformed timings as an invalid numeric sentinel. The shared HTTP/WS service
@@ -107,10 +115,15 @@ const createTelemetryRealtimeRequestSchema = () =>
   vine.object({
     requestId: vine.string().trim().minLength(1).maxLength(128),
     model: vine.string().trim().minLength(1).maxLength(128),
-    inputTokens: vine.number().min(0).withoutDecimals(),
-    outputTokens: vine.number().min(0).withoutDecimals(),
-    cacheReadTokens: vine.number().min(0).withoutDecimals().optional(),
-    cacheWriteTokens: vine.number().min(0).withoutDecimals().optional(),
+    inputTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals(),
+    outputTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals(),
+    cacheReadTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals().optional(),
+    cacheWriteTokens: vine
+      .number()
+      .min(0)
+      .max(MAX_REQUEST_TOKEN_COUNT)
+      .withoutDecimals()
+      .optional(),
     occurredAt: vine
       .any()
       .use(realtimeTimestampRule())

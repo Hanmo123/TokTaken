@@ -374,9 +374,7 @@ export class PostgresRollupQueryRouter {
       ),
     ])
 
-    const points = includeTurnDuration
-      ? includeTurnBuckets(reqRows, turnStatsMap, groupBy.length)
-      : reqRows
+    const points = includeTurnBuckets(reqRows, turnStatsMap, groupBy.length)
     return points.map((row) => {
       const requestCount = toSafeNumber(row.request_count)
       const dimensions: Partial<Record<TelemetryDimension, string>> = {}

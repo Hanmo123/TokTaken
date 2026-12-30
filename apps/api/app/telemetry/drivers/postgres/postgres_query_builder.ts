@@ -299,7 +299,12 @@ export function includeTurnBuckets(
   const keys = new Set(requests.map((row) => buildTimeSeriesPointKey(row, dimCount)))
   const missing: Record<string, unknown>[] = []
   for (const [key, turn] of turns) {
-    if (!keys.has(key)) missing.push(turn.row)
+    if (
+      !keys.has(key) &&
+      (turn.turnCount > 0 || turn.totalTurnDurationMs > 0 || turn.validTurnDurationCount > 0)
+    ) {
+      missing.push(turn.row)
+    }
   }
   if (!missing.length) return requests
   return [...requests, ...missing].sort((a, b) =>

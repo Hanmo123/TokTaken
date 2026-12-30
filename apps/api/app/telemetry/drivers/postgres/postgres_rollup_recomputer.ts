@@ -698,11 +698,9 @@ export class PostgresRollupRecomputer {
 
     let scannedRequests = 0
     let updatedRequests = 0
-    const affectedTurnKeys = new Map<
-      string,
-      { deviceId: string; sessionId: string; turnId: string }
-    >()
-    const dirtyRefs: DirtyHourBucketRef[] = []
+    const updatedTurnKeys = new Set<string>()
+    const dirtyBucketKeys = new Set<string>()
+    const affectedUserIds = new Set<number>()
 
     while (true) {
       const clauses: string[] = []
@@ -777,6 +775,11 @@ export class PostgresRollupRecomputer {
         costNanoUsd: number
         cacheSavingsNanoUsd: number
       }> = []
+      const chunkAffectedTurnKeys = new Map<
+        string,
+        { deviceId: string; sessionId: string; turnId: string }
+      >()
+      const chunkDirtyRefs: DirtyHourBucketRef[] = []
 
       for (const row of rows) {
         const rawTtl =
@@ -812,13 +815,13 @@ export class PostgresRollupRecomputer {
             cacheSavingsNanoUsd: nextSavings,
           })
 
-          affectedTurnKeys.set(`${deviceId}\u0000${sessionId}\u0000${turnId}`, {
+          chunkAffectedTurnKeys.set(`${deviceId}\u0000${sessionId}\u0000${turnId}`, {
             deviceId,
             sessionId,
             turnId,
           })
 
-          dirtyRefs.push({
+          chunkDirtyRefs.push({
             ownerUserId: toSafeNumber(row.owner_user_id),
             hourBucketIso: floorToUtcHourIso(toIsoString(row.occurred_at)),
           })
@@ -841,52 +844,35 @@ export class PostgresRollupRecomputer {
           )
         }
 
-        await connection.rawQuery(
-          `
-          UPDATE ${this.safeRequestsTable} AS r
-          SET
-            cost_nano_usd = v.cost_nano_usd,
-            cache_savings_nano_usd = v.cache_savings_nano_usd
-          FROM (
-            VALUES ${valuePlaceholders.join(', ')}
-          ) AS v(device_id_txt, session_id, turn_id, request_id, cost_nano_usd, cache_savings_nano_usd)
-          WHERE r.device_id = v.device_id_txt::uuid
-            AND r.session_id = v.session_id
-            AND r.turn_id = v.turn_id
-            AND r.request_id = v.request_id
-          `,
-          updateBindings
-        )
+        const chunkTurnTuples = Array.from(chunkAffectedTurnKeys.values())
+        const tuplePlaceholders = chunkTurnTuples.map(() => '(?::uuid, ?, ?)').join(', ')
+        const tupleBindings: string[] = []
+        for (const item of chunkTurnTuples) {
+          tupleBindings.push(item.deviceId, item.sessionId, item.turnId)
+        }
 
-        updatedRequests += updates.length
-      }
+        const chunkUpdatedTurnKeys: string[] = []
+        const txDirtyRefs = [...chunkDirtyRefs]
 
-      const lastRow = rows[rows.length - 1]!
-      cursor = {
-        deviceId: String(lastRow.device_id),
-        sessionId: String(lastRow.session_id),
-        turnId: String(lastRow.turn_id),
-        requestId: String(lastRow.request_id),
-      }
-
-      if (rows.length < REPRICE_SCAN_CHUNK_SIZE) {
-        break
-      }
-    }
-
-    let updatedTurns = 0
-    let dirtyBucketsMarked = 0
-
-    if (affectedTurnKeys.size > 0) {
-      const turnTuples = Array.from(affectedTurnKeys.values())
-      await connection.transaction(async (trx) => {
-        for (let offset = 0; offset < turnTuples.length; offset += REPRICE_SCAN_CHUNK_SIZE) {
-          const chunk = turnTuples.slice(offset, offset + REPRICE_SCAN_CHUNK_SIZE)
-          const tuplePlaceholders = chunk.map(() => '(?::uuid, ?, ?)').join(', ')
-          const tupleBindings: string[] = []
-          for (const item of chunk) {
-            tupleBindings.push(item.deviceId, item.sessionId, item.turnId)
-          }
+        // Atomically update requests, recompute parent turns, and mark dirty buckets
+        // per batch so a crash mid-reprice never leaves request/turn/rollup drift.
+        await connection.transaction(async (trx) => {
+          await trx.rawQuery(
+            `
+            UPDATE ${this.safeRequestsTable} AS r
+            SET
+              cost_nano_usd = v.cost_nano_usd,
+              cache_savings_nano_usd = v.cache_savings_nano_usd
+            FROM (
+              VALUES ${valuePlaceholders.join(', ')}
+            ) AS v(device_id_txt, session_id, turn_id, request_id, cost_nano_usd, cache_savings_nano_usd)
+            WHERE r.device_id = v.device_id_txt::uuid
+              AND r.session_id = v.session_id
+              AND r.turn_id = v.turn_id
+              AND r.request_id = v.request_id
+            `,
+            updateBindings
+          )
 
           const updatedTurnRows = await trx.rawQuery(
             `
@@ -915,31 +901,55 @@ export class PostgresRollupRecomputer {
             WHERE t.device_id = ts.device_id
               AND t.session_id = ts.session_id
               AND t.turn_id = ts.turn_id
-            RETURNING t.owner_user_id, t.occurred_at
+            RETURNING t.device_id::text AS device_id, t.session_id, t.turn_id, t.owner_user_id, t.occurred_at
             `,
             tupleBindings
           )
 
           const returnedTurns = (updatedTurnRows.rows ?? []) as Array<Record<string, unknown>>
-          updatedTurns += returnedTurns.length
-
           for (const tRow of returnedTurns) {
-            dirtyRefs.push({
+            chunkUpdatedTurnKeys.push(
+              `${String(tRow.device_id)}\u0000${String(tRow.session_id)}\u0000${String(tRow.turn_id)}`
+            )
+            txDirtyRefs.push({
               ownerUserId: toSafeNumber(tRow.owner_user_id),
               hourBucketIso: floorToUtcHourIso(toIsoString(tRow.occurred_at)),
             })
           }
-        }
 
-        dirtyBucketsMarked = await markDirtyHourBuckets(trx, dirtyRefs, new Date().toISOString())
-      })
+          await markDirtyHourBuckets(trx, txDirtyRefs, new Date().toISOString())
+        })
+
+        updatedRequests += updates.length
+        for (const turnKey of chunkUpdatedTurnKeys) {
+          updatedTurnKeys.add(turnKey)
+        }
+        for (const ref of txDirtyRefs) {
+          if (ref.ownerUserId > 0) {
+            dirtyBucketKeys.add(`${ref.ownerUserId}:${ref.hourBucketIso}`)
+            affectedUserIds.add(ref.ownerUserId)
+          }
+        }
+      }
+
+      const lastRow = rows[rows.length - 1]!
+      cursor = {
+        deviceId: String(lastRow.device_id),
+        sessionId: String(lastRow.session_id),
+        turnId: String(lastRow.turn_id),
+        requestId: String(lastRow.request_id),
+      }
+
+      if (rows.length < REPRICE_SCAN_CHUNK_SIZE) {
+        break
+      }
     }
 
+    const updatedTurns = updatedTurnKeys.size
+    const dirtyBucketsMarked = dirtyBucketKeys.size
+
     let flushedBuckets = 0
-    if (shouldFlush && dirtyBucketsMarked > 0) {
-      const affectedUserIds = Array.from(new Set(dirtyRefs.map((item) => item.ownerUserId))).filter(
-        (uid) => uid > 0
-      )
+    if (shouldFlush && affectedUserIds.size > 0) {
       for (const uid of affectedUserIds) {
         while (true) {
           const flushRes = await this.flushDirtyRollups({

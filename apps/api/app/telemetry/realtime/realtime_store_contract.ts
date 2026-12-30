@@ -22,6 +22,8 @@ export interface RealtimePulseEntry {
   model: string
   totalTokens: number
   costNanoUsd: number
+  /** True once finalized via durable turn ingestion or DB hydration; prevents stale mid-turn pulses from overwriting final counts. */
+  authoritative?: boolean
 }
 
 export interface RealtimeDeviceLabel {

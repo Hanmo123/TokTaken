@@ -57,6 +57,9 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
   #sweepTimer: ReturnType<typeof setInterval> | null = null
   #hydrated = false
   #hydrationPromise: Promise<void> | null = null
+  #hydrationGeneration = 0
+  readonly #evictedDevicesDuringHydration = new Set<string>()
+  readonly #evictedUsersDuringHydration = new Set<number>()
 
   constructor(
     private readonly modelPricingService: ModelPricingService,
@@ -113,6 +116,11 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
       }
 
       const key = buildEntryKey(device.deviceId, requestId)
+      const existing = userEntries.get(key)
+      if (existing?.authoritative) {
+        continue
+      }
+
       userEntries.set(key, {
         deviceId: device.deviceId,
         ownerUserId: device.ownerUserId,
@@ -124,6 +132,7 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
         model,
         totalTokens,
         costNanoUsd,
+        authoritative: false,
       })
       acceptedCount += 1
     }
@@ -170,6 +179,7 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
           model,
           totalTokens: toNonNegativeInt(req.usage.totalTokens),
           costNanoUsd: toNonNegativeInt(req.costNanoUsd),
+          authoritative: true,
         })
         dirtyUsers.add(req.ownerUserId)
       }
@@ -183,6 +193,10 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
   evictByDevice(deviceId: string): void {
     if (!deviceId) {
       return
+    }
+
+    if (this.#hydrationPromise !== null) {
+      this.#evictedDevicesDuringHydration.add(deviceId)
     }
 
     const dirtyUsers = new Set<number>()
@@ -209,6 +223,10 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
   }
 
   evictByUser(userId: number): void {
+    if (this.#hydrationPromise !== null) {
+      this.#evictedUsersDuringHydration.add(userId)
+    }
+
     const existing = this.#entriesByUser.get(userId)
     if (!existing || existing.size === 0) {
       this.#entriesByUser.delete(userId)
@@ -255,6 +273,7 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
         model,
         totalTokens: toNonNegativeInt(seed.totalTokens),
         costNanoUsd: toNonNegativeInt(seed.costNanoUsd),
+        authoritative: true,
       })
     }
   }
@@ -268,15 +287,36 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
       return this.#hydrationPromise
     }
 
+    const generation = ++this.#hydrationGeneration
+    this.#evictedDevicesDuringHydration.clear()
+    this.#evictedUsersDuringHydration.clear()
+
     const sinceIso = new Date(nowMs - RETENTION_MS).toISOString()
     const promise = telemetryStore
       .queryRecentRealtimeSeeds(sinceIso)
       .then((seeds) => {
-        this.seedRequests(seeds, nowMs)
+        if (this.#hydrationGeneration !== generation) {
+          return
+        }
+        const filteredSeeds =
+          this.#evictedDevicesDuringHydration.size > 0 || this.#evictedUsersDuringHydration.size > 0
+            ? seeds.filter(
+                (seed) =>
+                  !this.#evictedDevicesDuringHydration.has(seed.deviceId) &&
+                  !this.#evictedUsersDuringHydration.has(seed.ownerUserId)
+              )
+            : seeds
+        this.seedRequests(filteredSeeds, nowMs)
         this.#hydrated = true
       })
       .finally(() => {
-        this.#hydrationPromise = null
+        if (this.#hydrationGeneration === generation) {
+          this.#evictedDevicesDuringHydration.clear()
+          this.#evictedUsersDuringHydration.clear()
+        }
+        if (this.#hydrationPromise === promise) {
+          this.#hydrationPromise = null
+        }
       })
 
     this.#hydrationPromise = promise
@@ -345,7 +385,10 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
   }
 
   clear(): void {
+    this.#hydrationGeneration += 1
     this.#entriesByUser.clear()
+    this.#evictedDevicesDuringHydration.clear()
+    this.#evictedUsersDuringHydration.clear()
     this.#hydrated = false
     this.#hydrationPromise = null
   }
