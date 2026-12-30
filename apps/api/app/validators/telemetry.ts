@@ -1,10 +1,56 @@
-import { REALTIME_MAX_REQUESTS_PER_BATCH, TURN_DURATION_SOURCES } from '@toktaken/shared'
+import {
+  identityVersion,
+  isAllowedTelemetryTag,
+  isWireId,
+  REALTIME_MAX_REQUESTS_PER_BATCH,
+  TURN_DURATION_SOURCES,
+} from '@toktaken/shared'
 import vine from '@vinejs/vine'
+import type { SchemaTypes } from '@vinejs/vine/types'
+import type { WireId } from '@toktaken/shared'
 
 const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
 /** Safe single-request upper bound preventing JS precision loss and BIGINT cost overflows. */
 const MAX_REQUEST_TOKEN_COUNT = 10_000_000_000
 const MAX_INT32 = 2_147_483_647
+
+const wireIdRule = vine.createRule((value, _options, field) => {
+  if (!isWireId(value))
+    field.report('The {{ field }} field must be a 32-character lowercase wire ID', 'wireId', field)
+})
+
+export function strictObject<T extends Record<string, SchemaTypes>>(properties: T) {
+  const keys = new Set(Object.keys(properties))
+  return vine.object(properties).use(
+    vine.createRule((value, _, field) => {
+      if (value && typeof value === 'object' && Object.keys(value).some((key) => !keys.has(key))) {
+        field.report('Unexpected field', 'unknownField', field)
+      }
+    })()
+  )
+}
+
+const tags = () =>
+  vine
+    .record(vine.string().maxLength(64))
+    .use(
+      vine.createRule((value, _, field) => {
+        if (
+          value &&
+          typeof value === 'object' &&
+          Object.entries(value).some(([key, item]) => !isAllowedTelemetryTag(key, item))
+        ) {
+          field.report('Invalid telemetry tag', 'tag', field)
+        }
+      })()
+    )
+    .optional()
+
+export const wireId = () =>
+  vine
+    .string()
+    .use(wireIdRule())
+    .transform((value) => value as WireId)
 
 const realtimeTimestampRule = vine.createRule((value, _options, field) => {
   if (typeof value === 'number') {
@@ -40,13 +86,13 @@ const realtimeTimestampRule = vine.createRule((value, _options, field) => {
 })
 
 const createCacheWriteTierSchema = () =>
-  vine.object({
+  strictObject({
     ttlSeconds: vine.number().min(1).max(MAX_INT32).withoutDecimals(),
     tokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals(),
   })
 
 const createRequestTokenUsageSchema = () =>
-  vine.object({
+  strictObject({
     inputTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals(),
     outputTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals(),
     cacheReadTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals().optional(),
@@ -68,8 +114,8 @@ function parseTiming(value: unknown): number {
 }
 
 const createTelemetryRequestSchema = () =>
-  vine.object({
-    requestId: vine.string().trim().minLength(1).maxLength(128).optional(),
+  strictObject({
+    requestId: wireId(),
     sequence: vine.number().min(0).max(2_147_483_647).withoutDecimals().optional(),
     model: vine.string().trim().minLength(1).maxLength(128),
     provider: vine.string().trim().minLength(1).maxLength(64).optional(),
@@ -91,16 +137,17 @@ const createTelemetryRequestSchema = () =>
       .optional(),
     durationMs: vine.number().parse(parseTiming),
     usage: createRequestTokenUsageSchema(),
-    tags: vine.record(vine.string().maxLength(256)).optional(),
+    tags: tags(),
   })
 
 const createTelemetryTurnProperties = () => ({
-  sessionId: vine.string().trim().minLength(1).maxLength(128),
-  turnId: vine.string().trim().minLength(1).maxLength(128),
-  parentTurnId: vine.string().trim().minLength(1).maxLength(128).optional(),
+  identityVersion: vine.literal(identityVersion),
+  sessionId: vine.string().use(wireIdRule()),
+  turnId: vine.string().use(wireIdRule()),
+  parentTurnId: vine.string().use(wireIdRule()).optional(),
   harness: vine.string().trim().minLength(1).maxLength(64),
   harnessVersion: vine.string().trim().maxLength(64).optional(),
-  projectKey: vine.string().trim().maxLength(128).optional(),
+  projectId: vine.string().use(wireIdRule()).nullable().optional(),
   status: vine.enum(['completed', 'error', 'cancelled', 'max_steps'] as const).optional(),
   startedAt: vine.string().trim().maxLength(64).optional(),
   endedAt: vine.string().trim().minLength(1).maxLength(64),
@@ -108,12 +155,12 @@ const createTelemetryTurnProperties = () => ({
   durationSource: vine.enum(TURN_DURATION_SOURCES).nullable().optional(),
   // The JSON body / WS frame bounds the whole turn, including every request.
   requests: vine.array(createTelemetryRequestSchema()).minLength(1),
-  tags: vine.record(vine.string().maxLength(256)).optional(),
+  tags: tags(),
 })
 
 const createTelemetryRealtimeRequestSchema = () =>
-  vine.object({
-    requestId: vine.string().trim().minLength(1).maxLength(128),
+  strictObject({
+    requestId: wireId(),
     model: vine.string().trim().minLength(1).maxLength(128),
     inputTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals(),
     outputTokens: vine.number().min(0).max(MAX_REQUEST_TOKEN_COUNT).withoutDecimals(),
@@ -131,17 +178,22 @@ const createTelemetryRealtimeRequestSchema = () =>
       .optional(),
   })
 
-export const ingestTurnValidator = vine.create(createTelemetryTurnProperties())
+export const ingestTurnValidator = vine.create(strictObject(createTelemetryTurnProperties()))
 
-export const ingestTurnBatchValidator = vine.create({
-  turns: vine.array(vine.object(createTelemetryTurnProperties())).minLength(1).maxLength(200),
-})
+export const ingestTurnBatchValidator = vine.create(
+  strictObject({
+    turns: vine.array(strictObject(createTelemetryTurnProperties())).minLength(1).maxLength(200),
+  })
+)
 
-export const ingestRealtimeValidator = vine.create({
-  harness: vine.string().trim().maxLength(64).optional(),
-  projectKey: vine.string().trim().maxLength(128).optional(),
-  requests: vine
-    .array(createTelemetryRealtimeRequestSchema())
-    .minLength(1)
-    .maxLength(REALTIME_MAX_REQUESTS_PER_BATCH),
-})
+export const ingestRealtimeValidator = vine.create(
+  strictObject({
+    identityVersion: vine.literal(identityVersion),
+    harness: vine.string().trim().maxLength(64).optional(),
+    projectId: vine.string().use(wireIdRule()).nullable().optional(),
+    requests: vine
+      .array(createTelemetryRealtimeRequestSchema())
+      .minLength(1)
+      .maxLength(REALTIME_MAX_REQUESTS_PER_BATCH),
+  })
+)

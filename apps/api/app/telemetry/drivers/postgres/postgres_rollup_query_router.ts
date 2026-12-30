@@ -73,6 +73,8 @@ const REQUEST_ROLLUP_DIMENSION_SQL: Readonly<Partial<Record<TelemetryDimension, 
 const TURN_ROLLUP_DIMENSION_SQL: Readonly<Partial<Record<TelemetryDimension, string>>> = {
   ownerUserId: 'owner_user_id::text',
   deviceId: 'device_id::text',
+  projectId:
+    "CASE WHEN has_project THEN REPLACE(project_id_norm::text, '-', '') ELSE 'unassigned' END",
   harness: 'harness',
   harnessId: 'harness',
 }
@@ -862,7 +864,7 @@ export class PostgresRollupQueryRouter {
         `
         SELECT
           owner_user_id,
-          NULLIF(project_key_norm, '') AS project_key_clean,
+          CASE WHEN has_project THEN project_id_norm END AS project_id_clean,
           turn_count,
           valid_turn_duration_count,
           ${rollupDurationCol} AS turn_duration_sum_ms
@@ -879,7 +881,7 @@ export class PostgresRollupQueryRouter {
         `
         SELECT
           owner_user_id,
-          NULLIF(BTRIM(project_key), '') AS project_key_clean,
+          project_id AS project_id_clean,
           COUNT(*)::bigint AS turn_count,
           COUNT(*) FILTER (WHERE duration_ms > 0)::bigint AS valid_turn_duration_count,
           COALESCE(SUM(${rawDurationExpr}) FILTER (WHERE duration_ms > 0), 0)::bigint AS turn_duration_sum_ms
@@ -908,7 +910,7 @@ export class PostgresRollupQueryRouter {
         END AS avg_turn_duration_ms,
         COALESCE(SUM(turn_duration_sum_ms), 0)::bigint AS total_turn_duration_ms,
         COUNT(DISTINCT owner_user_id) FILTER (WHERE valid_turn_duration_count > 0)::bigint AS active_turn_duration_user_count,
-        COUNT(DISTINCT project_key_clean)::bigint AS active_project_count
+        COUNT(DISTINCT project_id_clean)::bigint AS active_project_count
       FROM stitched_turns
       `,
       bindings
@@ -1979,10 +1981,8 @@ function mergeStringLists(
 function hasUnsupportedBaseFilters(filters?: TelemetryFilter): boolean {
   if (!filters) return false
   return (
-    Boolean(filters.scopeType) ||
-    hasNonEmptyList(filters.scopeIds) ||
     hasNonEmptyList(filters.sessionIds) ||
-    hasNonEmptyList(filters.projectKeys) ||
+    hasNonEmptyList(filters.projectIds) ||
     hasNonEmptyList(filters.granularities)
   )
 }

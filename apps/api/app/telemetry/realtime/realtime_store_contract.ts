@@ -17,7 +17,7 @@ export interface RealtimePulseEntry {
   requestId: string
   occurredAtMs: number
   minuteBucketMs: number
-  projectKey: string
+  projectId: string | null
   harness?: string
   model: string
   totalTokens: number

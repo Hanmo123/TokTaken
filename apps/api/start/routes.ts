@@ -196,6 +196,19 @@ router
       .use(middleware.auth({ guards: ['web'] }))
 
     router
+      .post('telemetry/project-labels', [controllers.Projects, 'register'])
+      .as('telemetry.labels')
+      .use([middleware.deviceAuth(), parseTurnBody])
+    router
+      .group(() => {
+        router.get('/', [controllers.Projects, 'index']).as('index')
+        router.patch(':projectId', [controllers.Projects, 'update']).as('update')
+      })
+      .prefix('me/projects')
+      .as('projects')
+      .use(middleware.auth({ guards: ['web'] }))
+
+    router
       .group(() => {
         router.post('realtime', [controllers.TelemetryIngest, 'storeRealtime']).as('realtime.store')
         router.post('turns', [controllers.TelemetryIngest, 'storeTurn']).as('turns.store')

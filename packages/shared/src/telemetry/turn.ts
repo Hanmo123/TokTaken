@@ -1,4 +1,4 @@
-import type { AnalyticsScopeType } from '../scope/scope.js'
+import type { WireId } from './identity.js'
 
 export const NANO_USD_PER_USD = 1_000_000_000
 
@@ -108,9 +108,10 @@ export interface TelemetryTurnIngestInput {
   parentTurnId?: string
   harness: string
   harnessVersion?: string
+  /** @deprecated V2 ingest rejects this legacy field. */
   projectKey?: string
   /** V2: wire ID of the project. Replaces projectKey, which V2 clients never send. */
-  projectId?: string
+  projectId?: string | null
   /** V2 protocol discriminator. sessionId, turnId, parentTurnId and requestId then carry wire IDs. */
   identityVersion?: 2
   status?: TelemetryTurnStatus
@@ -133,16 +134,13 @@ export interface TelemetryRequestRecord {
   ingestedAt: string
   deviceId: string
   ownerUserId: number
-  organizationId: number | null
-  scopeType: AnalyticsScopeType
-  scopeId: string
   sessionId: string
   turnId: string
   requestId: string
   sequence: number
   harness: string
   harnessVersion: string | null
-  projectKey: string | null
+  projectId: WireId | null
   provider: string | null
   model: string
   type: TelemetryRequestType
@@ -172,15 +170,12 @@ export interface TelemetryTurnRecord {
   ingestedAt: string
   deviceId: string
   ownerUserId: number
-  organizationId: number | null
-  scopeType: AnalyticsScopeType
-  scopeId: string
   sessionId: string
   turnId: string
   parentTurnId: string | null
   harness: string
   harnessVersion: string | null
-  projectKey: string | null
+  projectId: WireId | null
   status: TelemetryTurnStatus
   startedAt: string | null
   endedAt: string

@@ -1,3 +1,4 @@
+import { wire } from '#tests/helpers/wire'
 import { test } from '@japa/runner'
 import type {
   HealthDependencyStatus,
@@ -145,7 +146,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
     const accepted1 = store.ingestRealtime(
       {
         harness: 'claude-code',
-        projectKey: 'toktaken',
+        projectId: 'toktaken',
         requests: [
           {
             requestId: 'sess-1:msg-1',
@@ -166,7 +167,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
     const accepted2 = store.ingestRealtime(
       {
         harness: 'claude-code',
-        projectKey: 'toktaken',
+        projectId: 'toktaken',
         requests: [
           {
             requestId: 'sess-1:msg-1',
@@ -187,7 +188,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
     store.ingestRealtime(
       {
         harness: 'opencode',
-        projectKey: 'toktaken',
+        projectId: 'toktaken',
         requests: [
           {
             requestId: 'sess-1:msg-1',
@@ -328,7 +329,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
     store.ingestRealtime(
       {
         harness: 'claude-code',
-        projectKey: '',
+        projectId: '',
         requests: [
           {
             requestId: 'req-u1-a',
@@ -350,15 +351,12 @@ test.group('MemoryRealtimeTelemetryStore', () => {
         ingestedAt: m3Iso,
         deviceId: devUser1.deviceId,
         ownerUserId: 1,
-        organizationId: null,
-        scopeType: 'personal',
-        scopeId: '1',
         sessionId: 'sess-u1',
         turnId: 'turn-u1',
         parentTurnId: null,
         harness: 'claude-code',
         harnessVersion: '2.1.0',
-        projectKey: null,
+        projectId: null,
         status: 'completed',
         startedAt: m1Iso,
         endedAt: m3Iso,
@@ -384,16 +382,13 @@ test.group('MemoryRealtimeTelemetryStore', () => {
           ingestedAt: m3Iso,
           deviceId: devUser1.deviceId,
           ownerUserId: 1,
-          organizationId: null,
-          scopeType: 'personal',
-          scopeId: '1',
           sessionId: 'sess-u1',
           turnId: 'turn-u1',
           requestId: 'req-u1-a',
           sequence: 0,
           harness: 'claude-code',
           harnessVersion: '2.1.0',
-          projectKey: null,
+          projectId: null,
           provider: 'anthropic',
           model: 'claude-sonnet-4-6',
           type: 'main',
@@ -425,16 +420,13 @@ test.group('MemoryRealtimeTelemetryStore', () => {
           ingestedAt: m3Iso,
           deviceId: devUser1.deviceId,
           ownerUserId: 1,
-          organizationId: null,
-          scopeType: 'personal',
-          scopeId: '1',
           sessionId: 'sess-u1',
           turnId: 'turn-u1',
           requestId: 'req-u1-b',
           sequence: 1,
           harness: 'claude-code',
           harnessVersion: '2.1.0',
-          projectKey: null,
+          projectId: null,
           provider: 'anthropic',
           model: 'claude-sonnet-4-6',
           type: 'main',
@@ -475,7 +467,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
         ownerUserId: 1,
         requestId: 'req-u1-b',
         occurredAt: m3Iso,
-        projectKey: null,
+        projectId: null,
         harness: 'claude-code',
         model: 'claude-sonnet-4-6',
         totalTokens: 999_999, // MUST be ignored because req-u1-b is already present!
@@ -486,7 +478,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
         ownerUserId: 2,
         requestId: 'req-u2-seed',
         occurredAt: m2Iso,
-        projectKey: 'agent-gateway',
+        projectId: 'agent-gateway',
         harness: 'opencode',
         model: 'gpt-5.2',
         totalTokens: 150_000,
@@ -530,7 +522,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
     assert.closeTo(orgSnap.rankings.members![0]!.latestCostUsd, 0.84, 1e-4)
     assert.closeTo(orgSnap.rankings.members![0]!.medianCostUsd, 0.63, 1e-4)
 
-    // Blank projectKey normalized to 'unassigned' ('未归类项目')
+    // Blank projectId normalized to 'unassigned' ('未归类项目')
     assert.deepEqual(Object.keys(orgSnap.rankings), ['members'])
     assert.notInclude(JSON.stringify(orgSnap), 'agent-gateway')
     assert.equal(
@@ -612,15 +604,12 @@ test.group('MemoryRealtimeTelemetryStore', () => {
             ingestedAt: new Date(nowMs).toISOString(),
             deviceId: device.deviceId,
             ownerUserId: 11,
-            organizationId: null,
-            scopeType: 'personal',
-            scopeId: '11',
             sessionId: 'sess-1',
             turnId: 'turn-1',
             parentTurnId: null,
             harness: 'codex',
             harnessVersion: null,
-            projectKey: 'proj-a',
+            projectId: wire('proj-a'),
             status: 'completed',
             startedAt: null,
             endedAt: new Date(nowMs - 2_000).toISOString(),
@@ -647,16 +636,13 @@ test.group('MemoryRealtimeTelemetryStore', () => {
               ingestedAt: new Date(nowMs).toISOString(),
               deviceId: device.deviceId,
               ownerUserId: 11,
-              organizationId: null,
-              scopeType: 'personal',
-              scopeId: '11',
               sessionId: 'sess-1',
               turnId: 'turn-1',
               requestId: 'req-final-1',
               sequence: 0,
               harness: 'codex',
               harnessVersion: null,
-              projectKey: 'proj-a',
+              projectId: wire('proj-a'),
               provider: 'openai',
               model: 'gpt-5',
               type: 'main',
@@ -744,7 +730,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
         ownerUserId: 1,
         requestId: 'r-deleted',
         occurredAt: new Date(nowMs - MINUTE_MS).toISOString(),
-        projectKey: 'p1',
+        projectId: 'p1',
         harness: 'codex',
         model: 'gpt-5',
         totalTokens: 9_999,
@@ -755,7 +741,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
         ownerUserId: 1,
         requestId: 'r-keep',
         occurredAt: new Date(nowMs - MINUTE_MS).toISOString(),
-        projectKey: 'p1',
+        projectId: 'p1',
         harness: 'codex',
         model: 'gpt-5',
         totalTokens: 321,
@@ -766,7 +752,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
         ownerUserId: 2,
         requestId: 'r-u2',
         occurredAt: new Date(nowMs - MINUTE_MS).toISOString(),
-        projectKey: 'p2',
+        projectId: 'p2',
         harness: 'codex',
         model: 'gpt-5',
         totalTokens: 8_888,
@@ -794,7 +780,7 @@ test.group('MemoryRealtimeTelemetryStore', () => {
         ownerUserId: 3,
         requestId: 'r-ghost',
         occurredAt: new Date(nowMs - MINUTE_MS).toISOString(),
-        projectKey: 'p3',
+        projectId: 'p3',
         harness: 'codex',
         model: 'gpt-5',
         totalTokens: 777,

@@ -689,12 +689,7 @@ export class PostgresRollupRecomputer {
     const fromIso = options.from ? new Date(Date.parse(options.from)).toISOString() : null
     const toIso = options.to ? new Date(Date.parse(options.to)).toISOString() : null
 
-    let cursor: {
-      deviceId: string
-      sessionId: string
-      turnId: string
-      requestId: string
-    } | null = null
+    let cursor: { deviceId: string; requestId: string } | null = null
 
     let scannedRequests = 0
     let updatedRequests = 0
@@ -707,8 +702,8 @@ export class PostgresRollupRecomputer {
       const bindings: Array<string | number> = []
 
       if (cursor) {
-        clauses.push('(device_id, session_id, turn_id, request_id) > (?::uuid, ?, ?, ?)')
-        bindings.push(cursor.deviceId, cursor.sessionId, cursor.turnId, cursor.requestId)
+        clauses.push('(device_id, request_id) > (?::uuid, ?::uuid)')
+        bindings.push(cursor.deviceId, cursor.requestId)
       }
 
       if (fromIso) {
@@ -738,7 +733,7 @@ export class PostgresRollupRecomputer {
       const batchRes = await connection.rawQuery(
         `
         SELECT
-          device_id::text AS device_id,
+          device_id,
           session_id,
           turn_id,
           request_id,
@@ -754,7 +749,7 @@ export class PostgresRollupRecomputer {
           cache_savings_nano_usd
         FROM ${this.safeRequestsTable}
         ${whereSql}
-        ORDER BY device_id ASC, session_id ASC, turn_id ASC, request_id ASC
+        ORDER BY device_id ASC, request_id ASC
         LIMIT ?
         `,
         [...bindings, REPRICE_SCAN_CHUNK_SIZE]
@@ -769,8 +764,6 @@ export class PostgresRollupRecomputer {
 
       const updates: Array<{
         deviceId: string
-        sessionId: string
-        turnId: string
         requestId: string
         costNanoUsd: number
         cacheSavingsNanoUsd: number
@@ -808,8 +801,6 @@ export class PostgresRollupRecomputer {
 
           updates.push({
             deviceId,
-            sessionId,
-            turnId,
             requestId,
             costNanoUsd: nextCost,
             cacheSavingsNanoUsd: nextSavings,
@@ -833,19 +824,14 @@ export class PostgresRollupRecomputer {
         const updateBindings: Array<string | number> = []
 
         for (const upd of updates) {
-          valuePlaceholders.push('(?, ?, ?, ?, ?::bigint, ?::bigint)')
-          updateBindings.push(
-            upd.deviceId,
-            upd.sessionId,
-            upd.turnId,
-            upd.requestId,
-            upd.costNanoUsd,
-            upd.cacheSavingsNanoUsd
-          )
+          valuePlaceholders.push('(?::uuid, ?::uuid, ?::bigint, ?::bigint)')
+          updateBindings.push(upd.deviceId, upd.requestId, upd.costNanoUsd, upd.cacheSavingsNanoUsd)
         }
 
         const chunkTurnTuples = Array.from(chunkAffectedTurnKeys.values())
-        const tuplePlaceholders = chunkTurnTuples.map(() => '(?::uuid, ?, ?)').join(', ')
+        const tuplePlaceholders = chunkTurnTuples
+          .map(() => '(?::uuid, ?::uuid, ?::uuid)')
+          .join(', ')
         const tupleBindings: string[] = []
         for (const item of chunkTurnTuples) {
           tupleBindings.push(item.deviceId, item.sessionId, item.turnId)
@@ -865,10 +851,8 @@ export class PostgresRollupRecomputer {
               cache_savings_nano_usd = v.cache_savings_nano_usd
             FROM (
               VALUES ${valuePlaceholders.join(', ')}
-            ) AS v(device_id_txt, session_id, turn_id, request_id, cost_nano_usd, cache_savings_nano_usd)
-            WHERE r.device_id = v.device_id_txt::uuid
-              AND r.session_id = v.session_id
-              AND r.turn_id = v.turn_id
+            ) AS v(device_id, request_id, cost_nano_usd, cache_savings_nano_usd)
+            WHERE r.device_id = v.device_id
               AND r.request_id = v.request_id
             `,
             updateBindings
@@ -935,8 +919,6 @@ export class PostgresRollupRecomputer {
       const lastRow = rows[rows.length - 1]!
       cursor = {
         deviceId: String(lastRow.device_id),
-        sessionId: String(lastRow.session_id),
-        turnId: String(lastRow.turn_id),
         requestId: String(lastRow.request_id),
       }
 
@@ -1042,7 +1024,8 @@ export class PostgresRollupRecomputer {
         bucket_start,
         owner_user_id,
         device_id,
-        project_key_norm,
+        has_project,
+        project_id_norm,
         harness,
         status,
         turn_count,
@@ -1064,7 +1047,8 @@ export class PostgresRollupRecomputer {
         (date_trunc('hour', occurred_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS bucket_start,
         owner_user_id,
         device_id,
-        COALESCE(NULLIF(BTRIM(project_key), ''), '') AS project_key_norm,
+        (project_id IS NOT NULL) AS has_project,
+        COALESCE(project_id, '00000000-0000-0000-0000-000000000000'::uuid) AS project_id_norm,
         harness,
         status,
         COUNT(*)::bigint AS turn_count,
@@ -1085,7 +1069,7 @@ export class PostgresRollupRecomputer {
       WHERE owner_user_id = ?
         AND occurred_at >= ?::timestamptz
         AND occurred_at < ?::timestamptz
-      GROUP BY 1, 2, 3, 4, 5, 6
+      GROUP BY 1, 2, 3, 4, 5, 6, 7
       `,
       [CAPPED_TURN_DURATION_MS, ownerUserId, span.fromIso, span.toIso]
     )
@@ -1337,7 +1321,8 @@ export class PostgresRollupRecomputer {
         bucket_start,
         owner_user_id,
         device_id,
-        project_key_norm,
+        has_project,
+        project_id_norm,
         harness,
         status,
         turn_count,
@@ -1359,7 +1344,8 @@ export class PostgresRollupRecomputer {
         (date_trunc('day', bucket_start AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS bucket_start,
         owner_user_id,
         device_id,
-        project_key_norm,
+        has_project,
+        project_id_norm,
         harness,
         status,
         COALESCE(SUM(turn_count), 0)::bigint AS turn_count,
@@ -1380,7 +1366,7 @@ export class PostgresRollupRecomputer {
       WHERE owner_user_id = ?
         AND bucket_start >= ?::timestamptz
         AND bucket_start < ?::timestamptz
-      GROUP BY 1, 2, 3, 4, 5, 6
+      GROUP BY 1, 2, 3, 4, 5, 6, 7
       `,
       bindings
     )

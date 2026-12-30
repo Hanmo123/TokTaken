@@ -1,3 +1,5 @@
+import ProjectRepository from '#repositories/project_repository'
+import { wire } from '#tests/helpers/wire'
 import { gzipSync } from 'node:zlib'
 import { HttpContextFactory } from '@adonisjs/core/factories/http'
 import router from '@adonisjs/core/services/router'
@@ -211,16 +213,17 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     const store = new InMemoryTelemetryStore()
     const pricing = new ModelPricingService()
     const realtime = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
-    const service = new TelemetryIngestService(store, pricing, realtime)
+    const service = new TelemetryIngestService(store, pricing, realtime, new ProjectRepository())
     const count = 6000
     const payload = {
-      sessionId: 'session',
-      turnId: 'turn',
+      identityVersion: 2,
+      sessionId: wire('session'),
+      turnId: wire('turn'),
       harness: 'codex-cli',
       endedAt: '2026-12-24T04:00:10.000Z',
       durationMs: 12345,
       requests: Array.from({ length: count }, (_, sequence) => ({
-        requestId: `req-${sequence}`,
+        requestId: wire(`req-${sequence}`),
         sequence,
         model: 'gpt-5',
         type: 'main',
@@ -266,7 +269,7 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     assert.equal(turn.durationMs, payload.durationMs)
     assert.equal(turn.usage.totalTokens, count * 20)
     assert.equal(turn.usage.reasoningTokens, count)
-    assert.equal(requests.at(-1)?.requestId, 'req-5999')
+    assert.equal(requests.at(-1)?.requestId, wire('req-5999'))
     assert.equal(turn.costNanoUsd, requests[0]!.costNanoUsd * count)
   })
 
@@ -276,20 +279,25 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     const store = new InMemoryTelemetryStore()
     const pricing = new ModelPricingService()
     const realtimeStore = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
-    const service = new TelemetryIngestService(store, pricing, realtimeStore)
+    const service = new TelemetryIngestService(
+      store,
+      pricing,
+      realtimeStore,
+      new ProjectRepository()
+    )
 
     const payload: TelemetryTurnIngestInput = {
-      sessionId: 'sess-001',
-      turnId: 'turn-001',
+      identityVersion: 2,
+      sessionId: wire('sess-001'),
+      turnId: wire('turn-001'),
       harness: 'claude-code',
       harnessVersion: '2.1.0',
-      projectKey: 'toktaken',
       startedAt: '2026-12-24T12:00:00+08:00',
       endedAt: '2026-12-24T12:00:10+08:00',
       durationMs: 10000,
       requests: [
         {
-          requestId: 'req-main',
+          requestId: wire('req-main'),
           sequence: 0,
           provider: 'anthropic',
           model: 'claude-sonnet-4-6',
@@ -313,7 +321,7 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
           },
         },
         {
-          // requestId & sequence omitted -> defaults to turn-001:1 and sequence 1
+          requestId: wire('req-2'),
           provider: 'anthropic',
           model: 'claude-haiku-4-5',
           type: 'subagent',
@@ -337,8 +345,8 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
 
     const response = await service.ingestTurn(payload, sampleDeviceContext)
 
-    assert.equal(response.turnId, 'turn-001')
-    assert.equal(response.sessionId, 'sess-001')
+    assert.equal(response.turnId, wire('turn-001'))
+    assert.equal(response.sessionId, wire('sess-001'))
     assert.equal(response.deviceId, sampleDeviceContext.deviceId)
     assert.equal(response.acceptedRequests, 2)
     assert.isFalse(response.duplicate)
@@ -366,7 +374,7 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     // savings: 8000 * (3000 - 300) = 21_600_000 nano-USD
     assert.equal(persisted.requests[0]?.costNanoUsd, 23_625_000)
     assert.equal(persisted.requests[0]?.cacheSavingsNanoUsd, 21_600_000)
-    assert.equal(persisted.requests[1]?.requestId, 'turn-001:1')
+    assert.equal(persisted.requests[1]?.requestId, wire('req-2'))
     assert.equal(persisted.requests[1]?.sequence, 1)
     assert.equal(persisted.requests[1]?.reasoningEffort, 'medium')
     assert.equal(persisted.requests[1]?.usage.totalTokens, 800)
@@ -383,17 +391,23 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     const store = new InMemoryTelemetryStore()
     const pricing = new ModelPricingService()
     const realtimeStore = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
-    const service = new TelemetryIngestService(store, pricing, realtimeStore)
+    const service = new TelemetryIngestService(
+      store,
+      pricing,
+      realtimeStore,
+      new ProjectRepository()
+    )
 
     const baseInput = (): TelemetryTurnIngestInput => ({
-      sessionId: 'sess-err',
-      turnId: 'turn-err',
+      identityVersion: 2,
+      sessionId: wire('sess-err'),
+      turnId: wire('turn-err'),
       harness: 'codex',
       endedAt: '2026-12-24T12:00:00.000Z',
       durationMs: 1000,
       requests: [
         {
-          requestId: 'req-1',
+          requestId: wire('req-1'),
           model: 'gpt-5',
           type: 'main',
           durationMs: 1000,
@@ -439,7 +453,7 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     // 4. duplicate requestId within same turn
     const dupReqId = baseInput()
     dupReqId.requests.push({
-      requestId: 'req-1',
+      requestId: wire('req-1'),
       model: 'gpt-5',
       type: 'compact',
       durationMs: 200,
@@ -459,18 +473,24 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     )
   })
 
-  test('skips realtime sync on duplicate turn replays and bounds fallback requestIds to <= 128 chars', async ({
+  test('skips realtime sync on duplicate turn replays and rejects missing request IDs', async ({
     assert,
   }) => {
     const store = new InMemoryTelemetryStore()
     const pricing = new ModelPricingService()
     const realtimeStore = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
-    const service = new TelemetryIngestService(store, pricing, realtimeStore)
+    const service = new TelemetryIngestService(
+      store,
+      pricing,
+      realtimeStore,
+      new ProjectRepository()
+    )
 
     const nowIso = new Date().toISOString()
-    const maxTurnId = 't'.repeat(128)
+    const maxTurnId = wire('turn')
     const firstInput: TelemetryTurnIngestInput = {
-      sessionId: 'sess-fallback-id',
+      identityVersion: 2,
+      sessionId: wire('sess-fallback-id'),
       turnId: maxTurnId,
       harness: 'codex',
       endedAt: nowIso,
@@ -491,14 +511,20 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
       ],
     }
 
+    await assert.rejects(
+      () => service.ingestTurn(firstInput, sampleDeviceContext),
+      TelemetryPayloadValidationException
+    )
+    firstInput.requests[0]!.requestId = wire('first')
+    firstInput.requests[1]!.requestId = wire('second')
     const firstRes = await service.ingestTurn(firstInput, sampleDeviceContext)
     assert.isFalse(firstRes.duplicate)
     assert.lengthOf(store.ingestedTurns, 1)
     const [req0, req1] = store.ingestedTurns[0]!.requests
-    assert.isAtMost(req0!.requestId.length, 128)
-    assert.isAtMost(req1!.requestId.length, 128)
+    assert.equal(req0!.requestId.length, 32)
+    assert.equal(req1!.requestId.length, 32)
     assert.notEqual(req0!.requestId, req1!.requestId)
-    assert.include(req0!.requestId, ':h:')
+    assert.equal(req0!.requestId, wire('first'))
 
     // Deterministic across re-builds
     const rebuilt = service.buildTurnIngestRecord(firstInput, sampleDeviceContext, nowIso)
@@ -531,14 +557,15 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
 
     // Batch with 1 duplicate + 1 fresh turn -> ONLY the fresh turn syncs to realtime
     const freshTurn: TelemetryTurnIngestInput = {
-      sessionId: 'sess-fallback-id',
-      turnId: 'fresh-turn-2',
+      identityVersion: 2,
+      sessionId: wire('sess-fallback-id'),
+      turnId: wire('fresh-turn-2'),
       harness: 'codex',
       endedAt: nowIso,
       durationMs: 400,
       requests: [
         {
-          requestId: 'req-fresh-2',
+          requestId: wire('req-fresh-2'),
           model: 'gpt-5',
           type: 'main',
           durationMs: 400,

@@ -71,7 +71,14 @@ export default class DashboardSubscriptions {
     }
     const previous = session.subscriptions.get(key)
     if (previous) feed.subscribers.delete(previous)
-    const sub = { session, epoch, feed, initialized: false }
+    // V2 personal feeds always use deltas, including URL-based subscriptions.
+    // Otherwise every pulse would retransmit the entire private directory mapping.
+    const sub = {
+      session,
+      epoch: epoch ?? (target.scope === 'personal' ? 1 : undefined),
+      feed,
+      initialized: false,
+    }
     session.subscriptions.set(key, sub)
     feed.subscribers.add(sub)
     void this.#refresh(feed)
@@ -117,6 +124,11 @@ export default class DashboardSubscriptions {
       MINUTE_MS - (Date.now() % MINUTE_MS)
     )
     this.#minuteTimer.unref()
+  }
+
+  projectChanged(owner: number) {
+    const feed = this.#feeds.get('personal:' + owner)
+    if (feed) void this.#refresh(feed)
   }
 
   deviceRenamed(deviceId: string): void {

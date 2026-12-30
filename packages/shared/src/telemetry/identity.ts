@@ -136,3 +136,25 @@ export function isAllowedTelemetryTag(key: string, value: unknown): boolean {
     TELEMETRY_PLAIN_TAG_VALUE.test(value)
   )
 }
+
+export interface PersonalProjectQueryParams {
+  page?: number
+  pageSize?: number
+  search?: string
+}
+
+export interface PersonalProjectDirectoryResponse {
+  entries: PersonalProjectEntry[]
+  page: number
+  pageSize: number
+  total: number
+}
+
+export interface PatchPersonalProjectRequest {
+  alias: string | null
+  aliasVersion: number
+}
+
+export interface PatchPersonalProjectResponse {
+  entry: PersonalProjectEntry
+}

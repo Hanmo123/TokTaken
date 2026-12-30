@@ -48,7 +48,8 @@ export default class DorisTelemetryStore extends TelemetryStoreContract {
   }
 
   async ingestTurnBatch(
-    _records: readonly TelemetryTurnIngestRecord[]
+    _records: readonly TelemetryTurnIngestRecord[],
+    _onAccepted?: (accepted: TelemetryTurnIngestRecord[]) => void
   ): Promise<TelemetryTurnBatchIngestResponse> {
     throw new TelemetryDriverNotImplementedException(this.driverName, 'ingestTurnBatch')
   }

@@ -18,7 +18,7 @@ export const REALTIME_HTTP_INGEST_PATH = '/api/v1/ingest/realtime'
  * 30-minute real-time dashboard and high-frequency live activity views.
  */
 export interface TelemetryRealtimeRequestItem {
-  /** Deterministic idempotency / streaming-upsert key (e.g. `${sessionId}:${msgId}`) */
+  /** Request wire ID, identical to the corresponding completed request. */
   requestId: string
   /** Model identifier used at ingest time to compute integer Nano-USD cost */
   model: string
@@ -41,10 +41,10 @@ export interface TelemetryRealtimeRequestItem {
 export interface TelemetryRealtimeIngestInput {
   /** Optional harness identifier (e.g. "claude-code", "antigravity-cli", "opencode", "openclaw", "pi") */
   harness?: string
-  /** Optional project key used for per-project real-time rankings */
+  /** @deprecated V2 ingest rejects this legacy field. */
   projectKey?: string
   /** V2: wire ID of the project. Replaces projectKey, which V2 clients never send. */
-  projectId?: string
+  projectId?: string | null
   /** V2 protocol discriminator. Each requestId then carries a session-scoped request wire ID. */
   identityVersion?: 2
   /** 1..100 minimal request-level observations */
@@ -85,12 +85,15 @@ export type TelemetryIngestWsServerMessage =
       message: string
       retryable: boolean
       authFailure?: boolean
+      retryAfterMs?: number
     }
   | {
       type: 'error'
       seq?: number
       code: string
       message: string
+      retryable?: boolean
+      retryAfterMs?: number
     }
   | {
       type: 'pong'

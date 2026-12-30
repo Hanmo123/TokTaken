@@ -81,10 +81,11 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
     device: AuthenticatedDeviceContext,
     nowMs = Date.now()
   ): number {
-    const projectKey = normalizeProjectRankingKey(input.projectKey ?? '')
+    const projectId = input.projectId ?? null
     const harness = normalizeOptionalString(input.harness)
     let userEntries = this.#entriesByUser.get(device.ownerUserId)
     let acceptedCount = 0
+    let visibleChange = false
 
     for (const item of input.requests) {
       const requestId = item.requestId.trim()
@@ -127,17 +128,19 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
         requestId,
         occurredAtMs,
         minuteBucketMs: floorToMinuteMs(occurredAtMs),
-        projectKey,
+        projectId,
         ...(harness ? { harness } : {}),
         model,
         totalTokens,
         costNanoUsd,
         authoritative: false,
       })
+      if (inWindow(occurredAtMs, nowMs) || (existing && inWindow(existing.occurredAtMs, nowMs)))
+        visibleChange = true
       acceptedCount += 1
     }
 
-    if (acceptedCount > 0) {
+    if (visibleChange) {
       this.#notifyUsersDirty(new Set([device.ownerUserId]))
     }
 
@@ -156,7 +159,7 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
         }
 
         const occurredAtMs = resolveOccurredAtMs(req.occurredAt, nowMs)
-        if (occurredAtMs === null) {
+        if (occurredAtMs === null || !inWindow(occurredAtMs, nowMs)) {
           continue
         }
 
@@ -174,7 +177,7 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
           requestId,
           occurredAtMs,
           minuteBucketMs: floorToMinuteMs(occurredAtMs),
-          projectKey: normalizeProjectRankingKey(req.projectKey ?? ''),
+          projectId: req.projectId,
           ...(harness ? { harness } : {}),
           model,
           totalTokens: toNonNegativeInt(req.usage.totalTokens),
@@ -268,7 +271,7 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
         requestId,
         occurredAtMs,
         minuteBucketMs: floorToMinuteMs(occurredAtMs),
-        projectKey: normalizeProjectRankingKey(seed.projectKey ?? ''),
+        projectId: seed.projectId,
         ...(harness ? { harness } : {}),
         model,
         totalTokens: toNonNegativeInt(seed.totalTokens),
@@ -475,7 +478,7 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
       if (byProject) {
         accumulateEntityMinute(
           byProject,
-          entry.projectKey,
+          normalizeProjectRankingKey(entry.projectId ?? ''),
           entry.minuteBucketMs,
           entry.totalTokens,
           entry.costNanoUsd
@@ -533,6 +536,10 @@ export default class MemoryRealtimeTelemetryStore extends RealtimeTelemetryStore
 
 function buildEntryKey(deviceId: string, requestId: string): string {
   return `${deviceId}\u0000${requestId}`
+}
+
+function inWindow(at: number, now: number) {
+  return at >= floorToMinuteMs(now) - (REALTIME_WINDOW_MINUTES - 1) * MINUTE_MS
 }
 
 function floorToMinuteMs(epochMs: number): number {

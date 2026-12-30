@@ -1,5 +1,5 @@
 import { inject } from '@adonisjs/core'
-import { LOW_CONFIDENCE_TURN_CAP_MS } from '@toktaken/shared'
+import { LOW_CONFIDENCE_TURN_CAP_MS, resolveProjectDisplayName } from '@toktaken/shared'
 import type {
   OrganizationAnalyticsDashboardResponse,
   OrganizationAnalyticsMemberItem,
@@ -51,6 +51,7 @@ import {
   readTopPairs,
 } from '#services/analytics_breakdowns'
 import ModelPricingService from '#services/model_pricing_service'
+import ProjectService from '#services/project_service'
 import {
   buildDimensionRankingItems,
   buildModelRankingItems,
@@ -111,7 +112,8 @@ export default class TelemetryAnalyticsService {
     private readonly deviceRepository: DeviceRepository,
     private readonly organizationRepository: OrganizationRepository,
     private readonly modelPricingService: ModelPricingService,
-    private readonly realtimeStore: RealtimeTelemetryStoreContract
+    private readonly realtimeStore: RealtimeTelemetryStoreContract,
+    private readonly projects: ProjectService
   ) {}
 
   async getPersonalOverview(
@@ -293,10 +295,17 @@ export default class TelemetryAnalyticsService {
       this.deviceRepository.listPersonalByOwner(userId),
     ])
 
-    return this.realtimeStore.buildPersonalSnapshot(
+    const snapshot = this.realtimeStore.buildPersonalSnapshot(
       userId,
       personalDevices.map((device) => ({ id: device.id, name: device.name }))
     )
+    const rows = snapshot.rankings.projects ?? []
+    snapshot.projectNames = await this.projects.names(
+      userId,
+      rows.map((row) => row.key)
+    )
+    for (const row of rows) row.label = snapshot.projectNames[row.key] ?? row.label
+    return snapshot
   }
 
   async getOrganizationRealtime(
@@ -531,6 +540,7 @@ export default class TelemetryAnalyticsService {
 
     const activeFilter: TelemetryFilter = {
       ...baseScopeFilter,
+      ...(params.projectId ? { projectIds: [params.projectId] } : {}),
       ...(params.deviceId ? { deviceIds: [params.deviceId] } : {}),
       ...(params.harness ? { harnesses: [params.harness] } : {}),
       ...(params.model ? { models: [params.model] } : {}),
@@ -545,6 +555,7 @@ export default class TelemetryAnalyticsService {
       harnessBreakdown,
       deviceBreakdown,
       reasoningEffortBreakdown,
+      projectBreakdown,
       rawRecentTurns,
       filterValues,
       userDevices,
@@ -591,6 +602,12 @@ export default class TelemetryAnalyticsService {
         limit: BREAKDOWN_LIMIT,
         includeCacheWriteByTtl: true,
       }),
+      this.telemetryStore.queryBreakdown({
+        timeRange,
+        dimension: 'projectId',
+        filters: activeFilter,
+        limit: BREAKDOWN_LIMIT,
+      }),
       this.telemetryStore.queryRecentTurns({
         timeRange,
         filters: activeFilter,
@@ -620,10 +637,21 @@ export default class TelemetryAnalyticsService {
       label: deviceMap.get(item.key)?.name ?? formatFallbackDeviceName(item.key),
     }))
 
+    const projectNames = await this.projects.names(userId, [
+      ...rawRecentTurns.map((t) => t.projectId),
+      ...projectBreakdown.map((item) => item.key),
+    ])
+    const projects = projectBreakdown.map((item) => ({
+      ...item,
+      label: projectNames[item.key] ?? resolveProjectDisplayName(null),
+    }))
     const enrichedRecentTurns: TelemetryRecentTurnItem[] = rawRecentTurns.map((turn) => {
       const device = deviceMap.get(turn.deviceId)
       return {
         ...turn,
+        projectDisplayName: turn.projectId
+          ? projectNames[turn.projectId]
+          : resolveProjectDisplayName(null),
         deviceName: device?.name ?? formatFallbackDeviceName(turn.deviceId),
         deviceKind: device?.kind ?? 'other',
       }
@@ -651,6 +679,7 @@ export default class TelemetryAnalyticsService {
         requestTypes: requestTypeBreakdown,
         harnesses: harnessBreakdown,
         devices: enrichedDevicesBreakdown,
+        projects,
         reasoningEfforts: reasoningEffortBreakdown,
       },
       recentTurns: enrichedRecentTurns,

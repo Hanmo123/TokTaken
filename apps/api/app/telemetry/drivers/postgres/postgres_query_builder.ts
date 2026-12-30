@@ -5,6 +5,7 @@ import type {
   TelemetryTimeRange,
   TimeBucketInterval,
 } from '@toktaken/shared'
+import { wireIdToUuid, type WireId } from '@toktaken/shared'
 
 export function normalizeTurnDurationCap(value: number | undefined | null): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return null
@@ -37,7 +38,8 @@ export const REQUEST_DIMENSION_SQL: Readonly<Record<TelemetryDimension, string>>
   deviceId: 'device_id::text',
   reasoningEffort: "COALESCE(NULLIF(BTRIM(reasoning_effort), ''), 'none')",
   provider: "COALESCE(NULLIF(BTRIM(provider), ''), 'unknown')",
-  projectKey: "COALESCE(NULLIF(BTRIM(project_key), ''), 'unassigned')",
+  projectId:
+    "CASE WHEN project_id IS NULL THEN 'unassigned' ELSE REPLACE(project_id::text, '-', '') END",
   status: 'status',
   granularity: "'request'",
 }
@@ -85,7 +87,7 @@ export function buildRequestWhereClause(
   const clauses: string[] = [`${prefix}occurred_at >= ?`, `${prefix}occurred_at < ?`]
   const bindings: SqlBindingValue[] = [timeRange.from, timeRange.to]
 
-  appendCommonScopeAndEntityFilters(clauses, bindings, filters, prefix)
+  appendEntityFilters(clauses, bindings, filters, prefix)
   appendRequestOnlyFilters(clauses, bindings, filters, prefix)
 
   return {
@@ -107,7 +109,7 @@ export function buildTurnWhereClause(
   const clauses: string[] = ['t.occurred_at >= ?', 't.occurred_at < ?']
   const bindings: SqlBindingValue[] = [timeRange.from, timeRange.to]
 
-  appendCommonScopeAndEntityFilters(clauses, bindings, filters, 't.')
+  appendEntityFilters(clauses, bindings, filters, 't.')
 
   const requestSubClauses: string[] = []
   const requestSubBindings: SqlBindingValue[] = []
@@ -187,7 +189,7 @@ export function isValidRequestType(value: string): value is TelemetryRequestType
   return VALID_REQUEST_TYPES.has(value as TelemetryRequestType)
 }
 
-function appendCommonScopeAndEntityFilters(
+function appendEntityFilters(
   clauses: string[],
   bindings: SqlBindingValue[],
   filters: TelemetryFilter | undefined,
@@ -195,11 +197,6 @@ function appendCommonScopeAndEntityFilters(
 ): void {
   if (!filters) {
     return
-  }
-
-  if (filters.scopeType) {
-    clauses.push(`${prefix}scope_type = ?`)
-    bindings.push(filters.scopeType)
   }
 
   if (filters.ownerUserIds !== undefined) {
@@ -211,13 +208,16 @@ function appendCommonScopeAndEntityFilters(
     }
   }
 
-  appendInClause(clauses, bindings, `${prefix}scope_id`, filters.scopeIds)
-  appendInClause(clauses, bindings, `${prefix}device_id::text`, filters.deviceIds)
-  appendInClause(clauses, bindings, `${prefix}session_id`, filters.sessionIds)
-  appendInClause(clauses, bindings, `${prefix}project_key`, filters.projectKeys)
+  appendInClause(clauses, bindings, `${prefix}device_id`, filters.deviceIds)
+  appendInClause(clauses, bindings, `${prefix}session_id`, filters.sessionIds?.map(uuidFilterValue))
+  appendInClause(clauses, bindings, `${prefix}project_id`, filters.projectIds?.map(uuidFilterValue))
 
   const combinedHarnesses = mergeStringLists(filters.harnesses, filters.harnessIds)
   appendInClause(clauses, bindings, `${prefix}harness`, combinedHarnesses)
+}
+
+function uuidFilterValue(value: string): string {
+  return wireIdToUuid(value as WireId)
 }
 
 function appendRequestOnlyFilters(

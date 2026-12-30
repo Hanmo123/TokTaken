@@ -98,16 +98,14 @@ test.group('PostgreSQL reprice atomicity & cross-bucket turn consistency', () =>
         }
         if (sql.includes('FROM "telemetry_requests"')) {
           const limit = Number(bindings[bindings.length - 1] ?? 500)
-          const hasCursor = sql.includes('(device_id, session_id, turn_id, request_id) >')
+          const hasCursor = sql.includes('(device_id, request_id) >')
           const sorted = [...requests].sort((a, b) =>
-            `${a.device_id}|${a.session_id}|${a.turn_id}|${a.request_id}`.localeCompare(
-              `${b.device_id}|${b.session_id}|${b.turn_id}|${b.request_id}`
-            )
+            `${a.device_id}|${a.request_id}`.localeCompare(`${b.device_id}|${b.request_id}`)
           )
           const filtered = hasCursor
             ? sorted.filter((row) => {
-                const cursorKey = `${String(bindings[0])}|${String(bindings[1])}|${String(bindings[2])}|${String(bindings[3])}`
-                const rowKey = `${row.device_id}|${row.session_id}|${row.turn_id}|${row.request_id}`
+                const cursorKey = `${String(bindings[0])}|${String(bindings[1])}`
+                const rowKey = `${row.device_id}|${row.request_id}`
                 return rowKey > cursorKey
               })
             : sorted
@@ -125,19 +123,13 @@ test.group('PostgreSQL reprice atomicity & cross-bucket turn consistency', () =>
         const trx = {
           async rawQuery(sql: string, bindings: unknown[] = []) {
             if (sql.includes('UPDATE "telemetry_requests"')) {
-              for (let i = 0; i < bindings.length; i += 6) {
+              for (let i = 0; i < bindings.length; i += 4) {
                 const deviceId = String(bindings[i])
-                const sessionId = String(bindings[i + 1])
-                const turnId = String(bindings[i + 2])
-                const requestId = String(bindings[i + 3])
-                const cost = Number(bindings[i + 4])
-                const savings = Number(bindings[i + 5])
+                const requestId = String(bindings[i + 1])
+                const cost = Number(bindings[i + 2])
+                const savings = Number(bindings[i + 3])
                 const match = requests.find(
-                  (r) =>
-                    r.device_id === deviceId &&
-                    r.session_id === sessionId &&
-                    r.turn_id === turnId &&
-                    r.request_id === requestId
+                  (r) => r.device_id === deviceId && r.request_id === requestId
                 )
                 if (match) {
                   match.cost_nano_usd = cost
@@ -171,7 +163,7 @@ test.group('PostgreSQL reprice atomicity & cross-bucket turn consistency', () =>
             }
 
             if (sql.includes('INSERT INTO "telemetry_dirty_buckets"')) {
-              for (let i = 0; i < bindings.length; i += 3) {
+              for (let i = 0; i < bindings.length; i += 4) {
                 dirtyBuckets.add(`${Number(bindings[i])}:${String(bindings[i + 1])}`)
               }
               return { rows: [] }

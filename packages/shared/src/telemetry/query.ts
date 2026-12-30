@@ -1,4 +1,4 @@
-import type { AnalyticsScopeType, OrganizationRole } from '../scope/scope.js'
+import type { OrganizationRole } from '../scope/scope.js'
 import type { TelemetryRequestType, TurnDurationSource } from './turn.js'
 
 export type TelemetryStoreDriverName = 'postgres' | 'doris'
@@ -10,7 +10,7 @@ export type TelemetryRangePreset = '24h' | '7d' | '30d'
 export type TelemetryDimension =
   | 'ownerUserId'
   | 'deviceId'
-  | 'projectKey'
+  | 'projectId'
   | 'harness'
   | 'harnessId'
   | 'requestType'
@@ -28,12 +28,10 @@ export interface TelemetryTimeRange {
 }
 
 export interface TelemetryFilter {
-  scopeType?: AnalyticsScopeType
-  scopeIds?: string[]
   ownerUserIds?: number[]
   deviceIds?: string[]
   sessionIds?: string[]
-  projectKeys?: string[]
+  projectIds?: string[]
   harnesses?: string[]
   harnessIds?: string[]
   requestTypes?: TelemetryRequestType[]
@@ -187,7 +185,8 @@ export interface TelemetryRecentTurnItem {
   deviceKind?: string
   harness: string
   harnessVersion: string | null
-  projectKey: string | null
+  projectId: string | null
+  projectDisplayName?: string
   status: string
   startedAt: string | null
   endedAt: string
@@ -245,6 +244,7 @@ export interface PersonalAnalyticsSummary extends TelemetrySummaryMetrics {
 export interface PersonalAnalyticsQueryParams {
   range?: TelemetryRangePreset
   bucket?: TimeBucketInterval
+  projectId?: string
   deviceId?: string
   harness?: string
   model?: string
@@ -261,6 +261,7 @@ export interface PersonalAnalyticsDashboardResponse {
     models: TelemetryBreakdownItem[]
     requestTypes: TelemetryBreakdownItem[]
     harnesses: TelemetryBreakdownItem[]
+    projects: TelemetryBreakdownItem[]
     devices: TelemetryBreakdownItem[]
     reasoningEfforts: TelemetryBreakdownItem[]
   }
@@ -531,6 +532,8 @@ export interface OverviewRealtimeResponse {
   windowMinutes: number
   points: OverviewRealtimeMinutePoint[]
   totals: OverviewRealtimeTotals
+  /** Personal only, keyed by wire ID. */
+  projectNames?: Record<string, string>
   rankings: OverviewRealtimeRankings
 }
 

@@ -86,7 +86,7 @@ export interface RealtimeSeedRecord {
   ownerUserId: number
   requestId: string
   occurredAt: string | number | Date
-  projectKey: string | null
+  projectId: string | null
   harness: string | null
   model: string
   totalTokens: number
@@ -119,7 +119,9 @@ export abstract class TelemetryStoreContract {
    * LLM request observations in an idempotent, append-only manner.
    */
   abstract ingestTurnBatch(
-    records: readonly TelemetryTurnIngestRecord[]
+    records: readonly TelemetryTurnIngestRecord[],
+    /** Report only committed observations for realtime reconciliation. */
+    onAccepted?: (accepted: TelemetryTurnIngestRecord[]) => void
   ): Promise<TelemetryTurnBatchIngestResponse>
 
   /**
