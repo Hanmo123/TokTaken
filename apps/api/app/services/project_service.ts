@@ -63,6 +63,12 @@ export default class ProjectService {
     return { ...result, entries: result.entries.map(display) }
   }
 
+  async get(owner: number, id: WireId): Promise<PatchPersonalProjectResponse> {
+    const row = await this.projects.find(owner, id)
+    if (!row) throw new PersonalProjectNotFoundException()
+    return { entry: display(row) }
+  }
+
   async patch(
     owner: number,
     id: WireId,

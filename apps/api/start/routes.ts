@@ -202,6 +202,7 @@ router
     router
       .group(() => {
         router.get('/', [controllers.Projects, 'index']).as('index')
+        router.get(':projectId', [controllers.Projects, 'show']).as('show')
         router.patch(':projectId', [controllers.Projects, 'update']).as('update')
       })
       .prefix('me/projects')

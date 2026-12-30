@@ -1,11 +1,15 @@
-import { identityVersion, compareSemverVersions } from '@toktaken/shared'
+import {
+  identityVersion,
+  compareSemverVersions,
+  TOKTAKEN_IDENTITY_VERSION_HEADER,
+} from '@toktaken/shared'
 import cli from '#config/cli'
 import {
   ClientUpgradeRequiredException,
   TelemetryRateLimitException,
 } from '#exceptions/telemetry_exception'
 
-export const IDENTITY_HEADER = 'x-toktaken-identity-version'
+export const IDENTITY_HEADER = TOKTAKEN_IDENTITY_VERSION_HEADER
 const limits = {
   history: { burst: 12, perSecond: 5 },
   realtime: { burst: 120, perSecond: 60 },

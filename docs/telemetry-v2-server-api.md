@@ -70,7 +70,7 @@ Turn 的两条 HTTP 路径解压后限 8 MiB，实时和提示登记限 1 MiB，
   "identityVersion": 2,
   "labels": [{
     "projectId": "3e134aa70a2f26692776b5c7fb29a622",
-    "maskedLabel": "To***en",
+    "maskedLabel": "To****en",
     "labelRevision": 1798617600000
   }]
 }
@@ -93,8 +93,12 @@ Turn 的两条 HTTP 路径解压后限 8 MiB，实时和提示登记限 1 MiB，
 查询参数 `page` 默认 1，范围 1–1000000。`pageSize` 默认 25，范围 1–100。`search` 最多 512 字符，按提示、备注或项目 ID 前 8 位做大小写不敏感的子串搜索，`%` 和 `_` 按字面匹配。按更新时间降序、项目 ID 升序分页。响应类型为 `PersonalProjectDirectoryResponse`。
 
 ```json
-{"data":{"entries":[{"projectId":"3e134aa70a2f26692776b5c7fb29a622","alias":null,"aliasVersion":0,"maskedLabel":"To***en","displayName":"To***en","updatedAt":"2026-12-30T08:00:00.000Z"}],"page":1,"pageSize":25,"total":1}}
+{"data":{"entries":[{"projectId":"3e134aa70a2f26692776b5c7fb29a622","alias":null,"aliasVersion":0,"maskedLabel":"To****en","displayName":"To****en","updatedAt":"2026-12-30T08:00:00.000Z"}],"page":1,"pageSize":25,"total":1}}
 ```
+
+### GET /api/v1/me/projects/{projectId}
+
+返回 `{"data":{"entry":…}}`，即单条 `PersonalProjectEntry`。不存在与不属于本人统一返回 404 `E_PROJECT_NOT_FOUND`。
 
 ### PATCH /api/v1/me/projects/{projectId}
 

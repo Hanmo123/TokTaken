@@ -1,6 +1,9 @@
 import { isWirePulse, requireWireTurn } from './wire.js'
 import {
   E_CLIENT_UPGRADE_REQUIRED,
+  E_TELEMETRY_RATE_LIMITED,
+  identityVersion,
+  TOKTAKEN_IDENTITY_VERSION_HEADER,
   REALTIME_WS_INGEST_PATH,
   REALTIME_WS_MAX_PAYLOAD_BYTES,
   TOKTAKEN_CLIENT_VERSION_HEADER,
@@ -470,6 +473,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
           Authorization: `Bearer ${this.deviceKey}`,
           'User-Agent': `toktaken-harness-relay/${this.clientVersion}`,
           [TOKTAKEN_CLIENT_VERSION_HEADER]: this.clientVersion,
+          [TOKTAKEN_IDENTITY_VERSION_HEADER]: String(identityVersion),
         },
         handshakeTimeout: this.timeoutMs,
       })
@@ -732,6 +736,7 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         : 1000
     if (
       parsed.code === 'E_RATE_LIMIT_EXCEEDED' ||
+      parsed.code === E_TELEMETRY_RATE_LIMITED ||
       (hint !== undefined && (parsed as { retryable?: boolean }).retryable)
     ) {
       const err = new IngestHttpError({

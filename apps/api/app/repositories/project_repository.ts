@@ -95,6 +95,14 @@ export default class ProjectRepository {
     }))
   }
 
+  async find(owner: number, id: WireId) {
+    const row: ProjectRow | undefined = await db
+      .from(directory)
+      .where({ owner_user_id: owner, project_id: wireIdToUuid(id) })
+      .first()
+    return row ? entry(row) : null
+  }
+
   async list(owner: number, page: number, pageSize: number, search?: string) {
     const query = db.from(directory).where('owner_user_id', owner)
     if (search) {

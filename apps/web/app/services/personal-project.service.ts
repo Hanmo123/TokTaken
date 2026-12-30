@@ -8,9 +8,7 @@ import type {
   WireId,
 } from '@toktaken/shared'
 import { useApiClient } from '~/lib/api-client'
-import { formatProjectShortCode } from '~/lib/personal-projects'
-
-const LOOKUP_PAGE_SIZE = 100
+import { isProjectNotFoundError } from '~/lib/personal-projects'
 
 /**
  * Pure HTTP transport adapter for the owner-only personal project directory endpoints.
@@ -34,25 +32,17 @@ export const personalProjectService = {
     return response.data
   },
 
-  /**
-   * 按项目 ID 查找单条目录记录（用于实时榜入口加载与 409 冲突刷新版本）。
-   * 通过 8 位短码精确过滤，如遇同短码分页则翻页直到找到或遍历完毕。
-   */
+  /** 按项目 ID 读取单条目录记录；不存在或不属于本人时返回 null。 */
   async fetchProjectById(projectId: WireId): Promise<PersonalProjectEntry | null> {
-    const prefix = formatProjectShortCode(projectId, 8)
-    let page = 1
-    while (true) {
-      const result = await personalProjectService.fetchProjects({
-        page,
-        pageSize: LOOKUP_PAGE_SIZE,
-        search: prefix,
-      })
-      const match = result.entries.find((entry) => entry.projectId === projectId)
-      if (match) return match
-      if (page * result.pageSize >= result.total || result.entries.length === 0) {
-        return null
-      }
-      page += 1
+    const client = useApiClient()
+    try {
+      const response = await client<ApiSuccessResponse<PatchPersonalProjectResponse>>(
+        `/api/v1/me/projects/${projectId}`
+      )
+      return response.data.entry
+    } catch (err) {
+      if (isProjectNotFoundError(err)) return null
+      throw err
     }
   },
 

@@ -454,6 +454,13 @@ test.group('Telemetry v2 protocol, privacy and directory', (group) => {
     denied.assertStatus(404)
     missing.assertStatus(404)
     assert.deepEqual(denied.body(), missing.body())
+    const shown = await client.get(directory + '/' + projectId).loginAs(owner)
+    shown.assertStatus(200)
+    shown.assertBodyContains({ data: { entry: { projectId, alias: null, aliasVersion: 0 } } })
+    const hidden = await client.get(directory + '/' + projectId).loginAs(other)
+    hidden.assertStatus(404)
+    const deviceRead = await client.get(directory + '/' + projectId).headers(headers)
+    deviceRead.assertStatus(401)
     const saved = await patch('  Private label  ', 0)
     saved.assertStatus(200)
     saved.assertBodyContains({

@@ -24,6 +24,11 @@ export default class ProjectsController {
     return serialize(await this.projects.list(auth.getUserOrFail().id, query))
   }
 
+  async show({ auth, params, request, serialize }: HttpContext) {
+    const { projectId } = await request.validateUsing(projectParamsValidator, { data: params })
+    return serialize(await this.projects.get(auth.getUserOrFail().id, projectId))
+  }
+
   async update({ auth, params, request, serialize }: HttpContext) {
     const { projectId } = await request.validateUsing(projectParamsValidator, { data: params })
     const input = await request.validateUsing(patchProjectValidator, { data: request.body() })

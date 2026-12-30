@@ -1,6 +1,9 @@
 /** Protocol discriminator for client-generated telemetry identities. */
 export const identityVersion = 2
 export const E_CLIENT_UPGRADE_REQUIRED = 'E_CLIENT_UPGRADE_REQUIRED'
+export const E_TELEMETRY_RATE_LIMITED = 'E_TELEMETRY_RATE_LIMITED'
+/** Lets the server reject legacy clients before reading the body. Never replaces the payload field. */
+export const TOKTAKEN_IDENTITY_VERSION_HEADER = 'x-toktaken-identity-version'
 
 declare const wireIdBrand: unique symbol
 /** Opaque, lowercase, 128-bit identity. Narrow untrusted strings with isWireId. */
