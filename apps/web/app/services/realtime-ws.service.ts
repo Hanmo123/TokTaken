@@ -1,4 +1,5 @@
-import type { TelemetryRealtimeWsClientMessage } from '@toktaken/shared'
+import type { TelemetryRealtimeWsClientMessage, WireId } from '@toktaken/shared'
+import { patchRealtimeResponseProjectName } from '~/lib/personal-projects'
 import * as rt from '~/lib/realtime-ws'
 import { RealtimeWsScheduler } from '~/lib/realtime-ws-scheduler'
 
@@ -87,6 +88,41 @@ export class RealtimeTelemetryWsManager {
     }
     this.closeSocket()
     this.connect()
+  }
+
+  /** 本地备注变更后立即同步更新个人实时基线，不改变版本号以免干扰后续增量帧对齐。 */
+  patchPersonalProjectName(projectId: WireId, displayName: string): void {
+    const entry = this.registry.find('personal')
+    if (!entry?.latest) return
+    const nextData = patchRealtimeResponseProjectName(entry.latest.data, projectId, displayName)
+    if (!nextData || nextData === entry.latest.data) return
+    entry.latest = { ...entry.latest, data: nextData }
+    for (const listener of this.snapshotListeners) listener(entry.latest)
+  }
+
+  /** 切换至组织视图时立即清除个人订阅基线（含 projectNames 映射）并退订个人通道。 */
+  clearPersonalSubscription(): void {
+    const removed = this.registry.removeScope('personal')
+    if (!removed) return
+    this.send(rt.toRealtimeScopeFrame('unsubscribe', removed.target))
+    if (this.registry.size === 0) {
+      this.scheduler.clear('reconnect')
+      this.scheduler.clear('grace')
+      this.scheduler.resetBackoff()
+      this.closeSocket()
+    }
+  }
+
+  /** 退出登录或切换账户时清空所有订阅基线并断开连接，避免跨账户复用旧会话。 */
+  resetSession(): void {
+    const removed = this.registry.clearAll()
+    for (const entry of removed) {
+      this.send(rt.toRealtimeScopeFrame('unsubscribe', entry.target))
+    }
+    this.scheduler.clear('reconnect')
+    this.scheduler.clear('grace')
+    this.scheduler.resetBackoff()
+    this.closeSocket()
   }
 
   private connect(): void {

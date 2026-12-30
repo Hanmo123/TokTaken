@@ -229,3 +229,138 @@ test('half-open WebSocket transitions to HTTP fallback on pong timeout and recov
   assert.equal(manager.getState(), 'connected')
   assert.equal(received.at(-1).data.totals.totalTokens, 42)
 })
+
+test('personal realtime projectNames: snapshot baseline, delta merge/rename, removal, unmapped fallback, and local sync', (t) => {
+  const { manager, sockets, received } = harness(t)
+  const idA = '3e134aa70a2f26692776b5c7fb29a622'
+  const idB = '11223344556677889900aabbccddeeff'
+  const idC = 'abcdef0123456789abcdef0123456789'
+
+  manager.subscribe(personal)
+  const [socket] = sockets
+  socket.open()
+  const [sub] = socket.sent
+  assert.deepEqual(sub, { type: 'subscribe', scope: 'personal', mode: 'delta', epoch: 1 })
+
+  // 1. Initial snapshot with projectNames for idA, plus idB missing from projectNames (short code fallback)
+  const initial = snapshot(sub, 100)
+  initial.data.projectNames = { [idA]: 'To****en' }
+  initial.data.rankings = {
+    devices: [],
+    projects: [
+      {
+        key: idA,
+        label: 'To****en',
+        activeMinutes: 2,
+        lastBucketStart: new Date(at - 60_000).toISOString(),
+        latestTokens: 80,
+        medianTokens: 80,
+        maxTokens: 80,
+        latestCostUsd: 0.1,
+        medianCostUsd: 0.1,
+        maxCostUsd: 0.1,
+      },
+      {
+        key: idB,
+        label: '',
+        activeMinutes: 1,
+        lastBucketStart: new Date(at - 60_000).toISOString(),
+        latestTokens: 20,
+        medianTokens: 20,
+        maxTokens: 20,
+        latestCostUsd: 0.02,
+        medianCostUsd: 0.02,
+        maxCostUsd: 0.02,
+      },
+    ],
+  }
+  socket.deliver(initial)
+  assert.equal(received.at(-1).data.rankings.projects[0].label, 'To****en')
+  assert.equal(received.at(-1).data.rankings.projects[1].label, '项目 11223344')
+
+  // 2. Delta adds idC before projectNames arrives (short code fallback) and renames idA via projectNames
+  const minute = Math.floor(at / 60_000)
+  socket.deliver({
+    type: 'delta',
+    scope: 'personal',
+    epoch: sub.epoch,
+    baseVersion: 1,
+    version: 2,
+    data: {
+      at: at + 1000,
+      projectNames: { [idA]: '个人实验' },
+      projects: {
+        upsert: [[2, idC, '', 1, minute, 15, 15, 15, 0.01, 0.01, 0.01]],
+      },
+    },
+  })
+  const afterDelta2 = received.at(-1).data
+  assert.equal(afterDelta2.projectNames[idA], '个人实验')
+  assert.equal(afterDelta2.rankings.projects[0].label, '个人实验')
+  assert.equal(afterDelta2.rankings.projects[2].label, '项目 abcdef01')
+
+  // 3. Local mutation updates baseline immediately without breaking version alignment
+  manager.patchPersonalProjectName(idC, '本地备注 C')
+  const afterLocalPatch = received.at(-1)
+  assert.equal(afterLocalPatch.version, 2)
+  assert.equal(afterLocalPatch.data.projectNames[idC], '本地备注 C')
+  assert.equal(afterLocalPatch.data.rankings.projects[2].label, '本地备注 C')
+
+  // 4. Subsequent server delta (baseVersion 2 -> version 3) aligns cleanly and removes idB
+  socket.deliver({
+    type: 'delta',
+    scope: 'personal',
+    epoch: sub.epoch,
+    baseVersion: 2,
+    version: 3,
+    data: {
+      at: at + 2000,
+      projectNames: { [idC]: '本地备注 C' },
+      projects: { remove: [idB] },
+    },
+  })
+  const afterDelta3 = received.at(-1)
+  assert.equal(afterDelta3.version, 3)
+  assert.equal(socket.sent.length, 1) // no resync triggered
+  assert.deepEqual(
+    afterDelta3.data.rankings.projects.map((p) => p.key),
+    [idA, idC]
+  )
+  assert.equal(idB in afterDelta3.data.projectNames, false)
+})
+
+test('organization realtime strips projectNames and clearing personal subscription drops cached projectNames', (t) => {
+  const { manager, sockets, received } = harness(t)
+  const idA = '3e134aa70a2f26692776b5c7fb29a622'
+
+  manager.subscribe(personal)
+  const [socket] = sockets
+  socket.open()
+  const [sub] = socket.sent
+  const frame = snapshot(sub, 50)
+  frame.data.projectNames = { [idA]: '私密备注' }
+  socket.deliver(frame)
+  assert.equal(received.at(-1).data.projectNames[idA], '私密备注')
+
+  // Switching to org clears personal subscription & sends unsubscribe
+  manager.clearPersonalSubscription()
+  assert.equal(socket.sent.at(-1).type, 'unsubscribe')
+  assert.equal(socket.sent.at(-1).scope, 'personal')
+
+  // No replay of personal snapshot after clearing
+  let replayed = null
+  manager.onSnapshot((msg) => {
+    replayed = msg
+  })
+  assert.equal(replayed, null)
+
+  // Org snapshot cannot smuggle projectNames
+  manager.subscribe(org(9))
+  const orgSocket = sockets.at(-1)
+  if (orgSocket.readyState === 0) orgSocket.open()
+  const orgSub = orgSocket.sent.at(-1)
+  const orgFrame = snapshot(orgSub, 77)
+  orgFrame.data.projectNames = { [idA]: '绝不能泄露' }
+  orgSocket.deliver(orgFrame)
+  assert.equal('projectNames' in received.at(-1).data, false)
+})
