@@ -23,9 +23,9 @@
 ### 2.1 保留与裁剪原则
 
 - **保留的最小字段（`TelemetryRealtimeIngestInput`）**：
-  - 批次级：`harness?`、`projectKey?`
+  - 批次级：`identityVersion: 2`、`harness?`、`projectId?`（可为 null）。项目和请求 ID 均为 32 位小写十六进制 wire ID。
   - 请求级（`1..100` 条）：`requestId`（幂等/流式覆盖键）、`model`、`inputTokens`、`outputTokens`（含思维链）、`cacheReadTokens?`、`cacheWriteTokens?`、`occurredAt?`
-  - 设备与归属上下文（`deviceId`、`ownerUserId`、`organizationId`）直接由服务端在握手/请求头鉴权后绑定，不在包体重复传输。
+  - 设备与归属上下文（`deviceId`、`ownerUserId`）直接由服务端在握手/请求头鉴权后绑定，不在包体重复传输。
 - **刻意裁剪的内容**：
   - 裁剪 `turnId`、`parentTurnId`、`cacheWriteTiers`、`reasoningTokens` 拆分、`durationMs`、`ttftMs`、`status`、`stopReason`、`provider`、`reasoningEffort`、`tags`；
   - 实时脉冲在客户端不落盘 `DiskSpoolStore`，不阻塞宿主 Agent，失败快速降级或静默跳过（由 Turn 结束时的持久落库兜底对齐）。
@@ -44,7 +44,7 @@
 - 默认由单机内存实现 `MemoryRealtimeTelemetryStore` 承载（未来多副本水平扩展可无缝切换 Redis 实现），保留窗口 **35 分钟**，每 60 秒自动清理过期项。
 - **写入即固化整数 `costNanoUsd`**：收到请求时立即通过 `ModelPricingService.estimateUsageCostNano()` 计算整数 `costNanoUsd`（`1 USD = 10^9` Nano-USD），按 `ownerUserId -> Map<"${deviceId}\0${requestId}", Entry>` 幂等 Upsert（流式更新或重试直接覆盖，绝不翻倍）。
 - **与 Turn 落库无感对齐**：
-  - `TelemetryIngestService.ingestTurn` 与 `ingestTurnBatch` 入库成功后，将其中近 35 分钟内的请求（复用已算好的 `costNanoUsd`）按同一 `(deviceId, requestId)` 同步 Upsert 至 `RealtimeTelemetryStoreContract`；
+  - `TelemetryIngestService.ingestTurn` 与 `ingestTurnBatch` 入库成功后，仅将本次新增、事件时间在当前分钟及前 29 分钟内的请求（复用已算好的 `costNanoUsd`）按同一 `(deviceId, requestId)` 同步 Upsert 至 `RealtimeTelemetryStoreContract`。更早的历史补报不触发推送，后续脉冲不能覆盖已完结请求。
   - `DeviceService.deleteDevice` 同步调用 `evictByDevice(deviceId)` 即刻清零该设备实时指标；
   - 服务冷启动时通过 `TelemetryStoreContract.queryRecentRealtimeSeeds()` 从 `telemetry_requests` 一次性预热近 35 分钟种子，避免进程重启后实时柱状图短暂空白。
 
@@ -55,6 +55,7 @@
 1. **上报通道 `wss://<host>/api/v1/ws/ingest`**：
    - `Upgrade` 握手通过 `Authorization: Bearer <deviceKey>`（或 `X-TokTaken-Device-Key`）完成一次性鉴权。
    - 同时承载 `{ type: 'realtime', payload }` 实时脉冲帧与 `{ type: 'turns', seq, turns }` 完结 Turn 落库帧（返回 `turns_ack` / `turns_error`）。
+   - 每个 Turn 和每个实时 payload 必须带 `identityVersion: 2`。旧格式返回 `E_CLIENT_UPGRADE_REQUIRED`（HTTP 426，WS 关闭码 1008），停发并提示升级。历史与实时分别限流，HTTP 429 读 `Retry-After`，WS 读 `retryAfterMs`。详见[服务端协议](telemetry-v2-server-api.md)。
    - HTTP 与 WebSocket 共用持久化确认规则。单条回执的 `sessionId`、`turnId` 必须与请求一致，`duplicate` 必须是布尔值。批量回执（包括仅含一条的 `turns_ack`）还须按原顺序逐条匹配，`results.length` 和 `totalTurns` 均等于发送条数，`acceptedTurns`、`duplicateTurns` 分别等于 `duplicate` 为假、为真的条数。
    - 客户端先校验整批，再更新该上游的投递状态。无效回执按 `E_INVALID_ACK` 暂缓重试，保留整批待确认记录，不消耗单条死信重试次数。历史同步仅在会话内全部 Turn 获得所有启用上游的有效确认后提交游标。
    - 同时提供无状态 `POST /api/v1/ingest/realtime`（`204 No Content`）与 `POST /api/v1/ingest/turns/batch`，当客户端所处网络代理拦截 WebSocket Upgrade 时自动无缝回退 HTTP。
@@ -75,13 +76,14 @@
 | `data.at` | 服务端生成时间（Unix 毫秒）。向下取整到分钟得到窗口最后一分钟。先按时间对齐 30 个桶，丢弃过期桶，新桶补零。 |
 | `data.points?` | 仅发送对齐后有变化的桶，每项为 `[新窗口下标, Token, USD, 请求数, 轮次数?]`，下标从 0 开始，轮次数缺省为 0。 |
 | `data.totals?` | 仅发送变化的汇总字段。USD 由服务端汇总整数 Nano-USD 后取整，客户端不可累加分桶金额。 |
+| `data.projectNames?` | 仅个人订阅。首帧给出窗口内项目 ID 到显示名的映射，之后只发新增和变更项。仅修改备注时只发 `at` 和映射，`projects.remove` 同步移除过期映射。 |
 | `data.devices?`、`data.projects?` 或 `data.members?` | 个人仅使用前两项，组织仅使用最后一项，删除项也遵守这一限制。每项可含 `remove`（稳定键数组）和 `upsert`（变更行数组）。 |
 
-变更行格式为 `[目标位置, 稳定键, 显示名, 活跃分钟数, 最后活跃的 Unix 分钟, 最新 Token, 中位 Token, 最大 Token, 最新 USD, 中位 USD, 最大 USD]`。稳定键分别为设备 ID、项目键或成员用户 ID。先按键移除删除行和待替换的行，再按目标位置放入新行，其余空位按原顺序填充，避免不同语言环境对同分行排序不一致。
+变更行格式为 `[目标位置, 稳定键, 显示名, 活跃分钟数, 最后活跃的 Unix 分钟, 最新 Token, 中位 Token, 最大 Token, 最新 USD, 中位 USD, 最大 USD]`。稳定键分别为设备 ID、项目 wire ID（未归类用 `unassigned`）或成员用户 ID。项目增量行的显示名位置留空，客户端合并映射后显示。先按键移除删除行和待替换的行，再按目标位置放入新行，其余空位按原顺序填充，避免不同语言环境对同分行排序不一致。
 
 同一分钟内仅生成时间变化时不发帧、不递增版本。每到整分钟，即使没有上报也重新计算当前窗口。若只需滑动，增量内容仅有 `at`。若有数据过期，同时下发修正后的汇总和排行变化，包含中位数、活跃分钟数和移除项。无需额外 HTTP 轮询。
 
-客户端按作用域和 `epoch` 隔离基线，丢弃旧订阅和重复帧。若缺少基线、版本跳跃或乱序，仅对受影响的工作区以新 `epoch` 重发订阅。旧客户端未声明增量能力，仍收到完整快照。旧服务端忽略新字段时，新客户端仍接受连续的无版本快照。部署时先升级所有服务端的项目隐私修复，再启用增量客户端。客户端也会在写入组织缓存前移除旧服务端的设备和项目排行。
+客户端按作用域和 `epoch` 隔离基线，丢弃旧订阅和重复帧。若缺少基线、版本跳跃或乱序，仅对受影响的工作区以新 `epoch` 重发订阅。个人订阅省略模式时也使用增量，默认 `epoch = 1`。组织订阅省略模式时仍收到完整快照。旧服务端忽略新字段时，新客户端仍接受连续的无版本快照。部署时先升级所有服务端的项目隐私修复，再启用增量客户端。客户端也会在写入组织缓存前移除旧服务端的设备和项目排行。
 
 ---
 
