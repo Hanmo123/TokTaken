@@ -586,3 +586,41 @@ test("minute-bucket personal feeds resolve project labels, short codes, and loca
   manager.clearPersonalSubscription();
   assert.equal(manager.getLatest(personal), undefined);
 });
+
+test("a subscription from before a session reset cannot observe or release its successor", (t) => {
+  const { manager, sockets } = harness(t);
+  const oldFrames = [];
+  const newFrames = [];
+  const releaseOld = manager.subscribe(personal, (msg) => oldFrames.push(msg));
+  sockets[0].open();
+  manager.resetSession();
+
+  manager.subscribe(personal, (msg) => newFrames.push(msg));
+  const socket = sockets.at(-1);
+  socket.open();
+  const sub = socket.sent.at(-1);
+  socket.deliver(minuteSnapshot(sub, 42));
+  assert.equal(oldFrames.length, 0);
+  assert.equal(newFrames.length, 1);
+
+  const sentBefore = socket.sent.length;
+  releaseOld();
+  assert.ok(manager.getLatest(personal));
+  assert.equal(socket.sent.length, sentBefore);
+});
+
+test("previous query data is kept as a placeholder only within the same account", async () => {
+  const { keepPreviousWithinAccount } =
+    await import("../app/lib/account-placeholder.ts");
+  let userId = 1;
+  const placeholder = keepPreviousWithinAccount(() => userId);
+  const previous = { alias: "Alice-private" };
+  const previousQuery = {
+    queryKey: queryKeys.analytics.personalRealtime(1),
+  };
+  assert.equal(placeholder(previous, previousQuery), previous);
+  userId = 2;
+  assert.equal(placeholder(previous, previousQuery), undefined);
+  userId = null;
+  assert.equal(placeholder(previous, previousQuery), undefined);
+});

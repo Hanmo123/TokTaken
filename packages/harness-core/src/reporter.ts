@@ -374,14 +374,22 @@ export class TelemetryReporter {
         try {
           if (
             (await this.spool.upgradeRequired(upstream.localId)) ||
-            (await this.spool.isRateLimited(upstream.localId))
+            (await this.spool.isRateLimited(labelChannel(upstream.localId)))
           )
             return
           await this.projectLabelStore.flush(upstream, this.clientByUpstream.get(upstream.name)!)
         } catch (error) {
           if (isUpgradeError(error))
             await this.pause(new FlushRun().state(upstream.name), upstream.name, error)
-          else this.logger.warn('Project label registration deferred')
+          else {
+            // Labels are throttled separately from history, so a clear is never held back by a backfill.
+            if (error instanceof IngestHttpError && error.status === 429)
+              await this.spool.deferUpstream(
+                labelChannel(upstream.localId),
+                error.retryAfterMs ?? 1000
+              )
+            this.logger.warn('Project label registration deferred')
+          }
         }
       })
     )
@@ -838,4 +846,8 @@ function isUpgradeError(error: unknown) {
     error instanceof IngestHttpError &&
     (error.code === E_CLIENT_UPGRADE_REQUIRED || error.status === 426)
   )
+}
+
+function labelChannel(localId: string): string {
+  return localId + ':labels'
 }

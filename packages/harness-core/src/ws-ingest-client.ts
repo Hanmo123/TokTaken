@@ -393,6 +393,9 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
     turns: readonly TelemetryTurnIngestInput[]
   ): Promise<TelemetryTurnBatchIngestResponse> {
     if (socket.readyState !== WebSocket.OPEN) {
+      // A close frame may already be in flight. Learn why before replaying over HTTP.
+      await closeSettled(socket)
+      if (this.upgradeError) throw this.upgradeError
       return this.fallbackHttpTurnsBatch(turns)
     }
 
@@ -586,11 +589,12 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
         reject(new WsUpgradeFallbackError(err.message))
       }
 
-      const onClose = (code: number) => {
+      const onClose = (code: number, reason?: Buffer) => {
         if (settled) return
         settled = true
         clearTimeout(handshakeTimer)
         cleanupHandshakeListeners()
+        if (isUpgradeClose(code, reason)) return reject(this.blockUpgrade())
         reject(new WsUpgradeFallbackError(`WebSocket closed before open (code=${code})`))
       }
 
@@ -624,10 +628,15 @@ export class UpstreamWsIngestClient implements TokTakenTransportClient {
       this.handleServerMessage(rawDataToString(data))
     })
 
-    socket.on('close', (code: number) => {
+    socket.on('close', (code: number, reason?: Buffer) => {
       if (this.ws === socket) {
         this.ws = null
         this.clearKeepAliveTimers()
+      }
+      // The server may refuse an outdated protocol with a bare policy close frame.
+      if (isUpgradeClose(code, reason)) {
+        this.blockUpgrade()
+        return
       }
       this.rejectAllPendingTurns(
         new IngestHttpError({
@@ -910,4 +919,22 @@ function rawDataToString(data: RawData): string {
   if (Buffer.isBuffer(data)) return data.toString('utf8')
   if (Array.isArray(data)) return Buffer.concat(data).toString('utf8')
   return Buffer.from(data).toString('utf8')
+}
+
+function isUpgradeClose(code: number, reason?: Buffer): boolean {
+  return code === 1008 && reason?.toString('utf8') === E_CLIENT_UPGRADE_REQUIRED
+}
+
+function closeSettled(socket: WebSocket, timeoutMs = 1_000): Promise<void> {
+  if (socket.readyState !== WebSocket.CLOSING) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, timeoutMs)
+    timer.unref?.()
+    function done() {
+      clearTimeout(timer)
+      socket.removeListener('close', done)
+      resolve()
+    }
+    socket.once('close', done)
+  })
 }

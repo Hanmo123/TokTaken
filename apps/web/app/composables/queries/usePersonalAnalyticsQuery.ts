@@ -3,11 +3,12 @@ import type {
   TelemetryRangePreset,
 } from '@toktaken/shared'
 import type { MaybeRefOrGetter } from 'vue'
-import { keepPreviousData, useQuery } from '@tanstack/vue-query'
+import { useQuery } from '@tanstack/vue-query'
 import { computed, toValue } from 'vue'
 import { useAuthSessionQuery } from '~/composables/queries/useAuthSessionQuery'
 import { useWorkspaceScope } from '~/composables/shared/useWorkspaceScope'
 import { normalizeProjectWireId } from '~/lib/personal-projects'
+import { keepPreviousWithinAccount } from '~/lib/account-placeholder'
 import { queryKeys } from '~/lib/query-keys'
 import { defaultBucketForRange } from '~/lib/telemetry-format'
 import { analyticsService } from '~/services/analytics.service'
@@ -43,7 +44,7 @@ export function usePersonalAnalyticsQuery(options: {
     queryKey: computed(() => queryKeys.analytics.personalDashboard(userId.value ?? 0, params.value)),
     queryFn: () => analyticsService.fetchPersonalAnalytics(params.value),
     enabled: isEnabled,
-    placeholderData: keepPreviousData,
+    placeholderData: keepPreviousWithinAccount(() => userId.value),
     staleTime: 30_000,
     retry: 1,
   })

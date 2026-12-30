@@ -654,7 +654,7 @@ test('concurrent FileCursorStore writes preserve all sessions without clobbering
   assert.equal((await reader.getSession('codex', 'sess-race'))?.lastStepIndex, 10)
 })
 
-for (const mode of ['http', 'http-426', 'turns_error', 'error'] as const) {
+for (const mode of ['http', 'http-426', 'turns_error', 'error', 'close', 'close-on-connect'] as const) {
   test(mode + ' upgrade refusal pauses the binding without fallback, splitting or retries', async (t) => {
     const f = await setup(t)
     let frames = 0
@@ -669,12 +669,16 @@ for (const mode of ['http', 'http-426', 'turns_error', 'error'] as const) {
     if (!mode.startsWith('http')) {
       const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
       await once(server, 'listening')
-      server.on('connection', (socket) => socket.on('message', (raw) => {
+      server.on('connection', (socket) => {
+        // A bare policy close frame, without any JSON error, is also a final refusal.
+        if (mode === 'close-on-connect') socket.close(1008, 'E_CLIENT_UPGRADE_REQUIRED')
+        socket.on('message', (raw) => {
         frames++
+        if (mode === 'close') return socket.close(1008, 'E_CLIENT_UPGRADE_REQUIRED')
         const { seq } = JSON.parse(raw.toString())
         socket.send(JSON.stringify({ type: mode, code: 'E_CLIENT_UPGRADE_REQUIRED', seq, retryable: true }))
         socket.close(1008)
-      }))
+      })})
       const client = new UpstreamWsIngestClient({
         apiUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
         deviceKey: f.config.deviceKey, fetchImpl,
@@ -689,7 +693,7 @@ for (const mode of ['http', 'http-426', 'turns_error', 'error'] as const) {
     assert.equal(summary.deferred, 8)
     assert.equal((await f.reporter(fetchImpl).flush()).deferred, 8)
     assert.equal(posts, mode.startsWith('http') ? 1 : 0)
-    assert.equal(frames, mode.startsWith('http') ? 0 : 1)
+    assert.equal(frames, mode.startsWith('http') || mode === 'close-on-connect' ? 0 : 1)
     assert.deepEqual(await f.spool.list(), before)
     assert.equal((await f.dead()).length, 0)
   })

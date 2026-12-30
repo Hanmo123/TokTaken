@@ -1,6 +1,6 @@
 import type { PersonalProjectQueryParams } from '@toktaken/shared'
 import type { MaybeRefOrGetter } from 'vue'
-import { keepPreviousData, useQuery } from '@tanstack/vue-query'
+import { useQuery } from '@tanstack/vue-query'
 import { computed, toValue } from 'vue'
 import { useAuthSessionQuery } from '~/composables/queries/useAuthSessionQuery'
 import { useWorkspaceScope } from '~/composables/shared/useWorkspaceScope'
@@ -8,6 +8,7 @@ import {
   formatPersonalProjectError,
   PROJECT_DIRECTORY_DEFAULT_PAGE_SIZE,
 } from '~/lib/personal-projects'
+import { keepPreviousWithinAccount } from '~/lib/account-placeholder'
 import { queryKeys } from '~/lib/query-keys'
 import { personalProjectService } from '~/services/personal-project.service'
 
@@ -47,7 +48,7 @@ export function usePersonalProjectsQuery(options: {
     queryKey: computed(() => queryKeys.projects.directory(userId.value ?? 0, params.value)),
     queryFn: () => personalProjectService.fetchProjects(params.value),
     enabled: isEnabled,
-    placeholderData: keepPreviousData,
+    placeholderData: keepPreviousWithinAccount(() => userId.value),
     staleTime: 15_000,
     retry: 1,
   })

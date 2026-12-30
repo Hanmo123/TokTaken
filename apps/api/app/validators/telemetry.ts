@@ -1,6 +1,7 @@
 import {
   identityVersion,
   isAllowedTelemetryTag,
+  TELEMETRY_PLAIN_TAG_VALUE,
   isWireId,
   REALTIME_MAX_REQUESTS_PER_BATCH,
   TURN_DURATION_SOURCES,
@@ -120,7 +121,7 @@ const createTelemetryRequestSchema = () =>
     model: vine.string().trim().minLength(1).maxLength(128),
     provider: vine.string().trim().minLength(1).maxLength(64).optional(),
     type: vine.enum(['main', 'subagent', 'compact', 'other'] as const),
-    subagentRole: vine.string().trim().maxLength(64).optional(),
+    subagentRole: vine.string().trim().regex(TELEMETRY_PLAIN_TAG_VALUE).optional(),
     reasoningEffort: vine.string().trim().maxLength(32).optional(),
     status: vine.enum(['ok', 'error', 'rate_limited', 'timeout', 'cancelled'] as const).optional(),
     errorCode: vine.string().trim().maxLength(64).optional(),

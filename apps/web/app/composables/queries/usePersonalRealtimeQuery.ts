@@ -1,8 +1,9 @@
-import { keepPreviousData, useQuery } from "@tanstack/vue-query";
+import { useQuery } from "@tanstack/vue-query";
 import { computed } from "vue";
 import { useAuthSessionQuery } from "~/composables/queries/useAuthSessionQuery";
 import { useRealtimeWsSubscription } from "~/composables/shared/useRealtimeWsSubscription";
 import { useWorkspaceScope } from "~/composables/shared/useWorkspaceScope";
+import { keepPreviousWithinAccount } from "~/lib/account-placeholder";
 import { queryKeys } from "~/lib/query-keys";
 import { personalRealtimeView } from "~/lib/realtime-ws";
 import { analyticsService } from "~/services/analytics.service";
@@ -48,7 +49,7 @@ export function usePersonalRealtimeQuery() {
       );
     },
     enabled: shouldEnableHttp,
-    placeholderData: keepPreviousData,
+    placeholderData: keepPreviousWithinAccount(() => userId.value),
     staleTime: 10_000,
     refetchInterval: computed(() =>
       shouldEnableHttp.value ? HTTP_FALLBACK_REFETCH_INTERVAL_MS : false,

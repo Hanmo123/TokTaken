@@ -97,7 +97,7 @@
 
 **实时脉冲的 ID 规则。** 请求摘要在采集器内、会话 ID 仍可得的位置计算，脉冲直接携带摘要后的请求 ID。采集器在脉冲时刻拿不到与完结记录相同的原始请求 ID（例如缺少消息 ID 只能用字节偏移兜底）时，不发该条脉冲，宁可实时看板少一条，也不让同一请求在实时窗口里出现两次。缺失请求 ID 的补齐只在客户端做一次，服务端不再补齐。含 NUL、孤立代理码元或为空的 ID 视为无效，丢弃该条。父引用指向的不是 Turn（例如 Antigravity 的父会话 ID）时不作为 `parentTurnId` 上报，改用 `parentSessionId` 等身份标签。
 
-**标签白名单。** 定义在 `@toktaken/shared` 的 `TELEMETRY_PLAIN_TAG_KEYS` 与 `TELEMETRY_IDENTITY_TAG_DOMAINS`：普通标签只允许短枚举值，身份标签按映射域做摘要，其余键一律丢弃。
+**标签白名单。** 定义在 `@toktaken/shared` 的 `TELEMETRY_PLAIN_TAG_KEYS` 与 `TELEMETRY_IDENTITY_TAG_DOMAINS`：普通标签只允许短枚举值（1–64 位字母、数字和 `._+-`，以字母或数字开头，不含 `/`、`:`、`@`、`\` 和空白，因此路径、URL、仓库标识和邮箱都无法通过），`subagentRole` 适用同一规则，身份标签按映射域做摘要，其余键一律丢弃。
 
 ```text
 message = UTF8("toktaken" + NUL + "v2" + NUL + domain + NUL + canonicalValue)

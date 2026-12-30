@@ -129,7 +129,8 @@ export const TELEMETRY_IDENTITY_TAG_DOMAINS = {
   parentConversationId: 'session',
   parentThreadId: 'session',
 } as const
-export const TELEMETRY_PLAIN_TAG_VALUE = /^[A-Za-z0-9._:\/@+-]{1,64}$/
+/** Short enum-like tokens only. Separators of paths, URLs, repository slugs and addresses are excluded. */
+export const TELEMETRY_PLAIN_TAG_VALUE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/
 
 export function isAllowedTelemetryTag(key: string, value: unknown): boolean {
   if (Object.hasOwn(TELEMETRY_IDENTITY_TAG_DOMAINS, key)) return isWireId(value)

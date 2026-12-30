@@ -66,7 +66,15 @@ export class RealtimeTelemetryWsManager {
     this.scheduler.clear("grace");
     const entry = this.registry.retain(target);
     const notify = (message: rt.RealtimeWsSnapshotMessage) => {
-      if (rt.matchesRealtimeTarget(message, target)) listener?.(message);
+      // After a scope or session reset this subscription no longer owns the target.
+      if (
+        rt.matchesRealtimeTarget(message, target) &&
+        this.registry.find(
+          target.scope,
+          target.scope === "organization" ? target.organizationId : undefined,
+        ) === entry
+      )
+        listener?.(message);
     };
     if (listener) this.snapshotListeners.add(notify);
     if (entry.count > 1) {

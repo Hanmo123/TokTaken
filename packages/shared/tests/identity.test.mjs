@@ -52,3 +52,22 @@ test('project display priority and unclassified events', () => {
   assert.equal(resolveProjectDisplayName('0'.repeat(32)), '项目 00000000')
   assert.equal(resolveProjectDisplayName(null, { alias: 'A' }), '未归类项目')
 })
+
+test('plain tag values exclude paths, URLs, repository slugs and addresses', async () => {
+  const { isAllowedTelemetryTag } = await import('../dist/index.js')
+  for (const value of ['build', 'gpt-5.2', 'codex_cli_rs', 'priority', 'openai-responses'])
+    assert.equal(isAllowedTelemetryTag('agent', value), true, value)
+  for (const value of [
+    'owner/SecretRepo',
+    '/Users/someone/SecretRepo',
+    'C:\\Users\\someone\\SecretRepo',
+    'https://example.test/repo',
+    'someone@example.test',
+    '.hidden',
+    'has space',
+    '',
+    'x'.repeat(65),
+  ])
+    assert.equal(isAllowedTelemetryTag('agent', value), false, value)
+  assert.equal(isAllowedTelemetryTag('unknownKey', 'build'), false)
+})

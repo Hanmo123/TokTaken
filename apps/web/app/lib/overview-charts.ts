@@ -512,7 +512,8 @@ export function buildRealtimeRankingRows(
       if (b.item.lastBucketStart !== a.item.lastBucketStart) {
         return b.item.lastBucketStart.localeCompare(a.item.lastBucketStart)
       }
-      return a.resolvedLabel.localeCompare(b.resolvedLabel)
+      // Renaming a project must not reorder equal rows.
+      return a.item.key < b.item.key ? -1 : a.item.key > b.item.key ? 1 : 0
     })
 
   const total = scored.reduce((sum, entry) => sum + Math.max(0, entry.value), 0)

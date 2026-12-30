@@ -261,7 +261,10 @@ export class RealtimeSubscriptionRegistry {
     if (--entry.count > 0) return false;
     delete entry.latest;
     delete entry.bucketState;
-    this.entries.delete(toRealtimeTargetKey(entry.target)!);
+    const key = toRealtimeTargetKey(entry.target)!;
+    // An entry removed by a scope or session reset must not take its successor with it.
+    if (this.entries.get(key) !== entry) return false;
+    this.entries.delete(key);
     return true;
   }
 

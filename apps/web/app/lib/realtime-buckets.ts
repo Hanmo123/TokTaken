@@ -24,6 +24,11 @@ export interface RealtimeBucketState {
   at: number;
   buckets: Map<string, RealtimeBucketRow>;
   labels: Map<string, string>;
+  /**
+   * Labels expired by the local clock. The server omits unchanged labels, so a
+   * delta built just before a minute boundary may revive an entity without one.
+   */
+  retiredLabels?: Map<string, string>;
 }
 
 type BucketFrame = RealtimeBucketSnapshotMessage | RealtimeBucketDeltaMessage;
@@ -77,6 +82,7 @@ export function applyRealtimeBucketFrame(
 
   const buckets = new Map(previous.buckets);
   const labels = new Map(previous.labels);
+  const retiredLabels = new Map(previous.retiredLabels);
   for (const row of frame.buckets) {
     const key = rowKey(row);
     if (row[3] === 0 && row[4] === 0 && row[5] === 0) buckets.delete(key);
@@ -84,8 +90,17 @@ export function applyRealtimeBucketFrame(
   }
   for (const label of frame.labels) {
     const key = labelKey(label);
+    retiredLabels.delete(key);
     if (label[2] === null) labels.delete(key);
     else labels.set(key, label[2]);
+  }
+  for (const row of frame.buckets) {
+    if (row[0] === "total" || (row[3] === 0 && row[4] === 0 && row[5] === 0))
+      continue;
+    const key = `${row[0]}\0${row[1]}`;
+    const retired = retiredLabels.get(key);
+    if (retired !== undefined && !labels.has(key)) labels.set(key, retired);
+    retiredLabels.delete(key);
   }
   const state: RealtimeBucketState = {
     ...previous,
@@ -93,6 +108,7 @@ export function applyRealtimeBucketFrame(
     at: frame.at,
     buckets,
     labels,
+    retiredLabels,
   };
   expireRealtimeBucketState(state, frame.at);
   return state;
@@ -113,8 +129,10 @@ export function expireRealtimeBucketState(
       visibleEntities.add(`${row[0]}\0${row[1]}`);
     }
   }
-  for (const key of state.labels.keys()) {
-    if (!visibleEntities.has(key)) state.labels.delete(key);
+  for (const [key, label] of state.labels) {
+    if (visibleEntities.has(key)) continue;
+    state.labels.delete(key);
+    (state.retiredLabels ??= new Map()).set(key, label);
   }
 }
 
@@ -203,7 +221,8 @@ export function buildRealtimeView(
       if (b.lastBucketStart !== a.lastBucketStart) {
         return b.lastBucketStart.localeCompare(a.lastBucketStart);
       }
-      return a.label.localeCompare(b.label);
+      // Renaming a project must not reorder equal rows.
+      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
     });
   };
 

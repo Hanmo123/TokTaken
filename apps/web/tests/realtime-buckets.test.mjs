@@ -157,3 +157,88 @@ test("organization buckets expose member-only groups and version gaps require re
   assert.equal(reconnected.epoch, 5);
   assert.equal(buildRealtimeView(reconnected).totals.totalTokens, 1_000);
 });
+
+test("a delta built before a minute boundary keeps the label the local clock already expired", () => {
+  const idA = "3e134aa70a2f26692776b5c7fb29a622";
+  let state = applyRealtimeBucketFrame(undefined, {
+    type: "minute_snapshot",
+    scope: "personal",
+    epoch: 1,
+    version: 1,
+    at,
+    buckets: [
+      ["total", "", minute - 29, 10, 10_000, 1],
+      ["project", idA, minute - 29, 10, 10_000, 1],
+    ],
+    labels: [["project", idA, "Private Alias"]],
+  });
+  // The browser clock crosses the boundary first and drops the only visible bucket.
+  const view = buildRealtimeView(state, at + MINUTE);
+  assert.equal(view.rankings.projects.length, 0);
+  assert.equal(state.labels.size, 0);
+  // The server still has the label in its baseline, so the late delta omits it.
+  state = applyRealtimeBucketFrame(state, {
+    type: "minute_delta",
+    scope: "personal",
+    epoch: 1,
+    baseVersion: 1,
+    version: 2,
+    at: at + MINUTE + 100,
+    buckets: [
+      ["total", "", minute, 20, 20_000, 1],
+      ["project", idA, minute, 20, 20_000, 1],
+    ],
+    labels: [],
+  });
+  assert.equal(
+    buildRealtimeView(state).rankings.projects[0].label,
+    "Private Alias",
+  );
+  // An explicit removal still wins over the retired copy.
+  state = applyRealtimeBucketFrame(state, {
+    type: "minute_delta",
+    scope: "personal",
+    epoch: 1,
+    baseVersion: 2,
+    version: 3,
+    at: at + MINUTE + 200,
+    buckets: [],
+    labels: [["project", idA, null]],
+  });
+  assert.equal(state.labels.size, 0);
+  assert.equal(state.retiredLabels.size, 0);
+});
+
+test("renaming one of two equal projects does not reorder them", () => {
+  const first = "11111111111111111111111111111111";
+  const second = "22222222222222222222222222222222";
+  let state = applyRealtimeBucketFrame(undefined, {
+    type: "minute_snapshot",
+    scope: "personal",
+    epoch: 1,
+    version: 1,
+    at,
+    buckets: [
+      ["project", first, minute, 50, 50_000, 1],
+      ["project", second, minute, 50, 50_000, 1],
+    ],
+    labels: [
+      ["project", first, "A"],
+      ["project", second, "B"],
+    ],
+  });
+  const order = () =>
+    buildRealtimeView(state).rankings.projects.map((row) => row.key);
+  assert.deepEqual(order(), [first, second]);
+  state = applyRealtimeBucketFrame(state, {
+    type: "minute_delta",
+    scope: "personal",
+    epoch: 1,
+    baseVersion: 1,
+    version: 2,
+    at: at + 1,
+    buckets: [],
+    labels: [["project", first, "Z"]],
+  });
+  assert.deepEqual(order(), [first, second]);
+});

@@ -965,7 +965,8 @@ function buildEntityRankings(
     if (b.lastBucketStart !== a.lastBucketStart) {
       return b.lastBucketStart.localeCompare(a.lastBucketStart)
     }
-    return a.label.localeCompare(b.label)
+    // Renaming a project must not reorder equal rows.
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
   })
 }
 
