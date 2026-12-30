@@ -1,12 +1,17 @@
+import { wire, uuid } from '#tests/helpers/wire'
+import {
+  connectWs,
+  createWebSessionCookie,
+  resolveWsBaseUrl,
+  expectUpgradeStatus,
+  type WsMessageQueue,
+} from '#tests/helpers/telemetry_ws'
 import { mock } from 'node:test'
 import logger from '@adonisjs/core/services/logger'
 import { randomUUID } from 'node:crypto'
-import type { AddressInfo } from 'node:net'
-import { configProvider } from '@adonisjs/core'
 import { CookieClient } from '@adonisjs/core/http'
 import app from '@adonisjs/core/services/app'
 import db from '@adonisjs/lucid/services/db'
-import type { ResolvedSessionConfig } from '@adonisjs/session/types'
 import { test } from '@japa/runner'
 import {
   REALTIME_HTTP_INGEST_PATH,
@@ -32,170 +37,6 @@ import { cleanupTelemetryForTest } from '#tests/helpers/telemetry_test_cleanup'
 
 function unwrapData<T>(body: unknown): T {
   return (body as { data: T }).data
-}
-
-async function resolveWsBaseUrl(): Promise<string> {
-  const server = await app.container.make('server')
-  const nodeServer = server.getNodeServer()
-  if (!nodeServer) {
-    throw new Error('Expected Node HTTP server to be running in functional suite')
-  }
-  const address = nodeServer.address() as AddressInfo
-  const host =
-    address.address === '::' || address.address === '0.0.0.0' ? '127.0.0.1' : address.address
-  return `ws://${host}:${address.port}`
-}
-
-interface TestSessionCookieHandle {
-  cookieHeader: string
-  cleanup: () => Promise<void>
-}
-
-async function createWebSessionCookie(user: User): Promise<TestSessionCookieHandle> {
-  const [encryption, authManager] = await Promise.all([
-    app.container.make('encryption'),
-    app.container.make('auth.manager'),
-  ])
-  const sessionConfig = await configProvider.resolve<ResolvedSessionConfig>(
-    app,
-    app.config.get('session')
-  )
-
-  if (!sessionConfig) {
-    throw new Error('Expected resolved session config')
-  }
-
-  const cookieClient = new CookieClient(encryption.use())
-  const authData = await authManager
-    .createAuthenticatorClient()
-    .use('web')
-    .authenticateAsClient(user)
-
-  const sessionId = randomUUID()
-  const signedSessionId = cookieClient.sign(sessionConfig.cookieName, sessionId)
-  if (!signedSessionId) {
-    throw new Error('Failed to sign session ID cookie')
-  }
-
-  const cookies = [`${sessionConfig.cookieName}=${encodeURIComponent(signedSessionId)}`]
-  const sessionValues = (authData.session ?? {}) as Record<string, any>
-
-  if (sessionConfig.store === 'cookie') {
-    const encryptedValues = cookieClient.encrypt(sessionId, sessionValues)
-    if (!encryptedValues) {
-      throw new Error('Failed to encrypt cookie session store payload')
-    }
-    cookies.push(`${sessionId}=${encodeURIComponent(encryptedValues)}`)
-    return {
-      cookieHeader: cookies.join('; '),
-      cleanup: async () => {},
-    }
-  }
-
-  const storeFactory = sessionConfig.stores[sessionConfig.store]
-  const store = storeFactory(null as never, sessionConfig)
-  await store.write(sessionId, sessionValues)
-
-  return {
-    cookieHeader: cookies.join('; '),
-    cleanup: async () => {
-      await store.destroy(sessionId)
-    },
-  }
-}
-
-class WsMessageQueue<T> {
-  readonly #messages: T[] = []
-  readonly #waiters: Array<{
-    predicate: (msg: T) => boolean
-    resolve: (msg: T) => void
-    reject: (err: Error) => void
-    timer: ReturnType<typeof setTimeout>
-  }> = []
-
-  constructor(readonly ws: WebSocket) {
-    ws.on('message', (raw) => {
-      const parsed = JSON.parse(raw.toString('utf8')) as T
-      const waiterIndex = this.#waiters.findIndex((w) => w.predicate(parsed))
-      if (waiterIndex >= 0) {
-        const waiter = this.#waiters.splice(waiterIndex, 1)[0]!
-        clearTimeout(waiter.timer)
-        waiter.resolve(parsed)
-      } else {
-        this.#messages.push(parsed)
-      }
-    })
-  }
-
-  next(predicate: (msg: T) => boolean = () => true, timeoutMs = 4000): Promise<T> {
-    const bufferedIndex = this.#messages.findIndex(predicate)
-    if (bufferedIndex >= 0) {
-      return Promise.resolve(this.#messages.splice(bufferedIndex, 1)[0]!)
-    }
-
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = this.#waiters.findIndex((w) => w.timer === timer)
-        if (idx >= 0) {
-          this.#waiters.splice(idx, 1)
-        }
-        reject(new Error(`Timed out after ${timeoutMs}ms waiting for WebSocket message`))
-      }, timeoutMs)
-
-      this.#waiters.push({ predicate, resolve, reject, timer })
-    })
-  }
-
-  drain(): T[] {
-    return this.#messages.splice(0, this.#messages.length)
-  }
-
-  async close(): Promise<void> {
-    if (this.ws.readyState === WebSocket.CLOSED) {
-      return
-    }
-    await new Promise<void>((resolve) => {
-      this.ws.once('close', () => resolve())
-      this.ws.close()
-    })
-  }
-}
-
-async function connectWs<T>(
-  url: string,
-  headers: Record<string, string> = {}
-): Promise<WsMessageQueue<T>> {
-  const ws = new WebSocket(url, { headers })
-  const queue = new WsMessageQueue<T>(ws)
-
-  await new Promise<void>((resolve, reject) => {
-    ws.once('open', () => resolve())
-    ws.once('unexpected-response', (_req, res) => {
-      reject(new Error(`Unexpected HTTP status ${res.statusCode}`))
-    })
-    ws.once('error', (err) => reject(err))
-  })
-
-  return queue
-}
-
-async function expectUpgradeStatus(
-  url: string,
-  headers: Record<string, string> = {}
-): Promise<number> {
-  const ws = new WebSocket(url, { headers })
-  return new Promise<number>((resolve, reject) => {
-    ws.once('unexpected-response', (_req, res) => {
-      res.resume()
-      ws.terminate()
-      resolve(res.statusCode ?? 0)
-    })
-    ws.once('open', () => {
-      ws.close()
-      reject(new Error('Expected WebSocket upgrade to fail, but connection opened'))
-    })
-    ws.once('error', (err) => reject(err))
-  })
 }
 
 test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)', (group) => {
@@ -301,6 +142,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     const warn = mock.method(logger, 'warn')
     const large = 35 * 86_400_000
     const request = {
+      requestId: wire('fixture-9477'),
       startedAt: '2026-04-01T00:00:00Z',
       durationMs: large,
       ttftMs: large - 1,
@@ -310,8 +152,9 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       usage: { inputTokens: 1000, outputTokens: 1000 },
     }
     const base = {
-      sessionId: 'timing',
-      turnId: 'single',
+      identityVersion: 2 as const,
+      sessionId: wire('timing'),
+      turnId: wire('single'),
       harness: 'test',
       endedAt: '2026-05-06T00:00:00Z',
       durationMs: large,
@@ -350,7 +193,11 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
             durationMs: 27,
             requests: [{ ...request, durationMs: 1.25, ttftMs: Number.MAX_SAFE_INTEGER }],
           },
-        ]
+        ].map((turn) => ({
+          ...turn,
+          turnId: wire(turn.turnId),
+          requests: turn.requests.map((r) => ({ ...r, requestId: wire('request-' + turn.turnId) })),
+        }))
         for (const retry of [false, true]) {
           if (transport === 'http') {
             const result = await client
@@ -369,8 +216,11 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         const persisted = await db
           .from('telemetry_turns')
           .where('device_id', ownerDeviceId)
-          .whereLike('turn_id', transport + '-%')
-          .orderBy('turn_id')
+          .whereIn(
+            'turn_id',
+            turns.map((t) => t.turnId)
+          )
+          .then((rows) => turns.map((t) => rows.find((r) => r.turn_id === uuid(t.turnId))))
         assert.deepEqual(
           persisted.map((row) => Number(row.duration_ms)),
           [large, 0, 0, 27]
@@ -382,8 +232,11 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         const requests = await db
           .from('telemetry_requests')
           .where('device_id', ownerDeviceId)
-          .whereLike('turn_id', transport + '-%')
-          .orderBy('turn_id')
+          .whereIn(
+            'turn_id',
+            turns.map((t) => t.turnId)
+          )
+          .then((rows) => turns.map((t) => rows.find((r) => r.turn_id === uuid(t.turnId))))
         assert.deepEqual(
           requests.map((row) => Number(row.duration_ms)),
           [large, 0, 75, 0]
@@ -416,9 +269,10 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
   }) => {
     // 1. Rejects missing device key with 401
     const unauth = await client.post(REALTIME_HTTP_INGEST_PATH).json({
+      identityVersion: 2 as const,
       requests: [
         {
-          requestId: 'unauth-req',
+          requestId: wire('unauth-req'),
           model: 'claude-sonnet-4-6',
           inputTokens: 100,
           outputTokens: 50,
@@ -432,9 +286,10 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       .post(REALTIME_HTTP_INGEST_PATH)
       .header('Authorization', `Bearer ${ownerDeviceKey}`)
       .json({
+        identityVersion: 2 as const,
         requests: [
           {
-            requestId: 'bad-ts-req',
+            requestId: wire('bad-ts-req'),
             model: 'claude-sonnet-4-6',
             inputTokens: 100,
             outputTokens: 50,
@@ -450,18 +305,19 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       .post(REALTIME_HTTP_INGEST_PATH)
       .header('Authorization', `Bearer ${ownerDeviceKey}`)
       .json({
+        identityVersion: 2 as const,
         harness: 'claude-code',
-        projectKey: 'toktaken-realtime',
+        projectId: wire('toktaken-realtime'),
         requests: [
           {
-            requestId: `http-stream-1-${suffix}`,
+            requestId: wire(`http-stream-1-${suffix}`),
             model: 'claude-sonnet-4-6',
             inputTokens: 100_000,
             outputTokens: 10_000,
             occurredAt: nowMs - 3_000,
           },
           {
-            requestId: `http-stream-2-${suffix}`,
+            requestId: wire(`http-stream-2-${suffix}`),
             model: 'claude-opus-4-6',
             inputTokens: 20_000,
             outputTokens: 4_000,
@@ -476,11 +332,12 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       .post(REALTIME_HTTP_INGEST_PATH)
       .header('X-TokTaken-Device-Key', ownerDeviceKey)
       .json({
+        identityVersion: 2 as const,
         harness: 'claude-code',
-        projectKey: 'toktaken-realtime',
+        projectId: wire('toktaken-realtime'),
         requests: [
           {
-            requestId: `http-stream-1-${suffix}`,
+            requestId: wire(`http-stream-1-${suffix}`),
             model: 'claude-sonnet-4-6',
             inputTokens: 100_000,
             outputTokens: 20_000,
@@ -499,7 +356,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     assert.equal(personal.totals.requestCount, 2)
     assert.equal(personal.totals.turnCount, 0)
     assert.closeTo(personal.totals.estimatedCostUsd, 0.8, 1e-4)
-    assert.equal(personal.rankings.projects?.[0]?.key, 'toktaken-realtime')
+    assert.equal(personal.rankings.projects?.[0]?.key, wire('toktaken-realtime'))
     assert.equal(personal.rankings.devices?.[0]?.label, 'Owner Realtime Mac')
 
     // 4. Persist a finalized turn and simulate server restart (`realtimeStore.clear()`):
@@ -509,16 +366,17 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${ownerDeviceKey}`)
       .json({
-        sessionId: `cold-sess-${suffix}`,
-        turnId: `cold-turn-${suffix}`,
+        identityVersion: 2 as const,
+        sessionId: wire(`cold-sess-${suffix}`),
+        turnId: wire(`cold-turn-${suffix}`),
         harness: 'claude-code',
-        projectKey: 'hydrated-project',
+        projectId: wire('hydrated-project'),
         startedAt: turnIso,
         endedAt: turnIso,
         durationMs: 2000,
         requests: [
           {
-            requestId: `cold-req-${suffix}`,
+            requestId: wire(`cold-req-${suffix}`),
             model: 'claude-sonnet-4-6',
             type: 'main',
             startedAt: turnIso,
@@ -538,7 +396,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     assert.equal(hydrated.totals.totalTokens, 60_000)
     assert.equal(hydrated.totals.requestCount, 1)
     assert.closeTo(hydrated.totals.estimatedCostUsd, 0.3, 1e-4)
-    assert.equal(hydrated.rankings.projects?.[0]?.key, 'hydrated-project')
+    assert.equal(hydrated.rankings.projects?.[0]?.key, wire('hydrated-project'))
   })
 
   test('WS /api/v1/ws/ingest enforces 401 auth, handles realtime + turns + ping, and closes with 4001 on device revocation', async ({
@@ -583,11 +441,12 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
           type: 'realtime',
           seq: 10,
           payload: {
+            identityVersion: 2 as const,
             harness: 'antigravity-cli',
-            projectKey: 'ws-ingest-proj',
+            projectId: wire('ws-ingest-proj'),
             requests: [
               {
-                requestId: `ws-rt-1-${suffix}`,
+                requestId: wire(`ws-rt-1-${suffix}`),
                 model: 'claude-sonnet-4-6',
                 inputTokens: 40_000,
                 outputTokens: 10_000,
@@ -608,7 +467,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         JSON.stringify({
           type: 'realtime',
           seq: 11,
-          payload: { requests: [] },
+          payload: { identityVersion: 2 as const, requests: [] },
         })
       )
       const rtErr = await ingestQueue.next((m) => m.type === 'error')
@@ -628,16 +487,17 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
           seq: 20,
           turns: [
             {
-              sessionId: wsSessionId,
-              turnId: wsTurnId,
+              identityVersion: 2 as const,
+              sessionId: wire(wsSessionId),
+              turnId: wire(wsTurnId),
               harness: 'antigravity-cli',
-              projectKey: 'ws-ingest-proj',
+              projectId: wire('ws-ingest-proj'),
               startedAt: nowIso,
               endedAt: nowIso,
               durationMs: 2500,
               requests: [
                 {
-                  requestId: `ws-rt-1-${suffix}`,
+                  requestId: wire(`ws-rt-1-${suffix}`),
                   model: 'claude-sonnet-4-6',
                   type: 'main',
                   startedAt: nowIso,
@@ -664,8 +524,8 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       const persistedTurn = await db
         .from('telemetry_turns')
         .where('device_id', tempDev.device.id)
-        .where('session_id', wsSessionId)
-        .where('turn_id', wsTurnId)
+        .where('session_id', uuid(wsSessionId))
+        .where('turn_id', uuid(wsTurnId))
         .first()
       assert.isNotNull(persistedTurn)
       assert.equal(Number(persistedTurn.total_tokens), 60_000)
@@ -677,14 +537,15 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
           seq: 21,
           turns: [
             {
-              sessionId: wsSessionId,
-              turnId: `ws-turn-bad-${suffix}`,
+              identityVersion: 2 as const,
+              sessionId: wire(wsSessionId),
+              turnId: wire(`ws-turn-bad-${suffix}`),
               harness: 'antigravity-cli',
               endedAt: nowIso,
               durationMs: 500,
               requests: [
                 {
-                  requestId: 'bad-req',
+                  requestId: wire('bad-req'),
                   model: 'claude-sonnet-4-6',
                   type: 'main',
                   durationMs: 500,
@@ -753,7 +614,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     assert.equal(await expectUpgradeStatus(url, headers(token.value!.release())), 401)
   })
 
-  test('WS /api/v1/ws/realtime authenticates session cookie, pushes coalesced personal snapshots, and supports dynamic org subscribe/unsubscribe', async ({
+  test('WS /api/v1/ws/realtime authenticates session cookie, pushes coalesced personal deltas, and supports dynamic org subscribe/unsubscribe', async ({
     assert,
   }) => {
     const wsBase = await resolveWsBaseUrl()
@@ -813,17 +674,18 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         assert.equal(outsiderErr.organizationId, orgId)
       }
 
-      // 4. Owner sends 3 rapid streaming pulses over ingest WS -> dashboard WS receives coalesced personal snapshot push!
+      // 4. Owner sends 3 rapid streaming pulses over ingest WS -> dashboard WS receives one coalesced personal delta.
       for (const outTokens of [2_000, 6_000, 10_000]) {
         ownerIngest.ws.send(
           JSON.stringify({
             type: 'realtime',
             payload: {
+              identityVersion: 2 as const,
               harness: 'claude-code',
-              projectKey: 'live-stream-ui',
+              projectId: wire('live-stream-ui'),
               requests: [
                 {
-                  requestId: `live-push-1-${suffix}`,
+                  requestId: wire(`live-push-1-${suffix}`),
                   model: 'claude-sonnet-4-6',
                   inputTokens: 50_000,
                   outputTokens: outTokens,
@@ -835,15 +697,14 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       }
 
       const pushedPersonal = await ownerDashboard.next(
-        (m) =>
-          m.type === 'snapshot' && m.scope === 'personal' && m.data.totals.totalTokens === 60_000
+        (m) => m.type === 'delta' && m.scope === 'personal' && m.data.totals?.totalTokens === 60_000
       )
-      assert.equal(pushedPersonal.type, 'snapshot')
-      if (pushedPersonal.type === 'snapshot') {
-        assert.equal(pushedPersonal.data.totals.requestCount, 1)
-        assert.closeTo(pushedPersonal.data.totals.estimatedCostUsd, 0.3, 1e-4)
-        assert.equal(pushedPersonal.data.rankings.projects?.[0]?.key, 'live-stream-ui')
-      }
+      if (initialPersonal.type !== 'snapshot' || pushedPersonal.type !== 'delta')
+        throw new Error('Missing personal baseline or delta')
+      const merged = applyRealtimeDelta(initialPersonal.data, pushedPersonal.data)
+      assert.equal(merged.totals.requestCount, 1)
+      assert.closeTo(merged.totals.estimatedCostUsd, 0.3, 1e-4)
+      assert.equal(merged.rankings.projects?.[0]?.key, wire('live-stream-ui'))
 
       // 5. Dynamic organization subscribe over the SAME dashboard connection
       ownerDashboard.ws.send(
@@ -868,11 +729,12 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
           type: 'realtime',
           seq: 1,
           payload: {
+            identityVersion: 2 as const,
             harness: 'opencode',
-            projectKey: 'team-backend',
+            projectId: wire('team-backend'),
             requests: [
               {
-                requestId: `member-live-1-${suffix}`,
+                requestId: wire(`member-live-1-${suffix}`),
                 model: 'gpt-5.2',
                 inputTokens: 100_000,
                 outputTokens: 20_000,
@@ -928,7 +790,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     assert,
     client,
   }) => {
-    const secrets = ['secret-owner-' + suffix, 'secret-member-' + suffix]
+    const secrets = ['secret-owner-' + suffix, 'secret-member-' + suffix].map(wire)
     const admin = await OrganizationMember.create({
       organizationId: orgId,
       userId: outsider.id,
@@ -943,9 +805,15 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         .post(REALTIME_HTTP_INGEST_PATH)
         .header('X-TokTaken-Device-Key', [ownerDeviceKey, memberDeviceKey][index]!)
         .json({
-          projectKey: secrets[index],
+          identityVersion: 2 as const,
+          projectId: wire(secrets[index]!),
           requests: [
-            { requestId: 'private-' + index, model: 'gpt-5.2', inputTokens: 100, outputTokens },
+            {
+              requestId: wire('private-' + index),
+              model: 'gpt-5.2',
+              inputTokens: 100,
+              outputTokens,
+            },
           ],
         })
       res.assertStatus(204)
@@ -954,7 +822,17 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       assert.deepEqual(Object.keys(data.rankings), ['members'])
       assert.lengthOf(data.rankings.members!, 2)
       assert.equal(data.totals.totalTokens, total)
-      for (const value of [...secrets, '"projects"', '"devices"', ownerDeviceId, memberDeviceId]) {
+      for (const value of [
+        ...secrets,
+        'secret-hint',
+        'secret-alias',
+        'projectNames',
+        'projectId',
+        '"projects"',
+        '"devices"',
+        ownerDeviceId,
+        memberDeviceId,
+      ]) {
         assert.notInclude(raw, value)
       }
     }
@@ -980,6 +858,21 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       verifyOrg(JSON.stringify(msg), msg.data, total)
     }
     try {
+      for (const [index, projectId] of secrets.entries()) {
+        const registered = await client
+          .post('/api/v1/telemetry/project-labels')
+          .header('X-TokTaken-Device-Key', [ownerDeviceKey, memberDeviceKey][index]!)
+          .json({
+            identityVersion: 2,
+            labels: [{ projectId, maskedLabel: 'secret-hint', labelRevision: 1 }],
+          })
+        registered.assertStatus(200)
+        const edited = await client
+          .patch('/api/v1/me/projects/' + projectId)
+          .loginAs(users[index]!)
+          .json({ alias: 'secret-alias', aliasVersion: 0 })
+        edited.assertStatus(200)
+      }
       await pulse(0, 1)
       await pulse(1, 2)
       for (const [index, user] of users.entries()) {
@@ -1053,7 +946,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     const bytes = (msg: unknown) => Buffer.byteLength(JSON.stringify(msg))
     const sizes = targets.map(() => ({ initial: [0, 0], single: [0, 0], continuous: [0, 0] }))
     const input = (requestId: string, outputTokens: number, occurredAt = now) => ({
-      requestId,
+      requestId: wire(requestId),
       model: 'claude-sonnet-4-6',
       inputTokens: 7,
       outputTokens,
@@ -1063,7 +956,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       const res = await client
         .post(REALTIME_HTTP_INGEST_PATH)
         .header('X-TokTaken-Device-Key', device.deviceKey)
-        .json({ projectKey, requests })
+        .json({ identityVersion: 2 as const, projectId: wire(projectKey), requests })
       res.assertStatus(204)
     }
     const compare = async (index: number, step: number) => {
@@ -1071,13 +964,16 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       const scope = target.scope
       const matches = (msg: TelemetryRealtimeWsServerMessage) =>
         msg.type !== 'pong' && msg.scope === scope
-      const full = await legacy.next(matches)
       const frame = await live.next(matches)
       const expected =
         target.scope === 'personal'
           ? await analytics.getPersonalRealtime(owner.id)
           : await analytics.getOrganizationRealtime(owner.id, orgId)
-      if (full.type !== 'snapshot') throw new Error('Legacy client expected snapshot')
+      const full =
+        target.scope === 'organization'
+          ? await legacy.next(matches)
+          : { type: 'snapshot' as const, scope, data: expected, version: undefined }
+      if (full.type !== 'snapshot') throw new Error('Expected snapshot')
       assert.deepEqual(full.data, expected)
       assert.isUndefined(full.version)
       if (scope === 'organization') {
@@ -1123,7 +1019,8 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
     try {
       await post([input('seed', 3, now - 60_000)])
       for (const [index, target] of targets.entries()) {
-        legacy.ws.send(JSON.stringify({ type: 'subscribe', ...target }))
+        if (target.scope === 'organization')
+          legacy.ws.send(JSON.stringify({ type: 'subscribe', ...target }))
         live.ws.send(
           JSON.stringify({ type: 'subscribe', ...target, mode: 'delta', epoch: index + 1 })
         )
@@ -1138,7 +1035,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       for (const [index, size] of sizes.entries()) {
         assert.isBelow(size.continuous[1]!, size.continuous[0]! / 3)
         console.log(
-          'Dashboard bytes (uncompressed JSON, legacy/new) ' +
+          'Dashboard bytes (uncompressed JSON, snapshot/delta) ' +
             targets[index]!.scope +
             ' ' +
             JSON.stringify(size)
@@ -1156,16 +1053,17 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         .post('/api/v1/ingest/turns')
         .header('X-TokTaken-Device-Key', device.deviceKey)
         .json({
-          sessionId: 'correct',
-          turnId: 'correct',
+          identityVersion: 2 as const,
+          sessionId: wire('correct'),
+          turnId: wire('correct'),
           harness: 'claude-code',
-          projectKey: 'secret-final',
+          projectId: wire('secret-final'),
           startedAt: endedAt,
           endedAt,
           durationMs: 1,
           requests: [
             {
-              requestId: 'stream-3',
+              requestId: wire('stream-3'),
               type: 'main',
               model: 'claude-sonnet-4-6',
               startedAt: endedAt,
@@ -1220,8 +1118,9 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       for (const key of [
         'projects',
         'devices',
-        'secret-owner',
-        'secret-member',
+        wire('secret-owner'),
+        wire('secret-member'),
+        'projectNames',
         device.device.id,
         memberDeviceId,
         'Private Mac',
@@ -1235,10 +1134,11 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         .post(REALTIME_HTTP_INGEST_PATH)
         .header('X-TokTaken-Device-Key', isOwner ? device.deviceKey : memberDeviceKey)
         .json({
-          projectKey: isOwner ? 'secret-owner' : 'secret-member',
+          identityVersion: 2 as const,
+          projectId: wire(isOwner ? 'secret-owner' : 'secret-member'),
           requests: [
             {
-              requestId: 'revision',
+              requestId: wire('revision'),
               inputTokens: 1,
               outputTokens,
               model: 'claude-sonnet-4-6',
@@ -1373,10 +1273,11 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
         .post(REALTIME_HTTP_INGEST_PATH)
         .header('X-TokTaken-Device-Key', memberDeviceKey)
         .json({
-          projectKey: 'secret-member',
+          identityVersion: 2 as const,
+          projectId: wire('secret-member'),
           requests: [
             {
-              requestId: 'active-member',
+              requestId: wire('active-member'),
               model: 'gpt-5.2',
               inputTokens: 111,
               outputTokens: 22,
@@ -1406,7 +1307,7 @@ test.group('Realtime HTTP Fallback & Dual-Channel WebSocket Gateway (functional)
       assert.equal(other.data.totals.totalTokens, 0)
       assert.equal(org.data.totals.totalTokens, 133)
       assert.equal(personal.data.totals.totalTokens, 0)
-      assert.notInclude(JSON.stringify(initial), 'secret-member')
+      assert.notInclude(JSON.stringify(initial), wire('secret-member'))
       member.displayName = 'Renamed user'
       await member.save()
       await pulse()

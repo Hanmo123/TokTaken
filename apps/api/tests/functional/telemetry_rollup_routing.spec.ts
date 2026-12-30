@@ -1,3 +1,4 @@
+import { wire } from '#tests/helpers/wire'
 import { randomUUID } from 'node:crypto'
 import app from '@adonisjs/core/services/app'
 import db from '@adonisjs/lucid/services/db'
@@ -150,8 +151,9 @@ test.group(
       const turns = (
         ['native', 'derived', undefined, 'estimated', 'unknown', 'unknown'] as const
       ).map((durationSource, i) => ({
-        sessionId: 'duration',
-        turnId: String(i),
+        identityVersion: 2 as const,
+        sessionId: wire('duration'),
+        turnId: wire(String(i)),
         harness: 'test',
         startedAt: '2026-04-03T08:00:00Z',
         endedAt: '2026-04-03T08:40:00Z',
@@ -159,6 +161,7 @@ test.group(
         durationMs: i === 5 ? 0 : 2_400_000,
         requests: [
           {
+            requestId: wire('fixture-5117' + i),
             model: 'gpt-5',
             type: 'main' as const,
             durationMs: i === 5 ? 0 : 1000,
@@ -203,8 +206,8 @@ test.group(
       await rollupStore.backfillRollups({ ownerUserId: userA.id, ...timeRange })
       await verify(rollupStore)
       const rows = await rollupStore.queryRecentTurns({ filters, timeRange })
-      assert.equal(rows.find((row) => row.turnId === '1')?.durationSource, 'derived')
-      assert.isNull(rows.find((row) => row.turnId === '2')?.durationSource)
+      assert.equal(rows.find((row) => row.turnId === wire('1'))?.durationSource, 'derived')
+      assert.isNull(rows.find((row) => row.turnId === wire('2'))?.durationSource)
     })
 
     test('keeps a turn-only completion bucket when request and turn end on different days', async ({
@@ -216,8 +219,9 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${deviceA1Key}`)
         .json({
-          sessionId: 'cross-day',
-          turnId: 'long',
+          identityVersion: 2 as const,
+          sessionId: wire('cross-day'),
+          turnId: wire('long'),
           harness: 'test',
           startedAt: start,
           endedAt: '2026-03-02T05:00:00Z',
@@ -225,6 +229,7 @@ test.group(
           durationMs: 2400000,
           requests: [
             {
+              requestId: wire('fixture-8029'),
               model: 'gpt-5',
               type: 'main',
               startedAt: start,
@@ -386,17 +391,18 @@ test.group(
         .json({
           turns: [
             {
-              sessionId: `sess-r1-a1-${suffix}`,
-              turnId: 'turn-d10-multimodel',
+              identityVersion: 2 as const,
+              sessionId: wire(`sess-r1-a1-${suffix}`),
+              turnId: wire('turn-d10-multimodel'),
               harness: 'claude-code',
-              projectKey: 'toktaken-core',
+              projectId: wire('toktaken-core'),
               status: 'completed',
               startedAt: new Date(Date.parse(d10BeforeUtc8Midnight) - 12_000).toISOString(),
               endedAt: d10BeforeUtc8Midnight,
               durationMs: 12_000,
               requests: [
                 {
-                  requestId: 'req-d10-sonnet',
+                  requestId: wire('req-d10-sonnet'),
                   sequence: 0,
                   provider: 'anthropic',
                   model: 'claude-sonnet-4-6',
@@ -418,7 +424,7 @@ test.group(
                   },
                 },
                 {
-                  requestId: 'req-d10-haiku',
+                  requestId: wire('req-d10-haiku'),
                   sequence: 1,
                   provider: 'anthropic',
                   model: 'claude-haiku-4-5',
@@ -439,17 +445,18 @@ test.group(
               ],
             },
             {
-              sessionId: `sess-r1-a1-${suffix}`,
-              turnId: 'turn-d3-zero-dur',
+              identityVersion: 2 as const,
+              sessionId: wire(`sess-r1-a1-${suffix}`),
+              turnId: wire('turn-d3-zero-dur'),
               harness: 'antigravity',
-              projectKey: 'toktaken-core',
+              projectId: wire('toktaken-core'),
               status: 'completed',
               startedAt: d3ZeroDurationAt,
               endedAt: d3ZeroDurationAt,
               durationMs: 0,
               requests: [
                 {
-                  requestId: 'req-d3-zero',
+                  requestId: wire('req-d3-zero'),
                   sequence: 0,
                   provider: 'anthropic',
                   model: 'claude-sonnet-4-6',
@@ -467,17 +474,18 @@ test.group(
               ],
             },
             {
-              sessionId: `sess-r1-a1-${suffix}`,
-              turnId: 'turn-d1-dedup',
+              identityVersion: 2 as const,
+              sessionId: wire(`sess-r1-a1-${suffix}`),
+              turnId: wire('turn-d1-dedup'),
               harness: 'claude-code',
-              projectKey: 'agent-runtime',
+              projectId: wire('agent-runtime'),
               status: 'completed',
               startedAt: new Date(Date.parse(d1IntraTurnDedupAt) - 18_000).toISOString(),
               endedAt: d1IntraTurnDedupAt,
               durationMs: 18_000,
               requests: [
                 {
-                  requestId: 'req-d1-s1',
+                  requestId: wire('req-d1-s1'),
                   sequence: 0,
                   provider: 'anthropic',
                   model: 'claude-sonnet-4-6',
@@ -495,7 +503,7 @@ test.group(
                   },
                 },
                 {
-                  requestId: 'req-d1-s2',
+                  requestId: wire('req-d1-s2'),
                   sequence: 1,
                   provider: 'anthropic',
                   model: 'claude-sonnet-4-6',
@@ -524,17 +532,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${deviceA2Key}`)
         .json({
-          sessionId: `sess-r1-a2-${suffix}`,
-          turnId: 'turn-d10-outlier-60m',
+          identityVersion: 2 as const,
+          sessionId: wire(`sess-r1-a2-${suffix}`),
+          turnId: wire('turn-d10-outlier-60m'),
           harness: 'codex',
-          projectKey: 'agent-runtime',
+          projectId: wire('agent-runtime'),
           status: 'completed',
           startedAt: new Date(Date.parse(d10AfterUtc8Midnight) - 10_000).toISOString(),
           endedAt: d10AfterUtc8Midnight,
           durationMs: 3_600_000,
           requests: [
             {
-              requestId: 'req-d10-gpt5',
+              requestId: wire('req-d10-gpt5'),
               sequence: 0,
               provider: 'openai',
               model: 'gpt-5',
@@ -561,17 +570,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${deviceB1Key}`)
         .json({
-          sessionId: `sess-r1-b1-${suffix}`,
-          turnId: 'turn-d3-userb-err',
+          identityVersion: 2 as const,
+          sessionId: wire(`sess-r1-b1-${suffix}`),
+          turnId: wire('turn-d3-userb-err'),
           harness: 'claude-code',
-          projectKey: 'billing-engine',
+          projectId: wire('billing-engine'),
           status: 'error',
           startedAt: new Date(Date.parse(d3UserBErrorAt) - 9_000).toISOString(),
           endedAt: d3UserBErrorAt,
           durationMs: 9_000,
           requests: [
             {
-              requestId: 'req-b1-ok',
+              requestId: wire('req-b1-ok'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -589,7 +599,7 @@ test.group(
               },
             },
             {
-              requestId: 'req-b1-err',
+              requestId: wire('req-b1-err'),
               sequence: 1,
               provider: 'anthropic',
               model: 'claude-haiku-4-5',
@@ -625,17 +635,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${deviceA2Key}`)
         .json({
-          sessionId: `sess-r1-hot-${suffix}`,
-          turnId: 'turn-hot-unflushed',
+          identityVersion: 2 as const,
+          sessionId: wire(`sess-r1-hot-${suffix}`),
+          turnId: wire('turn-hot-unflushed'),
           harness: 'codex',
-          projectKey: 'toktaken-core',
+          projectId: wire('toktaken-core'),
           status: 'completed',
           startedAt: freshHotStartIso,
           endedAt: freshHotEndIso,
           durationMs: 5_000,
           requests: [
             {
-              requestId: 'req-hot-gpt5',
+              requestId: wire('req-hot-gpt5'),
               sequence: 0,
               provider: 'openai',
               model: 'gpt-5',
@@ -852,7 +863,7 @@ test.group(
         },
         {
           timeRange: subHourRange,
-          dimension: 'projectKey',
+          dimension: 'projectId',
           filters: orgFilters,
           includeTurnDuration: true,
           maxTurnDurationMs: 1_800_000,
@@ -975,16 +986,17 @@ test.group(
         .json({
           turns: [
             {
-              sessionId: `sess-bf-init-${suffix}`,
-              turnId: 'turn-bf-init-5d',
+              identityVersion: 2 as const,
+              sessionId: wire(`sess-bf-init-${suffix}`),
+              turnId: wire('turn-bf-init-5d'),
               harness: 'claude-code',
-              projectKey: 'toktaken',
+              projectId: wire('toktaken'),
               startedAt: fiveDaysAgoInitialAt,
               endedAt: fiveDaysAgoInitialAt,
               durationMs: 6_000,
               requests: [
                 {
-                  requestId: 'req-bf-init-5d',
+                  requestId: wire('req-bf-init-5d'),
                   provider: 'anthropic',
                   model: 'claude-sonnet-4-6',
                   type: 'main',
@@ -996,16 +1008,17 @@ test.group(
               ],
             },
             {
-              sessionId: `sess-bf-init-${suffix}`,
-              turnId: 'turn-bf-init-today',
+              identityVersion: 2 as const,
+              sessionId: wire(`sess-bf-init-${suffix}`),
+              turnId: wire('turn-bf-init-today'),
               harness: 'claude-code',
-              projectKey: 'toktaken',
+              projectId: wire('toktaken'),
               startedAt: todayAt,
               endedAt: todayAt,
               durationMs: 4_000,
               requests: [
                 {
-                  requestId: 'req-bf-init-today',
+                  requestId: wire('req-bf-init-today'),
                   provider: 'anthropic',
                   model: 'claude-sonnet-4-6',
                   type: 'main',
@@ -1042,16 +1055,17 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${deviceA2Key}`)
         .json({
-          sessionId: `sess-bf-late-${suffix}`,
-          turnId: 'turn-bf-late-5d',
+          identityVersion: 2 as const,
+          sessionId: wire(`sess-bf-late-${suffix}`),
+          turnId: wire('turn-bf-late-5d'),
           harness: 'antigravity',
-          projectKey: 'backfill-repo',
+          projectId: wire('backfill-repo'),
           startedAt: new Date(Date.parse(fiveDaysAgoBackfillAt) - 10_000).toISOString(),
           endedAt: fiveDaysAgoBackfillAt,
           durationMs: 10_000,
           requests: [
             {
-              requestId: 'req-bf-late-opus',
+              requestId: wire('req-bf-late-opus'),
               provider: 'anthropic',
               model: 'claude-opus-4-6',
               type: 'main',
@@ -1217,16 +1231,17 @@ test.group(
         .json({
           turns: [
             {
-              sessionId: `sess-del-a1-${suffix}`,
-              turnId: 'turn-del-a1-4d',
+              identityVersion: 2 as const,
+              sessionId: wire(`sess-del-a1-${suffix}`),
+              turnId: wire('turn-del-a1-4d'),
               harness: 'claude-code',
-              projectKey: 'proj-a1',
+              projectId: wire('proj-a1'),
               startedAt: sharedHour4dAgo,
               endedAt: sharedHour4dAgo,
               durationMs: 8_000,
               requests: [
                 {
-                  requestId: 'req-del-a1-1',
+                  requestId: wire('req-del-a1-1'),
                   provider: 'anthropic',
                   model: 'claude-sonnet-4-6',
                   type: 'main',
@@ -1239,16 +1254,17 @@ test.group(
               ],
             },
             {
-              sessionId: `sess-del-a1-${suffix}`,
-              turnId: 'turn-del-a1-1d',
+              identityVersion: 2 as const,
+              sessionId: wire(`sess-del-a1-${suffix}`),
+              turnId: wire('turn-del-a1-1d'),
               harness: 'claude-code',
-              projectKey: 'proj-a1',
+              projectId: wire('proj-a1'),
               startedAt: yesterdayAt,
               endedAt: yesterdayAt,
               durationMs: 6_000,
               requests: [
                 {
-                  requestId: 'req-del-a1-2',
+                  requestId: wire('req-del-a1-2'),
                   provider: 'anthropic',
                   model: 'claude-sonnet-4-6',
                   type: 'main',
@@ -1269,16 +1285,17 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${deviceA2Key}`)
         .json({
-          sessionId: `sess-del-a2-${suffix}`,
-          turnId: 'turn-del-a2-4d',
+          identityVersion: 2 as const,
+          sessionId: wire(`sess-del-a2-${suffix}`),
+          turnId: wire('turn-del-a2-4d'),
           harness: 'codex',
-          projectKey: 'proj-a2',
+          projectId: wire('proj-a2'),
           startedAt: sharedHour4dAgo,
           endedAt: sharedHour4dAgo,
           durationMs: 10_000,
           requests: [
             {
-              requestId: 'req-del-a2-1',
+              requestId: wire('req-del-a2-1'),
               provider: 'openai',
               model: 'gpt-5',
               type: 'main',

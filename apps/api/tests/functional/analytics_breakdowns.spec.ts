@@ -1,3 +1,4 @@
+import { wire } from '#tests/helpers/wire'
 import { randomUUID } from 'node:crypto'
 import app from '@adonisjs/core/services/app'
 import db from '@adonisjs/lucid/services/db'
@@ -72,13 +73,15 @@ test.group('PostgreSQL complete analytics breakdowns', (group) => {
   ): TelemetryTurnIngestRecord {
     return ingest.buildTurnIngestRecord(
       {
-        turnId: String(++sequence),
-        sessionId: 'synthetic',
+        identityVersion: 2,
+        turnId: wire(String(++sequence)),
+        sessionId: wire('synthetic'),
         harness,
         endedAt,
         durationMs: 500,
         requests: [
           {
+            requestId: wire('req' + sequence),
             model,
             type: 'main',
             durationMs: 400,

@@ -1,3 +1,4 @@
+import type ProjectService from '#services/project_service'
 import { test } from '@japa/runner'
 import type { TelemetryBreakdownItem, TelemetryBreakdownQuery } from '@toktaken/shared'
 import type DeviceRepository from '#repositories/device_repository'
@@ -99,7 +100,8 @@ function cohort(size: number) {
       {} as DeviceRepository,
       organizations,
       pricing,
-      {} as RealtimeTelemetryStoreContract
+      {} as RealtimeTelemetryStoreContract,
+      {} as ProjectService
     ),
     organization: new OrganizationLeaderboardService(organizations, store, pricing),
     leaderboard: new PublicLeaderboardService(
