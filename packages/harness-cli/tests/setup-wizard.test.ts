@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
-import { readStoredConfig, RelayServer, resolveReporterPaths, updateStoredConfig } from '@toktaken/harness-core'
+import { pluginPaths, createCodexAdapter } from '@toktaken/harness-codex'
+import {
+  HarnessRegistry,
+  RelayServer,
+  readStoredConfig,
+  resolveReporterPaths,
+  updateStoredConfig,
+} from '@toktaken/harness-core'
 import type { TelemetryTurnIngestInput } from '@toktaken/shared'
 import {
   buildSurfacePaletteFromBgRgb,
@@ -416,6 +423,225 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
       await relay.stop()
       await rm(tmpDir, { recursive: true, force: true })
     }
+  })
+
+  it('discloses and approves only the selected local Codex plugin without a second confirmation', async (t) => {
+    const homeDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-review-'))
+    t.after(() => rm(homeDir, { recursive: true, force: true }))
+    const codexHome = path.join(homeDir, '.codex')
+    await mkdir(codexHome)
+    const env = { CODEX_HOME: codexHome, TOKTAKEN_DEVICE_KEY: 'tt_dev_test_only' }
+    const adapter = createCodexAdapter({ codexHome })
+    if (!(await adapter.getStatus()).version) return t.skip('Codex CLI not available')
+    const registry = new HarnessRegistry().register(adapter)
+    const paths = resolveReporterPaths({ homeDir, env })
+    const configPath = path.join(codexHome, 'config.toml')
+    const config = '[hooks.state."unrelated"]\nenabled = false\n'
+    await writeFile(configPath, config)
+    const hooksPath = path.join(codexHome, 'hooks.json')
+    await writeFile(
+      hooksPath,
+      JSON.stringify({
+        hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }] },
+      })
+    )
+
+    async function setup(selected = true) {
+      const { adapter: prompts } = createScriptedPrompts({
+        multiSelects: [selected ? ['codex'] : []],
+        selects: ['none'],
+      })
+      let output = ''
+      const choose = prompts.multiSelect
+      prompts.multiSelect = async options => {
+        for (const event of ['Stop', 'SubagentStop', 'SessionEnd', 'PostToolUse']) {
+          assert.ok(output.replace(/[│\s]/g, '').includes(event))
+        }
+        assert.match(output.replace(/[│\s]/g, ''), /勾选Codex即同意安装/)
+        if (!selected) assert.equal(options.options[0]?.checked, false)
+        return choose(options)
+      }
+      prompts.confirm = async question => {
+        assert.match(question.message, /更换/)
+        return false
+      }
+      const code = await runCli({
+        argv: ['setup'],
+        registry,
+        paths,
+        env,
+        prompts,
+        cliEntryPath: path.join(homeDir, 'test-bin.js'),
+        fetchImpl: async () => assert.fail('Unexpected request'),
+        stdout: (chunk) => {
+          output += chunk
+        },
+      })
+      assert.equal(code, 0, output)
+      return output
+    }
+
+    await setup(false)
+    assert.equal(await readFile(configPath, 'utf8'), config)
+    const previous = createCodexAdapter({ codexHome, binaryName: null })
+    await previous.install({ nodePath: process.execPath, cliEntryPath: path.join(homeDir, 'old.js') })
+    await setup(false)
+    assert.ok((await previous.getStatus()).installed)
+    assert.match(await setup(), /已批准/)
+    assert.deepEqual(JSON.parse(await readFile(hooksPath, 'utf8')), {
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }] },
+    })
+    await assert.rejects(readFile(previous.getRunnerPath()), { code: 'ENOENT' })
+    const written = await readFile(configPath, 'utf8')
+    assert.equal(written.match(/trusted_hash/g)?.length, 4)
+    assert.match(written, /toktaken@toktaken-reporter:hooks\/hooks\.json:stop:0:0/)
+    assert.doesNotMatch(written, /\.codex\/hooks\.json:stop/)
+    assert.match(written, /enabled = false/)
+    assert.doesNotMatch(await setup(), /\/hooks\b/)
+    async function doctor() {
+      let report = ''
+      assert.equal(
+        await runCli({
+          argv: ['doctor'],
+          registry,
+          paths,
+          env,
+          fetchImpl: async () => Response.json({ data: { service: 'api' } }),
+          stdout: (chunk) => {
+            report += chunk
+          },
+        }),
+        0
+      )
+      return report
+    }
+    assert.match(await doctor(), /\[OK\] codex/)
+    assert.equal(await readFile(configPath, 'utf8'), written)
+
+    // Leave two approvals intact, disable one command and revoke another.
+    const partial = written
+      .replace(/trusted_hash = .+/, 'enabled = false')
+      .replace(/trusted_hash = .+/, '')
+    await writeFile(configPath, partial)
+    for (const argv of [
+      ['install', 'codex'],
+      ['update', 'codex'],
+    ]) {
+      assert.equal(
+        await runCli({
+          argv,
+          registry,
+          paths,
+          env,
+          cliEntryPath: path.join(homeDir, 'test-bin.js'),
+          stdout: () => {},
+        }),
+        0
+      )
+      assert.equal(await readFile(configPath, 'utf8'), partial)
+    }
+    assert.match(await setup(), /已禁用/)
+    const after = await readFile(configPath, 'utf8')
+    assert.equal(after.match(/trusted_hash/g)?.length, 3)
+    assert.equal(after.match(/enabled = false/g)?.length, 2)
+    assert.match(await setup(), /\/hooks/)
+    assert.match(await doctor(), /\[REVIEW\] codex/)
+    assert.equal(await readFile(configPath, 'utf8'), after)
+    const plugin = await pluginPaths(adapter)
+    await writeFile((await plugin.current()).runner, 'changed')
+    const { reviewCodexHooks } = await import('../src/codex-approval.js')
+    let warning = ''
+    await reviewCodexHooks(adapter, path.join(homeDir, 'test-bin.js'), chunk => { warning += chunk }, createCliUi({ useColor: false }))
+    assert.match(warning, /无法核实/)
+    assert.equal(await readFile(configPath, 'utf8'), after)
+    await adapter.uninstall()
+    assert.equal((await adapter.getStatus()).installed, false)
+    const removed = await readFile(configPath, 'utf8')
+    assert.match(removed, /unrelated/)
+    assert.doesNotMatch(removed, /trusted_hash|trusted_content_hash/)
+    assert.equal(removed.match(/enabled = false/g)?.length, 2)
+  })
+
+  it('preserves disabled plugins and refuses a conflicting marketplace', async (t) => {
+    const codexHome = await mkdtemp(path.join(os.tmpdir(), 'toktaken-disabled-'))
+    t.after(() => rm(codexHome, { recursive: true, force: true }))
+    const adapter = createCodexAdapter({ codexHome })
+    if (!(await adapter.getStatus()).version) return t.skip('Codex unavailable')
+    const options = { nodePath: process.execPath, cliEntryPath: path.join(codexHome, 'cli.js') }
+    const configPath = path.join(codexHome, 'config.toml')
+    await adapter.install(options)
+    const installed = await readFile(configPath, 'utf8')
+    const disabled = installed.replace('enabled = true', 'enabled = false')
+    await writeFile(configPath, disabled)
+    await assert.rejects(adapter.install(options), /已禁用/)
+    assert.equal(await readFile(configPath, 'utf8'), disabled)
+    const conflict = installed.replace(/source = ".+"/, 'source = ' + JSON.stringify(codexHome))
+    await writeFile(configPath, conflict)
+    await assert.rejects(adapter.install(options), /conflict/)
+    await assert.rejects(adapter.uninstall(), /conflict/)
+    assert.equal(await readFile(configPath, 'utf8'), conflict)
+  })
+
+  it('keeps the V2 refresh pending when setup preserves unchecked legacy Codex hooks', async (t) => {
+    const homeDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-legacy-codex-'))
+    t.after(() => rm(homeDir, { recursive: true, force: true }))
+    const adapter = createCodexAdapter({ homeDir, binaryName: null })
+    const registry = new HarnessRegistry().register(adapter)
+    const env = { TOKTAKEN_DEVICE_KEY: 'tt_dev_test_only' }
+    const paths = resolveReporterPaths({ homeDir, env })
+    await adapter.install({ nodePath: process.execPath, cliEntryPath: path.join(homeDir, 'old.js') })
+    const { adapter: prompts } = createScriptedPrompts({ confirms: [false], multiSelects: [[]] })
+    const code = await runCli({
+      argv: ['setup'],
+      registry,
+      paths,
+      env,
+      prompts,
+      cliEntryPath: path.join(homeDir, 'test-bin.js'),
+      fetchImpl: async () => assert.fail('Unexpected request'),
+      stdout: () => {},
+    })
+    assert.equal(code, 0)
+    assert.ok((await adapter.getStatus()).installed)
+    await assert.rejects(access(path.join(paths.stateDir, 'plugins-updated')), { code: 'ENOENT' })
+  })
+
+  it('keeps Codex approval instructions visible after setup with or without historical sync', async (t) => {
+    const homeDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-no-codex-'))
+    t.after(() => rm(homeDir, { recursive: true, force: true }))
+    const registry = new HarnessRegistry().register(
+      createCodexAdapter({ homeDir, binaryName: null })
+    )
+    const env = { TOKTAKEN_DEVICE_KEY: 'tt_dev_test_only' }
+    const paths = resolveReporterPaths({ homeDir, env })
+    for (const choice of ['none', 'all']) {
+      const { adapter: prompts } = createScriptedPrompts({
+        confirms: [false],
+        multiSelects: [['codex']],
+        selects: [choice],
+      })
+      let output = ''
+      assert.equal(
+        await runCli({
+          argv: ['setup'],
+          registry,
+          paths,
+          env,
+          prompts,
+          cliEntryPath: path.join(homeDir, 'test-bin.js'),
+          fetchImpl: async () => assert.fail('Unexpected request'),
+          stdout: (chunk) => {
+            output += chunk
+          },
+        }),
+        0
+      )
+      const summary = choice === 'none' ? '已跳过历史数据同步' : '未发现需要同步'
+      assert.ok(output.includes(summary))
+      assert.ok(output.includes('/hooks'))
+      assert.doesNotMatch(output, /后续新会话将自动实时上报/)
+    }
+    await assert.rejects(readFile(path.join(homeDir, '.codex', 'config.toml')), { code: 'ENOENT' })
   })
 
   it('first-time `toktaken setup` polls pending -> pending -> approved automatically, invokes openBrowser, and defaults historical sync to "all"', async () => {

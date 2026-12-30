@@ -496,16 +496,26 @@ export async function renderDoctorReport(options: {
     }
     const broken = status.hookRuntime === 'managed' && !runtimeHealth.get(version)
     const needsRepair = broken || status.hookRuntime === 'npx-cache'
+    let review: string | undefined
+    if (status.installed && status.harness === 'codex') {
+      const { CodexHarnessAdapter } = await import('@toktaken/harness-codex')
+      const { codexReviewHint, readCodexHooks } = await import('./codex-approval.js')
+      const adapter = registry.get(status.harness)
+      if (adapter instanceof CodexHarnessAdapter) review = codexReviewHint(await readCodexHooks(adapter))
+    }
     const badge = needsRepair
       ? ui.badge('REPAIR', 'warn')
       : isOutdated
         ? ui.badge('OUTDATED', 'warn')
-        : status.installed
-          ? ui.badge('OK', 'success')
-          : status.detected
-            ? ui.badge('UNINSTALLED', 'warn')
-            : ui.badge('ABSENT', 'muted')
+        : review
+          ? ui.badge('REVIEW', 'warn')
+          : status.installed
+            ? ui.badge('OK', 'success')
+            : status.detected
+              ? ui.badge('UNINSTALLED', 'warn')
+              : ui.badge('ABSENT', 'muted')
     writeOut(`${ui.railLine(`${badge} ${ui.bold(status.harness)} ${ui.dim(`(${status.displayName})`)}`)}\n`)
+    if (review) writeOut(`${ui.statusLine('warn', review, 4)}\n`)
     if (isOutdated) {
       writeOut(
         `${ui.railLine(`    ${ui.yellow('⚠')} ${ui.yellow(`plugin version mismatch (${formatPluginVersionTransition(status, 'en')}) — run \`toktaken update\``)}`, 6)}\n`
