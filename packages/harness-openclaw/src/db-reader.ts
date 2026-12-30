@@ -125,6 +125,8 @@ export interface ReadOpenClawOptions {
   sinceMs?: number
   logger?: ReporterLogger
   onError?: () => void
+  /** Optional Zstd decompression override (defaults to `zlib.zstdDecompressSync`). */
+  decompressZstd?: (data: Uint8Array) => string | null
 }
 
 /**
@@ -269,12 +271,15 @@ export function* streamOpenClawSqliteSessions(
     const statement = db.prepare(
       `SELECT ${selectEventCols.join(', ')} FROM transcript_events WHERE session_id = ? ORDER BY seq ASC`
     )
+    const decompressZstd = options.decompressZstd ?? tryDecompressZstd
     let warnedZstdUnavailable = false
     for (const sessionId of allSessionIds) {
       const rows: OpenClawTranscriptRow[] = []
+      const decodeGapSeqs: number[] = []
       for (const row of statement.all(sessionId) as Array<Record<string, unknown>>) {
         const seq = readFiniteNumber(row.seq)
         if (seq === undefined) continue
+        const roundedSeq = Math.round(seq)
 
         let jsonText: string | null = typeof row.event_json === 'string' ? row.event_json : null
         if (
@@ -282,12 +287,13 @@ export function* streamOpenClawSqliteSessions(
           row.event_zstd instanceof Uint8Array &&
           row.event_zstd.byteLength > 0
         ) {
-          const decoded = tryDecompressZstd(row.event_zstd)
+          const decoded = decompressZstd(row.event_zstd)
           if (decoded === null) {
+            decodeGapSeqs.push(roundedSeq)
             if (!warnedZstdUnavailable) {
               warnedZstdUnavailable = true
               options.logger?.warn(
-                'OpenClaw SQLite contains zstd-compressed transcript_events but current Node runtime lacks zstd decompression; skipping compressed rows',
+                'OpenClaw SQLite contains zstd-compressed transcript_events that could not be decompressed; holding cursor before gap',
                 { dbPath }
               )
             }
@@ -307,7 +313,7 @@ export function* streamOpenClawSqliteSessions(
 
         const createdAt = readTimestampMs(row.created_at)
         rows.push({
-          seq: Math.round(seq),
+          seq: roundedSeq,
           ...(createdAt !== undefined ? { createdAt } : {}),
           entry: parsed,
         })
@@ -325,14 +331,21 @@ export function* streamOpenClawSqliteSessions(
         windowRow.workspaceDir = headerCwd
       }
 
-      if (!rows.length && !windowMap.has(sessionId)) continue
+      const firstDecodeGapSeq = decodeGapSeqs.length > 0 ? Math.min(...decodeGapSeqs) : undefined
+      if (!rows.length && !windowMap.has(sessionId) && firstDecodeGapSeq === undefined) continue
       yield {
         source: 'sqlite',
         sourcePath: dbPath,
         agentId,
         session: windowRow,
         rows,
-        ...(rows.length === 0 ? { summaryOnly: true } : {}),
+        ...(rows.length === 0 && firstDecodeGapSeq === undefined ? { summaryOnly: true } : {}),
+        ...(firstDecodeGapSeq !== undefined
+          ? {
+              incompleteGapSeq: firstDecodeGapSeq,
+              incompleteGapSeqs: [...decodeGapSeqs].sort((a, b) => a - b),
+            }
+          : {}),
       }
     }
   } catch (error) {

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { mkdir, open, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { withFileLock } from './file-lock.js'
 import type {
   HarnessId,
   RealtimeCursorStoreLike,
@@ -47,14 +48,16 @@ export class FileRealtimeCursorStore implements RealtimeCursorStoreLike {
 
   async setMany(harness: HarnessId, cursors: readonly RealtimeFileCursor[]): Promise<void> {
     if (cursors.length === 0) return
-    const state = await this.readState(harness)
-    for (const cursor of cursors) {
-      if (!cursor.key) continue
-      // Always accept the latest byteOffset (including resets when a file is truncated/replaced).
-      state.cursors[cursor.key] = cursor
-    }
-    this.pruneOldCursors(state)
-    await this.writeState(harness, state)
+    await withFileLock(`${this.filePathFor(harness)}.lock`, async () => {
+      const state = await this.readState(harness)
+      for (const cursor of cursors) {
+        if (!cursor.key) continue
+        // Always accept the latest byteOffset (including resets when a file is truncated/replaced).
+        state.cursors[cursor.key] = cursor
+      }
+      this.pruneOldCursors(state)
+      await this.writeState(harness, state)
+    })
   }
 
   private filePathFor(harness: HarnessId): string {

@@ -672,4 +672,372 @@ describe('OpenClawHarnessAdapter install, sync, and offline recovery', () => {
     })
     assert.equal(badOut.turns.length, 0)
   })
+
+  it('isolates SQLite and legacy JSONL cursors when SQLite seq exceeds legacy line indices', async (t) => {
+    const DatabaseSync = getDatabaseSync()
+    if (!DatabaseSync) {
+      t.skip('node:sqlite unavailable in runtime')
+      return
+    }
+
+    const tmpHome = await mkdtemp(path.join(os.tmpdir(), 'tt-openclaw-source-isolation-'))
+    t.after(() => rm(tmpHome, { recursive: true, force: true }))
+
+    const agentDir = path.join(tmpHome, '.openclaw', 'agents', 'main', 'agent')
+    const sessionsDir = path.join(tmpHome, '.openclaw', 'agents', 'main', 'sessions')
+    await mkdir(agentDir, { recursive: true })
+    await mkdir(sessionsDir, { recursive: true })
+
+    const dbPath = path.join(agentDir, 'openclaw-agent.sqlite')
+    const t0 = Date.parse('2026-12-28T10:00:00.000Z')
+    const sharedSessionId = 'sess-dual-source-1'
+
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE session_windows (
+          session_id TEXT PRIMARY KEY,
+          session_key TEXT,
+          agent_harness_id TEXT,
+          model_provider TEXT,
+          model TEXT,
+          status TEXT,
+          started_at INTEGER,
+          ended_at INTEGER,
+          created_at INTEGER,
+          updated_at INTEGER
+        );
+        CREATE TABLE transcript_events (
+          session_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          event_json TEXT,
+          event_zstd BLOB,
+          created_at INTEGER
+        );
+      `)
+      db.prepare('INSERT INTO session_windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        sharedSessionId,
+        'agent:main:main',
+        'openclaw',
+        'anthropic',
+        'claude-sonnet-4-6',
+        'completed',
+        t0,
+        t0 + 2_000,
+        t0,
+        t0 + 2_000
+      )
+      const insertEv = db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, ?)')
+      insertEv.run(
+        sharedSessionId,
+        101,
+        JSON.stringify({ type: 'session', id: sharedSessionId, cwd: '/work/app', timestamp: t0 }),
+        null,
+        t0
+      )
+      insertEv.run(
+        sharedSessionId,
+        102,
+        JSON.stringify({
+          type: 'message',
+          id: 'u-sql',
+          parentId: null,
+          timestamp: t0,
+          message: { role: 'user', content: 'hi' },
+        }),
+        null,
+        t0
+      )
+      insertEv.run(
+        sharedSessionId,
+        103,
+        JSON.stringify({
+          type: 'message',
+          id: 'a-sql-high',
+          parentId: 'u-sql',
+          timestamp: t0 + 1_200,
+          message: {
+            role: 'assistant',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            durationMs: 1_200,
+            stopReason: 'end_turn',
+            usage: { input: 500, output: 120 },
+          },
+        }),
+        null,
+        t0 + 1_200
+      )
+    } finally {
+      db.close()
+    }
+
+    const adapter = createOpenClawAdapter({ homeDir: tmpHome, binaryName: null })
+    const paths = resolveReporterPaths({ homeDir: tmpHome, env: {} })
+    const cursorStore = new FileCursorStore(paths.cursorDir)
+    const logger = createReporterLogger()
+
+    // First sync: only SQLite exists with high seq=103 -> commits SQLite source cursor
+    const firstScan = await FileScanState.open(paths.scanStateDir, adapter.id, cursorStore)
+    const first = await adapter.collectTurns(
+      { scanState: firstScan },
+      { cursorStore, logger }
+    )
+    assert.equal(first.turns.length, 1)
+    assert.equal(first.turns[0]!.turnId, `${sharedSessionId}:entry:a-sql-high`)
+    await cursorStore.setSessions(adapter.id, first.cursorUpdates)
+    firstScan.confirm(first.cursorUpdates)
+    await firstScan.commit(true)
+
+    // Legacy JSONL for the SAME session appears later with 0-based line indices (0, 1, 2) < 103
+    const jsonlPath = path.join(sessionsDir, `${sharedSessionId}.jsonl`)
+    await writeFile(
+      jsonlPath,
+      [
+        JSON.stringify({ type: 'session', id: sharedSessionId, cwd: '/work/app', timestamp: t0 }),
+        JSON.stringify({
+          type: 'message',
+          id: 'u-jsonl',
+          timestamp: t0 + 5_000,
+          message: { role: 'user', content: 'legacy prompt' },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'a-jsonl-low',
+          parentId: 'u-jsonl',
+          timestamp: t0 + 6_000,
+          message: {
+            role: 'assistant',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            durationMs: 1_000,
+            stopReason: 'end_turn',
+            usage: { input: 300, output: 90 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    // Second sync: JSONL has seq=2 (< SQLite 103) and MUST NOT be filtered by SQLite's cursor!
+    const secondScan = await FileScanState.open(paths.scanStateDir, adapter.id, cursorStore)
+    const second = await adapter.collectTurns(
+      { scanState: secondScan },
+      { cursorStore, logger }
+    )
+    assert.equal(second.turns.length, 1)
+    assert.equal(second.turns[0]!.turnId, `${sharedSessionId}:entry:a-jsonl-low`)
+    await cursorStore.setSessions(adapter.id, second.cursorUpdates)
+    secondScan.confirm(second.cursorUpdates)
+    await secondScan.commit(true)
+
+    // Third sync: both sources are warm and emit 0 duplicate turns
+    const thirdScan = await FileScanState.open(paths.scanStateDir, adapter.id, cursorStore)
+    const third = await adapter.collectTurns(
+      { scanState: thirdScan },
+      { cursorStore, logger }
+    )
+    assert.equal(third.turns.length, 0)
+    const snapshot = await cursorStore.snapshot(adapter.id)
+    assert.equal(
+      Object.keys(snapshot).filter((k) => k.startsWith(`${sharedSessionId}:source:`)).length,
+      2
+    )
+  })
+
+  it('holds OpenClaw cursor before undecodable Zstd gaps and recovers once decompression succeeds', async (t) => {
+    const DatabaseSync = getDatabaseSync()
+    if (!DatabaseSync || typeof zlib.zstdCompressSync !== 'function') {
+      t.skip('node:sqlite or zlib.zstdCompressSync unavailable in runtime')
+      return
+    }
+
+    const tmpHome = await mkdtemp(path.join(os.tmpdir(), 'tt-openclaw-zstd-gap-'))
+    t.after(() => rm(tmpHome, { recursive: true, force: true }))
+
+    const agentDir = path.join(tmpHome, '.openclaw', 'agents', 'main', 'agent')
+    await mkdir(agentDir, { recursive: true })
+    const dbPath = path.join(agentDir, 'openclaw-agent.sqlite')
+    const t0 = Date.parse('2026-12-28T11:00:00.000Z')
+    const sid = 'sess-zstd-gap-1'
+
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE session_windows (
+          session_id TEXT PRIMARY KEY,
+          session_key TEXT,
+          agent_harness_id TEXT,
+          model_provider TEXT,
+          model TEXT,
+          status TEXT,
+          started_at INTEGER,
+          ended_at INTEGER,
+          created_at INTEGER,
+          updated_at INTEGER
+        );
+        CREATE TABLE transcript_events (
+          session_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          event_json TEXT,
+          event_zstd BLOB,
+          created_at INTEGER
+        );
+      `)
+      db.prepare('INSERT INTO session_windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        sid,
+        'agent:main:main',
+        'openclaw',
+        'anthropic',
+        'claude-sonnet-4-6',
+        'completed',
+        t0,
+        t0 + 10_000,
+        t0,
+        t0 + 10_000
+      )
+      const insertEv = db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, ?)')
+      const putPlain = (seq: number, event: Record<string, unknown>, ts: number) =>
+        insertEv.run(sid, seq, JSON.stringify(event), null, ts)
+      const putZstd = (seq: number, event: Record<string, unknown>, ts: number) =>
+        insertEv.run(
+          sid,
+          seq,
+          null,
+          zlib.zstdCompressSync(Buffer.from(JSON.stringify(event), 'utf8')),
+          ts
+        )
+
+      putPlain(1, { type: 'session', id: sid, cwd: '/work/zstd', timestamp: t0 }, t0)
+      // Turn 1 (plaintext, before gap): seq 2..3
+      putPlain(2, { type: 'message', id: 'u1', parentId: null, timestamp: t0, message: { role: 'user', content: 't1' } }, t0)
+      putPlain(
+        3,
+        {
+          type: 'message',
+          id: 'a1',
+          parentId: 'u1',
+          timestamp: t0 + 1_000,
+          message: {
+            role: 'assistant',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            durationMs: 1_000,
+            stopReason: 'end_turn',
+            usage: { input: 100, output: 20 },
+          },
+        },
+        t0 + 1_000
+      )
+      // Turn 2 (straddling Zstd gap at seq 5): seq 4 plaintext user, seq 5 Zstd assistant step 1, seq 6 plaintext assistant final
+      putPlain(4, { type: 'message', id: 'u2', parentId: 'a1', timestamp: t0 + 2_000, message: { role: 'user', content: 't2' } }, t0 + 2_000)
+      putZstd(
+        5,
+        {
+          type: 'message',
+          id: 'a2-step1',
+          parentId: 'u2',
+          timestamp: t0 + 3_000,
+          message: {
+            role: 'assistant',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            durationMs: 800,
+            stopReason: 'tool_use',
+            usage: { input: 200, output: 50 },
+          },
+        },
+        t0 + 3_000
+      )
+      putPlain(
+        6,
+        {
+          type: 'message',
+          id: 'a2-final',
+          parentId: 'a2-step1',
+          timestamp: t0 + 4_000,
+          message: {
+            role: 'assistant',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            durationMs: 900,
+            stopReason: 'end_turn',
+            usage: { input: 300, output: 60 },
+          },
+        },
+        t0 + 4_000
+      )
+      // Turn 3 (complete plaintext turn cleanly after gap): seq 7..8
+      putPlain(7, { type: 'message', id: 'u3', parentId: 'a2-final', timestamp: t0 + 5_000, message: { role: 'user', content: 't3' } }, t0 + 5_000)
+      putPlain(
+        8,
+        {
+          type: 'message',
+          id: 'a3',
+          parentId: 'u3',
+          timestamp: t0 + 6_000,
+          message: {
+            role: 'assistant',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            durationMs: 700,
+            stopReason: 'end_turn',
+            usage: { input: 400, output: 80 },
+          },
+        },
+        t0 + 6_000
+      )
+    } finally {
+      db.close()
+    }
+
+    const paths = resolveReporterPaths({ homeDir: tmpHome, env: {} })
+    const cursorStore = new FileCursorStore(paths.cursorDir)
+    const logger = createReporterLogger()
+
+    // Pass 1: Zstd unavailable -> emits Turn 1 & Turn 3 (never emits truncated Turn 2),
+    // holds watermark at seq=3 (< gap seq=5), and keeps scan-state pending!
+    const noZstdAdapter = createOpenClawAdapter({
+      homeDir: tmpHome,
+      binaryName: null,
+      decompressZstd: () => null,
+    })
+    const scan1 = await FileScanState.open(paths.scanStateDir, noZstdAdapter.id, cursorStore)
+    const pass1 = await noZstdAdapter.collectTurns({ scanState: scan1 }, { cursorStore, logger })
+    assert.deepEqual(
+      pass1.turns.map((turn) => turn.turnId),
+      [`${sid}:entry:a1`, `${sid}:entry:a3`]
+    )
+    assert.equal(pass1.cursorUpdates.length, 1)
+    assert.equal(pass1.cursorUpdates[0]!.lastStepIndex, 3)
+    await cursorStore.setSessions(noZstdAdapter.id, pass1.cursorUpdates)
+    scan1.confirm(pass1.cursorUpdates)
+    await scan1.commit(true)
+
+    // Pass 2: Zstd is now available (no file modification!) -> scan-state MUST NOT skip,
+    // and Turn 2 is recovered completely with BOTH requests (a2-step1 + a2-final)!
+    const zstdAdapter = createOpenClawAdapter({ homeDir: tmpHome, binaryName: null })
+    const scan2 = await FileScanState.open(paths.scanStateDir, zstdAdapter.id, cursorStore)
+    const pass2 = await zstdAdapter.collectTurns({ scanState: scan2 }, { cursorStore, logger })
+    assert.deepEqual(
+      pass2.turns.map((turn) => turn.turnId),
+      [`${sid}:entry:a2-final`, `${sid}:entry:a3`]
+    )
+    const recoveredTurn2 = pass2.turns[0]!
+    assert.equal(recoveredTurn2.requests.length, 2)
+    assert.equal(recoveredTurn2.requests[0]!.usage.inputTokens, 200)
+    assert.equal(recoveredTurn2.requests[1]!.usage.inputTokens, 300)
+    assert.equal(pass2.cursorUpdates[0]!.lastStepIndex, 8)
+    await cursorStore.setSessions(zstdAdapter.id, pass2.cursorUpdates)
+    scan2.confirm(pass2.cursorUpdates)
+    await scan2.commit(true)
+
+    // Pass 3: Now fully decoded and committed -> warm scan skips cleanly
+    const scan3 = await FileScanState.open(paths.scanStateDir, zstdAdapter.id, cursorStore)
+    const pass3 = await zstdAdapter.collectTurns({ scanState: scan3 }, { cursorStore, logger })
+    assert.equal(pass3.turns.length, 0)
+    assert.equal(scan3.stats.skipped, 1)
+  })
 })

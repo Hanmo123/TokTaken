@@ -225,17 +225,18 @@ export class TelemetryReporter {
     return resolved
   }
 
-  async enqueueTurns(
+  async enqueueTurnsDetailed(
     turns: readonly TelemetryTurnIngestInput[],
     options: EnqueueTurnsOptions = {}
-  ): Promise<number> {
+  ): Promise<{ queued: number; rejected: number; persistedTurnKeys: Set<string> }> {
+    const persistedTurnKeys = new Set<string>()
     if (this.config.disabled || turns.length === 0) {
-      return 0
+      return { queued: 0, rejected: 0, persistedTurnKeys }
     }
 
     const targets = this.resolveTargetUpstreamNames(options.targetUpstreams)
     if (targets.length === 0) {
-      return 0
+      return { queued: 0, rejected: 0, persistedTurnKeys }
     }
 
     const total = turns.length
@@ -245,13 +246,17 @@ export class TelemetryReporter {
 
     if (validTurns.length === 0) {
       options.onProgress?.({ completed: total, total, remaining: 0 })
-      return 0
+      return { queued: 0, rejected: 0, persistedTurnKeys }
     }
 
     const skippedCount = total - validTurns.length
-    await this.spool.enqueueBatch(validTurns, {
+    let rejected = 0
+    const persisted = await this.spool.enqueueBatch(validTurns, {
       sanitize: true,
       targetUpstreams: targets,
+      onRejected: () => {
+        rejected += 1
+      },
       ...(options.onProgress
         ? {
             onProgress: (step) => {
@@ -265,7 +270,28 @@ export class TelemetryReporter {
           }
         : {}),
     })
-    return validTurns.length
+
+    for (const entry of persisted) {
+      const id = sanitizedTurnIdentity(entry.payload)
+      persistedTurnKeys.add(JSON.stringify([id.harness, id.sessionId, id.turnId]))
+    }
+
+    if (rejected > 0) {
+      this.logger.warn(
+        'Spool capacity reached; rejected new turns without advancing session cursors',
+        { rejected, persisted: persisted.length }
+      )
+    }
+
+    return { queued: persisted.length, rejected, persistedTurnKeys }
+  }
+
+  async enqueueTurns(
+    turns: readonly TelemetryTurnIngestInput[],
+    options: EnqueueTurnsOptions = {}
+  ): Promise<number> {
+    const { queued } = await this.enqueueTurnsDetailed(turns, options)
+    return queued
   }
 
   async reportTurnSync(turn: TelemetryTurnIngestInput): Promise<ReportTurnResult> {

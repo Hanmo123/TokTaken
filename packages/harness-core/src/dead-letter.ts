@@ -3,7 +3,7 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { TURN_DURATION_SOURCES, type TelemetryTurnIngestInput as Turn } from '@toktaken/shared'
 import { sanitizeTurnPayload, toValidIsoTimestamp } from './normalizer.js'
-import { computeTurnHash, DiskSpoolStore, isSafeSpoolId } from './spool.js'
+import { computeLegacyTurnHash, computeTurnHash, DiskSpoolStore, isSafeSpoolId } from './spool.js'
 import type {
   ReporterPaths,
   ResolvedUpstreamConfig,
@@ -54,13 +54,21 @@ async function processDeadLetters(
   const items: DeadLetterDiagnostic[] = []
   const files = await jsonFiles(paths.deadLetterDir)
   // Only index filenames. Process one payload at a time even for large offline backlogs.
-  const active = new Map<string, string>()
+  const activeById = new Set<string>()
+  const activeByHash = new Map<string, string[]>()
+  const indexActive = (id: string, ...hashes: string[]) => {
+    activeById.add(id)
+    for (const h of hashes) {
+      const list = activeByHash.get(h)
+      if (!list) activeByHash.set(h, [id])
+      else if (!list.includes(id)) list.push(id)
+    }
+  }
   if (files.length) {
     for (const file of await jsonFiles(paths.spoolDir)) {
       const id = file.slice(0, -5)
-      active.set(id, id)
       const hash = /-([0-9a-f]{16})$/.exec(id)?.[1]
-      if (hash) active.set('hash:' + hash, id)
+      indexActive(id, ...(hash ? [hash] : []))
     }
   }
 
@@ -84,10 +92,26 @@ async function processDeadLetters(
         item.explanation = 'Outside the selected upstream.'
         continue
       }
-      const hash = 'hash:' + computeTurnHash(payload)
-      const rawHash = 'hash:' + computeTurnHash(record.payload)
-      const id = active.get(record.id) ?? active.get(hash) ?? active.get(rawHash)
-      const existing = id ? await readActive(paths.spoolDir, id, payload) : undefined
+      const hash = computeTurnHash(payload)
+      const rawHash = computeTurnHash(record.payload)
+      const legacyHash = computeLegacyTurnHash(payload)
+      const legacyRawHash = computeLegacyTurnHash(record.payload)
+      let existing: SpoolEntry | undefined
+      if (activeById.has(record.id)) {
+        existing = await readActive(paths.spoolDir, record.id, payload, true)
+      } else {
+        const candidateIds = new Set<string>()
+        for (const h of [hash, rawHash, legacyHash, legacyRawHash]) {
+          for (const cid of activeByHash.get(h) ?? []) candidateIds.add(cid)
+        }
+        for (const cid of candidateIds) {
+          const matched = await readActive(paths.spoolDir, cid, payload, false)
+          if (matched) {
+            existing = matched
+            break
+          }
+        }
+      }
       item.status = 'repairable'
       if (!writer) continue
       const entry = mergeEntry(existing, record, payload, selected, upstreams)
@@ -105,9 +129,7 @@ async function processDeadLetters(
         : undefined
       // Even if cleanup fails after the write, subsequent archives must re-read
       // this spool file before merging another target into the same turn.
-      active.set(entry.id, entry.id)
-      active.set(hash, entry.id)
-      active.set(rawHash, entry.id)
+      indexActive(entry.id, hash, rawHash, legacyHash, legacyRawHash)
       await writer.commitDeadLetterRepair(entry, file, original, remaining)
       item.status = 'repaired'
       item.explanation = partial
@@ -374,7 +396,12 @@ function classify(record: Archive, payload: Turn, item: DeadLetterDiagnostic): s
   return categories
 }
 
-async function readActive(dir: string, id: string, payload: Turn): Promise<SpoolEntry> {
+async function readActive(
+  dir: string,
+  id: string,
+  payload: Turn,
+  strictMatch: boolean
+): Promise<SpoolEntry | undefined> {
   const content = await readFile(path.join(dir, id + '.json'), 'utf8')
   try {
     const entry = JSON.parse(content) as SpoolEntry
@@ -385,8 +412,10 @@ async function readActive(dir: string, id: string, payload: Turn): Promise<Spool
       current.sessionId !== payload.sessionId ||
       current.turnId !== payload.turnId ||
       current.harness !== payload.harness
-    )
+    ) {
+      if (!strictMatch) return undefined
       throw new Error()
+    }
     return { ...entry, payload: current }
   } catch {
     throw new InvalidRecord(

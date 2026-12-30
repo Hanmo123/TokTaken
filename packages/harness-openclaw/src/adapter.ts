@@ -75,6 +75,8 @@ export interface OpenClawAdapterOptions {
   delegatedHarnessMode?: OpenClawDelegatedHarnessMode
   /** Binary name used for version detection; null disables binary probing. */
   binaryName?: string | null
+  /** Optional Zstd decompression override for deterministic testing. */
+  decompressZstd?: (data: Uint8Array) => string | null
 }
 
 /**
@@ -99,6 +101,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
   private readonly configPathOverride: string | undefined
   private readonly delegatedHarnessMode: OpenClawDelegatedHarnessMode
   private readonly binaryName: string | null
+  private readonly decompressZstd: ((data: Uint8Array) => string | null) | undefined
   private cachedVersion: string | undefined
 
   constructor(options: OpenClawAdapterOptions = {}) {
@@ -113,6 +116,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
           : undefined
     this.delegatedHarnessMode = options.delegatedHarnessMode ?? 'auto'
     this.binaryName = options.binaryName === undefined ? 'openclaw' : options.binaryName
+    this.decompressZstd = options.decompressZstd
   }
 
   getStateDir(targetDir?: string): string {
@@ -337,7 +341,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
         return { turns: [], stdoutJson }
       }
 
-      const dataRoot = payload?.dataDir?.trim() || this.stateDir
+      const dataRoot = path.resolve(payload?.dataDir?.trim() || this.stateDir)
       const sources = await discoverOpenClawDataSources(dataRoot)
       const version = await this.detectBinaryVersion()
 
@@ -347,6 +351,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
             ? readOpenClawSqliteSessions(source.filePath, source.agentId, {
                 sessionId,
                 logger: ctx.logger,
+                ...(this.decompressZstd ? { decompressZstd: this.decompressZstd } : {}),
               })
             : await readSingleJsonlMatch(source.filePath, source.agentId, sessionId)
 
@@ -356,7 +361,8 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
           stored.session.sessionId,
           stored.session.sessionKey
         )
-        const cursor = await ctx.cursorStore.getSession(this.id, safeSessionId)
+        const cursorKey = openClawCursorKey(safeSessionId, stored, dataRoot)
+        const cursor = await ctx.cursorStore.getSession(this.id, cursorKey)
         const extracted = extractTurnsFromOpenClawSession(stored, {
           harness: this.id,
           ...(version ? { fallbackHarnessVersion: version } : {}),
@@ -369,11 +375,12 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
 
         const cursorUpdates: SessionCursor[] = []
         if (extracted.highestReportedSeq !== null) {
-          const lastTurn = extracted.turns[extracted.turns.length - 1]
           cursorUpdates.push({
-            sessionId: safeSessionId,
+            sessionId: cursorKey,
             lastStepIndex: extracted.highestReportedSeq,
-            ...(lastTurn ? { lastTurnId: lastTurn.turnId } : {}),
+            ...(extracted.highestReportedTurnId
+              ? { lastTurnId: extracted.highestReportedTurnId }
+              : {}),
             updatedAt: ctx.now.toISOString(),
           })
         }
@@ -430,12 +437,24 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
       try {
         if (scan?.mode === 'skip') {
           const known = scan.previous!.cursors
+          const safeFilter = options.sessionId
+            ? sanitizeOpenClawSessionId(options.sessionId)
+            : undefined
           yield sessionBatch(
             options.since,
             [],
             [],
             options.sessionId
-              ? Number(known.some((mark) => mark.sessionId === options.sessionId))
+              ? Number(
+                  known.some((mark) => {
+                    const base = mark.sessionId.split(':source:', 1)[0]
+                    return (
+                      mark.sessionId === options.sessionId ||
+                      base === options.sessionId ||
+                      base === safeFilter
+                    )
+                  })
+                )
               : known.length
           )
           continue
@@ -451,6 +470,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
                 ...(options.sessionId ? { sessionId: options.sessionId } : {}),
                 ...(options.since ? { sinceMs: options.since.getTime() } : {}),
                 logger: deps.logger,
+                ...(this.decompressZstd ? { decompressZstd: this.decompressZstd } : {}),
                 onError: () => {
                   complete = false
                 },
@@ -469,6 +489,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
               continue
           }
           const result = await this.processStoredSession(session, {
+            dataRoot,
             options,
             deps,
             now,
@@ -479,14 +500,11 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
           if (result.mark) marks.push(result.mark)
           pending ||= result.pending
           turnsFound += result.turns.length
-          const batch = sessionBatch(
+          yield sessionBatch(
             options.since,
             result.turns,
             result.cursorUpdate ? [result.cursorUpdate] : []
           )
-          // A JSONL header can refer to any SQLite session, regardless of filename.
-          if (sources.length > 1) batch.sharedCursors = true
-          yield batch
         }
         if (complete && !options.sessionId) await scan?.stage(marks, pending)
       } finally {
@@ -498,6 +516,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
   private async processStoredSession(
     stored: OpenClawStoredSession,
     ctx: {
+      dataRoot: string
       options: HarnessSyncOptions
       deps: HarnessSyncDeps
       now: Date
@@ -515,15 +534,18 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
       stored.session.sessionId,
       stored.session.sessionKey
     )
+    // Keep SQLite seq and legacy JSONL line numbers in independent per-source watermarks
+    // so a high SQLite seq can never filter out or hide lower-numbered JSONL lines.
+    const cursorKey = openClawCursorKey(safeSessionId, stored, ctx.dataRoot)
     const prefix = (seq: number) => scanDigest(computeOpenClawSessionPrefixDigest(stored, seq))
-    const prior = ctx.previous.get(safeSessionId)
+    const prior = ctx.previous.get(cursorKey)
     const changed = Boolean(
       prior?.prefix && prior.step !== null && prefix(prior.step) !== prior.prefix
     )
     const cursor = ctx.options.includeReported
       ? null
-      : await (ctx.scan?.cursor(safeSessionId, changed) ??
-          ctx.deps.cursorStore.getSession(this.id, safeSessionId))
+      : await (ctx.scan?.cursor(cursorKey, changed) ??
+          ctx.deps.cursorStore.getSession(this.id, cursorKey))
 
     const extracted = extractTurnsFromOpenClawSession(stored, {
       harness: this.id,
@@ -542,11 +564,10 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
 
     let cursorUpdate: SessionCursor | undefined
     if (extracted.highestReportedSeq !== null) {
-      const lastTurn = extracted.turns[extracted.turns.length - 1]
       cursorUpdate = {
-        sessionId: safeSessionId,
+        sessionId: cursorKey,
         lastStepIndex: extracted.highestReportedSeq,
-        ...(lastTurn ? { lastTurnId: lastTurn.turnId } : {}),
+        ...(extracted.highestReportedTurnId ? { lastTurnId: extracted.highestReportedTurnId } : {}),
         updatedAt: ctx.now.toISOString(),
       }
     }
@@ -556,7 +577,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
       const update = extracted.turns.length > 0 ? cursorUpdate : undefined
       const step = (update ?? cursor)?.lastStepIndex
       mark = {
-        sessionId: safeSessionId,
+        sessionId: cursorKey,
         cursor,
         update,
         ...(step !== undefined ? { prefix: prefix(step) } : {}),
@@ -567,7 +588,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
       turns: filteredTurns,
       ...(cursorUpdate ? { cursorUpdate } : {}),
       ...(mark ? { mark } : {}),
-      pending: extracted.pendingTurns > 0,
+      pending: extracted.pendingTurns > 0 || Boolean(extracted.incomplete),
     }
   }
 
@@ -590,6 +611,16 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
 
 export function createOpenClawAdapter(options: OpenClawAdapterOptions = {}): OpenClawHarnessAdapter {
   return new OpenClawHarnessAdapter(options)
+}
+
+function openClawCursorKey(
+  safeSessionId: string,
+  stored: Pick<OpenClawStoredSession, 'source' | 'sourcePath'>,
+  dataRoot: string
+): string {
+  const rel = path.relative(dataRoot, stored.sourcePath).replace(/\\/g, '/')
+  const tag = scanDigest(`${stored.source}:${rel}`).slice(0, 12)
+  return `${safeSessionId}:source:${stored.source}:${tag}`
 }
 
 function resolveDefaultOpenClawStateDir(

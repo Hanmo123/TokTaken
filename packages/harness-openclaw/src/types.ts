@@ -184,4 +184,8 @@ export interface OpenClawStoredSession {
   rows: OpenClawTranscriptRow[]
   /** True when a SQLite session window exists without transcript_events rows. */
   summaryOnly?: boolean
+  /** Lowest sequence number of an undecodable (e.g. Zstd unavailable/corrupt) event row. */
+  incompleteGapSeq?: number
+  /** Sorted sequence numbers of all undecodable event rows in this session. */
+  incompleteGapSeqs?: number[]
 }

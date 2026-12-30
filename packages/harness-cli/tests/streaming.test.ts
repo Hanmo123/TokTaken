@@ -138,7 +138,7 @@ test(
 
 for (const fault of ['rejection', 'interruption'] as const) {
   test(
-    `OpenClaw holds a shared SQLite and legacy JSONL cursor through second-source ${fault}`,
+    `OpenClaw isolates SQLite and legacy JSONL cursors through second-source ${fault}`,
     { skip: !hasZstd },
     async (t) => {
       const f = await fixture(t)
@@ -147,20 +147,29 @@ for (const fault of ['rejection', 'interruption'] as const) {
       const dataDir = path.join(f.homeDir, adapter.id)
       const legacy = path.join(dataDir, 'agents', 'main', 'sessions', 'session-xxxx0.jsonl')
       const id = 'db-session-xxxx0'
-      // Same session and sequence as the database, with three mirrored turns
+      // Same session ID across SQLite and legacy JSONL, with three mirrored turns
       // and one independent terminal branch known only to the legacy transcript.
       const text = await readFile(legacy, 'utf8')
       await writeFile(legacy, text.replace('session-xxxx0', id).replace('a3-2', 'legacy-terminal'))
       const options = { paths: f.paths, env, dataDir, chunkSize: 4, concurrency: 1, writeOut() {} }
       const stream = adapter.streamTurns!.bind(adapter)
       const wrapped = Object.create(adapter) as HarnessAdapter
+      const findSourceCursor = async (sessionPrefix: string, source: 'sqlite' | 'jsonl') => {
+        const snapshot = await f.store.snapshot(adapter.id)
+        const key = Object.keys(snapshot).find((k) =>
+          k.startsWith(`${sessionPrefix}:source:${source}:`)
+        )
+        return key ? snapshot[key] ?? null : null
+      }
       let reachedLegacy = false
       wrapped.streamTurns = async function* (opts, deps) {
         for await (const batch of stream(opts, deps)) {
           if (batch.turns.some((turn) => turn.turnId.endsWith('legacy-terminal'))) {
             reachedLegacy = true
             assert.equal(f.accepted.size, 20)
-            assert.equal(await f.store.getSession(adapter.id, id), null)
+            // SQLite source is already durably ACKed; legacy JSONL source is not committed yet.
+            assert.ok(await findSourceCursor(id, 'sqlite'))
+            assert.equal(await findSourceCursor(id, 'jsonl'), null)
             if (fault === 'interruption') throw new Error('interrupted before JSONL')
           }
           yield batch
@@ -180,11 +189,12 @@ for (const fault of ['rejection', 'interruption'] as const) {
       if (fault === 'interruption') await assert.rejects(start, /interrupted before JSONL/)
       else {
         assert.equal((await start()).exitCode, 1)
-        assert.ok(await f.store.getSession(adapter.id, 'db-session-xxxx1'))
+        assert.ok(await findSourceCursor('db-session-xxxx1', 'sqlite'))
         assert.equal(f.wire.length, 36)
       }
       assert.ok(reachedLegacy)
-      assert.equal(await f.store.getSession(adapter.id, id), null)
+      assert.ok(await findSourceCursor(id, 'sqlite'))
+      assert.equal(await findSourceCursor(id, 'jsonl'), null)
       const retry = () =>
         runHistoricalSync({
           ...options,
@@ -193,7 +203,7 @@ for (const fault of ['rejection', 'interruption'] as const) {
         })
       assert.equal((await retry()).exitCode, 0)
       assert.equal(f.accepted.size, 37)
-      assert.ok((await f.store.getSession(adapter.id, id))?.lastTurnId?.endsWith('legacy-terminal'))
+      assert.ok((await findSourceCursor(id, 'jsonl'))?.lastTurnId?.endsWith('legacy-terminal'))
       assert.equal((await retry()).totalTurns, 0)
     }
   )

@@ -462,9 +462,9 @@ function indexCursorCommitPoints(
   for (const cursor of partial
     ? (batch.partialCursorUpdates ?? batch.cursorUpdates)
     : batch.cursorUpdates) {
-    // Claude and older exports keep subagent watermarks under synthetic
-    // keys while emitting turns with the parent sessionId.
-    const parent = cursor.sessionId.split(/:(?:agent|subagent):/, 1)[0]!
+    // Claude, OpenClaw and older exports keep subagent/source watermarks under
+    // synthetic keys while emitting turns with the parent sessionId.
+    const parent = cursor.sessionId.split(/:(?:agent|subagent|source):/, 1)[0]!
     const resolvedIndex =
       lastTurnIndexBySession.get(cursor.sessionId) ?? lastTurnIndexBySession.get(parent)
     // A filtered-out session cannot borrow another session's acknowledgement.

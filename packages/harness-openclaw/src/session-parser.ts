@@ -43,7 +43,10 @@ export interface OpenClawSessionExtractOptions {
 export interface OpenClawSessionExtractResult {
   turns: TelemetryTurnIngestInput[]
   highestReportedSeq: number | null
+  highestReportedTurnId: string | null
   pendingTurns: number
+  /** True when undecodable rows prevented advancing past `stored.incompleteGapSeq`. */
+  incomplete?: boolean
   skippedReason?: string
 }
 
@@ -81,10 +84,27 @@ export function extractTurnsFromOpenClawSession(
   stored: OpenClawStoredSession,
   options: OpenClawSessionExtractOptions = {}
 ): OpenClawSessionExtractResult {
+  const gapSeqs =
+    stored.incompleteGapSeqs && stored.incompleteGapSeqs.length > 0
+      ? stored.incompleteGapSeqs
+      : stored.incompleteGapSeq !== undefined
+        ? [stored.incompleteGapSeq]
+        : []
+  const incompleteGapSeq = gapSeqs.length > 0 ? gapSeqs[0] : undefined
   if (stored.summaryOnly || stored.rows.length === 0) {
+    if (incompleteGapSeq !== undefined) {
+      return {
+        turns: [],
+        highestReportedSeq: null,
+        highestReportedTurnId: null,
+        pendingTurns: 0,
+        incomplete: true,
+      }
+    }
     return {
       turns: [],
       highestReportedSeq: null,
+      highestReportedTurnId: null,
       pendingTurns: 0,
       skippedReason: 'summary-only session without transcript events',
     }
@@ -100,12 +120,13 @@ export function extractTurnsFromOpenClawSession(
     return {
       turns: [],
       highestReportedSeq: null,
+      highestReportedTurnId: null,
       pendingTurns: 0,
       skippedReason: `delegated harness ${stored.session.agentHarnessId} handled by sibling adapter`,
     }
   }
 
-  const activeRows = selectActiveBranchRows(stored.rows)
+  const activeRows = selectActiveBranchRows(stored.rows, gapSeqs.length > 0)
   const nodes: ParsedTranscriptNode[] = []
   for (const row of activeRows) {
     const type = readString(row.entry.type) ?? 'unknown'
@@ -125,7 +146,13 @@ export function extractTurnsFromOpenClawSession(
 
   const groups = groupNodesIntoTurns(nodes)
   if (groups.length === 0) {
-    return { turns: [], highestReportedSeq: null, pendingTurns: 0 }
+    return {
+      turns: [],
+      highestReportedSeq: null,
+      highestReportedTurnId: null,
+      pendingTurns: 0,
+      ...(incompleteGapSeq !== undefined ? { incomplete: true } : {}),
+    }
   }
 
   const harness = options.harness ?? OPENCLAW_HARNESS_ID
@@ -148,6 +175,7 @@ export function extractTurnsFromOpenClawSession(
   const afterSeq = options.afterSeq ?? -1
   const turns: TelemetryTurnIngestInput[] = []
   let highestReportedSeq: number | null = null
+  let highestReportedTurnId: string | null = null
   let pendingTurns = 0
 
   for (let groupIdx = 0; groupIdx < groups.length; groupIdx += 1) {
@@ -160,6 +188,16 @@ export function extractTurnsFromOpenClawSession(
     if (isLastGroup && !options.finalizeLastTurn && unresolvedTools && stored.session.status === 'running') {
       pendingTurns += 1
       continue
+    }
+
+    // Skip turns that straddle an undecodable gap or lost their opening user message to a gap,
+    // so we never ingest a truncated turn under an immutable turnId before the gap recovers.
+    if (gapSeqs.length > 0) {
+      const straddlesGap = gapSeqs.some(
+        (gapSeq) => gapSeq >= group.startSeq && gapSeq <= group.endSeq
+      )
+      const missingUserAfterGap = !group.userNode && group.startSeq >= incompleteGapSeq!
+      if (straddlesGap || missingUserAfterGap) continue
     }
 
     const built = buildTurnFromGroup({
@@ -179,14 +217,21 @@ export function extractTurnsFromOpenClawSession(
     if (!built) continue
 
     turns.push(built)
-    highestReportedSeq =
-      highestReportedSeq === null ? group.endSeq : Math.max(highestReportedSeq, group.endSeq)
+    // Never advance the session watermark across an undecodable gap (e.g. Zstd unavailable/corrupt).
+    if (incompleteGapSeq === undefined || group.endSeq < incompleteGapSeq) {
+      if (highestReportedSeq === null || group.endSeq >= highestReportedSeq) {
+        highestReportedSeq = group.endSeq
+        highestReportedTurnId = built.turnId
+      }
+    }
   }
 
   return {
     turns,
     highestReportedSeq,
+    highestReportedTurnId,
     pendingTurns,
+    ...(incompleteGapSeq !== undefined ? { incomplete: true } : {}),
   }
 }
 
@@ -359,8 +404,12 @@ function buildTurnFromGroup(params: {
  * Resolves the active branch in OpenClaw/Pi tree-structured transcripts so
  * rewound/abandoned branches are excluded from accounting.
  */
-function selectActiveBranchRows(rows: readonly OpenClawTranscriptRow[]): OpenClawTranscriptRow[] {
+function selectActiveBranchRows(
+  rows: readonly OpenClawTranscriptRow[],
+  hasUndecodableGaps = false
+): OpenClawTranscriptRow[] {
   const byId = new Map<string, OpenClawTranscriptRow>()
+  const treeRows: OpenClawTranscriptRow[] = []
   let lastTreeRow: OpenClawTranscriptRow | undefined
   let hasParentLinks = false
 
@@ -372,6 +421,7 @@ function selectActiveBranchRows(rows: readonly OpenClawTranscriptRow[]): OpenCla
       byId.set(id, row)
       if (parentId) hasParentLinks = true
       if (type === 'message' || type === 'compaction') {
+        treeRows.push(row)
         lastTreeRow = row
       }
     }
@@ -389,7 +439,28 @@ function selectActiveBranchRows(rows: readonly OpenClawTranscriptRow[]): OpenCla
     if (!id || activeIds.has(id)) break
     activeIds.add(id)
     const parentId = readString(cursor.entry.parentId)
-    cursor = parentId ? byId.get(parentId) : undefined
+    if (parentId) {
+      const parent = byId.get(parentId)
+      if (parent) {
+        cursor = parent
+        continue
+      }
+      // When undecodable rows break a parentId link, continue from the latest
+      // surviving tree row before this broken link so earlier turns are not dropped.
+      if (hasUndecodableGaps) {
+        let fallback: OpenClawTranscriptRow | undefined
+        for (let idx = treeRows.length - 1; idx >= 0; idx -= 1) {
+          const candidate = treeRows[idx]!
+          if (candidate.seq < cursor.seq) {
+            fallback = candidate
+            break
+          }
+        }
+        cursor = fallback
+        continue
+      }
+    }
+    cursor = undefined
   }
 
   return rows.filter((row) => {

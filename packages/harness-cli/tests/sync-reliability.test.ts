@@ -8,6 +8,7 @@ import * as zlib from 'node:zlib'
 import {
   DiskSpoolStore,
   FileCursorStore,
+  HarnessRegistry,
   resolveReporterPaths,
   sanitizeTurnPayload,
   updateStoredConfig,
@@ -17,6 +18,7 @@ import {
 } from '@toktaken/harness-core'
 import type { TelemetryTurnIngestInput as Turn } from '@toktaken/shared'
 import { createDefaultHarnessRegistry } from '../src/registry.js'
+import { runHook } from '../src/hook.js'
 import { runHistoricalSync, type RunHistoricalSyncOptions } from '../src/sync-runner.js'
 
 const recent = '2026-01-02T00:00:00.000Z'
@@ -630,4 +632,61 @@ test('a deferred backlog item holds the same session even if its newer turn succ
   assert.equal(result.flushSummary?.deferred, 1)
   assert.equal(await f.cursors.getSession('pi', 'same'), null)
   assert.ok(await f.cursors.getSession('pi', 'other'))
+})
+
+test('runHook with all upstreams disabled does not advance cursor so sync recovers after re-enabling', async (t) => {
+  const f = await setup(t)
+  await upsertUpstreamConfig(
+    { name: 'default', apiUrl: 'https://primary.test', deviceKey: key, enabled: false },
+    f.paths
+  )
+
+  const inputTurn = turn('hook-sess-1', 'hook-turn-1')
+  const registry = new HarnessRegistry()
+  const hookAdapter: HarnessAdapter = {
+    ...adapterFor([inputTurn]),
+    id: 'pi',
+    async handleHook() {
+      return {
+        turns: [inputTurn],
+        cursorUpdates: [
+          {
+            sessionId: inputTurn.sessionId,
+            lastStepIndex: 1,
+            lastTurnId: inputTurn.turnId,
+            updatedAt: recent,
+          },
+        ],
+        stdoutJson: {},
+      }
+    },
+  }
+  registry.register(hookAdapter)
+
+  let out = ''
+  const exitCode = await runHook({
+    argv: ['hook', 'pi', 'Stop'],
+    paths: f.paths,
+    env: {},
+    registry,
+    stdinText: '{}',
+    stdout: (chunk) => {
+      out += chunk
+    },
+  })
+  assert.equal(exitCode, 0)
+  assert.equal(out.trim(), '{}')
+  assert.equal(await f.spool.count(), 0)
+  assert.equal(await f.cursors.getSession('pi', inputTurn.sessionId), null)
+
+  // Re-enable upstream and run normal sync -> turn is recovered cleanly without data loss
+  await upsertUpstreamConfig(
+    { name: 'default', apiUrl: 'https://primary.test', deviceKey: key, enabled: true },
+    f.paths
+  )
+  const recovered = await f.sync(hookAdapter)
+  assert.equal(recovered.exitCode, 0)
+  assert.equal(recovered.totalTurns, 1)
+  assert.equal(f.seen.size, 1)
+  assert.equal((await f.cursors.getSession('pi', inputTurn.sessionId))?.lastStepIndex, 0)
 })

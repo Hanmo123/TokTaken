@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { withFileLock } from './file-lock.js'
 import type { CursorStoreLike, HarnessCursorState, HarnessId, SessionCursor } from './types.js'
 
 export const DEFAULT_MAX_SESSIONS_PER_HARNESS = 50_000
@@ -48,30 +49,34 @@ export class FileCursorStore implements CursorStoreLike {
   /** Discard stale file offsets without undoing a newer concurrent hook commit. */
   async resetSessions(harness: HarnessId, stale: readonly SessionCursor[]): Promise<void> {
     if (!stale.length) return
-    const state = await this.readStateFromDisk(harness)
-    let changed = false
-    for (const cursor of stale) {
-      const live = state.sessions[cursor.sessionId]
-      if (live?.lastStepIndex !== cursor.lastStepIndex || live.updatedAt !== cursor.updatedAt)
-        continue
-      delete state.sessions[cursor.sessionId]
-      changed = true
-    }
-    if (changed) await this.writeState(harness, state)
+    await withFileLock(`${this.filePathFor(harness)}.lock`, async () => {
+      const state = await this.readStateFromDisk(harness)
+      let changed = false
+      for (const cursor of stale) {
+        const live = state.sessions[cursor.sessionId]
+        if (live?.lastStepIndex !== cursor.lastStepIndex || live.updatedAt !== cursor.updatedAt)
+          continue
+        delete state.sessions[cursor.sessionId]
+        changed = true
+      }
+      if (changed) await this.writeState(harness, state)
+    })
   }
 
   async setSessions(harness: HarnessId, cursors: readonly SessionCursor[]): Promise<void> {
     if (cursors.length === 0) return
-    // Always read fresh from disk before read-modify-write so concurrent hook processes never lose updates.
-    const state = await this.readStateFromDisk(harness)
-    for (const cursor of cursors) {
-      const existing = state.sessions[cursor.sessionId]
-      if (!existing || cursor.lastStepIndex >= existing.lastStepIndex) {
-        state.sessions[cursor.sessionId] = cursor
+    // Serialize read-modify-write across concurrent hook processes via an exclusive lock.
+    await withFileLock(`${this.filePathFor(harness)}.lock`, async () => {
+      const state = await this.readStateFromDisk(harness)
+      for (const cursor of cursors) {
+        const existing = state.sessions[cursor.sessionId]
+        if (!existing || cursor.lastStepIndex >= existing.lastStepIndex) {
+          state.sessions[cursor.sessionId] = cursor
+        }
       }
-    }
-    this.pruneOldSessions(state)
-    await this.writeState(harness, state)
+      this.pruneOldSessions(state)
+      await this.writeState(harness, state)
+    })
   }
 
   private filePathFor(harness: HarnessId): string {

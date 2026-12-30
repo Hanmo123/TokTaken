@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import os from 'node:os'
@@ -10,9 +11,12 @@ import type { TelemetryTurnIngestInput as Turn } from '@toktaken/shared'
 import { WebSocketServer } from 'ws'
 import {
   DiskSpoolStore,
+  FileCursorStore,
   FlushRun,
   IngestHttpError,
+  inspectDeadLetters,
   loadReporterConfig,
+  repairDeadLetters,
   resolveReporterPaths,
   retryAfterMs,
   sanitizeTurnPayload,
@@ -91,7 +95,7 @@ async function setup(t: TestContext, multi = false) {
   const reporter = (fetchImpl: typeof fetch) =>
     new TelemetryReporter({ config, spool, logger, fetchImpl })
   const dead = () => readdir(paths.deadLetterDir).catch(() => [])
-  return { config, spool, reporter, dead }
+  return { config, paths, spool, reporter, dead }
 }
 
 for (const status of [400, 422, 500]) {
@@ -594,4 +598,158 @@ test('trims non-NUL whitespace IDs to match API validation while keeping NUL IDs
   })
   assert.ok(nulOnly.sessionId.startsWith(':h:') && !nulOnly.sessionId.includes('\0'))
   assert.ok(nulOnly.turnId.startsWith(':h:') && nulOnly.turnId !== nulOnly.sessionId)
+})
+
+test('spool capacity backpressure rejects excess turns without deleting unconfirmed files', async (t) => {
+  const homeDir = await mkdtemp(path.join(os.tmpdir(), 'spool-cap-'))
+  t.after(() => rm(homeDir, { recursive: true, force: true }))
+  const paths = resolveReporterPaths({ homeDir, env: {} })
+  const spool = new DiskSpoolStore({
+    spoolDir: paths.spoolDir,
+    deadLetterDir: paths.deadLetterDir,
+    maxEntries: 2,
+  })
+  const config = await loadReporterConfig({
+    paths,
+    env: { TOKTAKEN_API_URL: 'https://primary.test', TOKTAKEN_DEVICE_KEY: 'tt_dev_abcdefgh' },
+  })
+  const reporter = new TelemetryReporter({ config, spool, logger, fetchImpl: transport(() => undefined) })
+
+  const rejectedIds: string[] = []
+  const batch = turns(3)
+  const stored = await spool.enqueueBatch(batch, {
+    targetUpstreams: ['default'],
+    onRejected: (payload, reason) => {
+      assert.equal(reason, 'spool_full')
+      rejectedIds.push(payload.turnId)
+    },
+  })
+  assert.equal(stored.length, 2)
+  assert.deepEqual(rejectedIds, ['turn-2'])
+
+  // Original unconfirmed turns 0 and 1 remain intact on disk; turn 2 was never silently evicted over them.
+  const onDisk = await spool.list()
+  assert.deepEqual(
+    onDisk.map((e) => e.payload.turnId).sort(),
+    ['turn-0', 'turn-1']
+  )
+
+  // Updating an existing pending turn while at capacity still succeeds via deduplication.
+  const dedup = await reporter.enqueueTurnsDetailed([batch[0]!, batch[2]!])
+  assert.equal(dedup.queued, 1)
+  assert.equal(dedup.rejected, 1)
+  assert.equal(dedup.persistedTurnKeys.size, 1)
+
+  // Once resolved entries are drained, new turns can be enqueued cleanly.
+  assert.equal((await reporter.flush()).sent, 2)
+  const afterDrain = await reporter.enqueueTurnsDetailed([batch[2]!])
+  assert.equal(afterDrain.queued, 1)
+  assert.equal(afterDrain.rejected, 0)
+  assert.equal((await reporter.flush()).sent, 1)
+})
+
+test('spool deduplication distinguishes colon-boundary sessionId/turnId pairs and still reads legacy hashes', async (t) => {
+  const f = await setup(t)
+  const turnA: Turn = { ...turns(1)[0]!, sessionId: 'x:y', turnId: 'z' }
+  const turnB: Turn = { ...turns(1)[0]!, sessionId: 'x', turnId: 'y:z' }
+
+  const stored = await f.spool.enqueueBatch([turnA, turnB], { targetUpstreams: ['default'] })
+  assert.equal(stored.length, 2)
+  assert.notEqual(stored[0]!.id, stored[1]!.id)
+
+  const entries = await f.spool.list()
+  assert.equal(entries.length, 2)
+  assert.deepEqual(
+    entries.map((e) => `${e.payload.sessionId}|${e.payload.turnId}`).sort(),
+    ['x:y|z', 'x|y:z']
+  )
+
+  // Re-enqueuing turnA deduplicates into turnA's file without colliding with turnB
+  const dedupA = await f.spool.enqueueBatch([turnA], { targetUpstreams: ['default'] })
+  assert.equal(dedupA.length, 1)
+  assert.equal(dedupA[0]!.id, stored[0]!.id)
+  assert.equal((await f.spool.list()).length, 2)
+
+  // Legacy pre-upgrade colon-delimited filename is still recognized by enqueueBatch and dead-letter repair
+  const legacyTurn: Turn = { ...turns(1)[0]!, sessionId: 'legacy-s', turnId: 'legacy-t' }
+  const legacyHash = createHash('sha256')
+    .update(`pi:${legacyTurn.sessionId}:${legacyTurn.turnId}`)
+    .digest('hex')
+    .slice(0, 16)
+  const legacyFile = path.join(f.paths.spoolDir, `0000000000001-${legacyHash}.json`)
+  await writeFile(
+    legacyFile,
+    JSON.stringify({
+      id: `0000000000001-${legacyHash}`,
+      createdAt: '2026-01-02T00:00:00.000Z',
+      attempts: 0,
+      payload: legacyTurn,
+      deliveries: { default: { status: 'pending', attempts: 0 } },
+    }),
+    'utf8'
+  )
+
+  const merged = await f.spool.enqueueBatch([legacyTurn], { targetUpstreams: ['default'] })
+  assert.equal(merged.length, 1)
+  assert.equal(merged[0]!.id, `0000000000001-${legacyHash}`)
+
+  // Dead-letter record matching the legacy active spool file merges cleanly without duplicating it
+  await mkdir(f.paths.deadLetterDir, { recursive: true })
+  await writeFile(
+    path.join(f.paths.deadLetterDir, 'dead-legacy.json'),
+    JSON.stringify({
+      id: 'dead-legacy',
+      createdAt: '2026-01-02T00:00:00.000Z',
+      attempts: 1,
+      lastError: 'HTTP 422',
+      payload: legacyTurn,
+      deliveries: { default: { status: 'dropped', attempts: 1, lastError: 'HTTP 422' } },
+    }),
+    'utf8'
+  )
+  const diag = await inspectDeadLetters({ paths: f.paths, upstreams: f.config.upstreams })
+  assert.equal(diag.totalFiles, 1)
+  const repair = await repairDeadLetters({ paths: f.paths, upstreams: f.config.upstreams })
+  assert.equal(repair.repaired, 1)
+  assert.equal((await f.spool.list()).length, 3)
+})
+
+test('concurrent FileCursorStore writes preserve all sessions without clobbering or regressing', async (t) => {
+  const homeDir = await mkdtemp(path.join(os.tmpdir(), 'cursor-lock-'))
+  t.after(() => rm(homeDir, { recursive: true, force: true }))
+  const paths = resolveReporterPaths({ homeDir, env: {} })
+
+  const writers = Array.from({ length: 16 }, (_, idx) => {
+    const store = new FileCursorStore(paths.cursorDir)
+    return store.setSessions('codex', [
+      {
+        sessionId: `sess-${idx}`,
+        lastStepIndex: idx + 1,
+        lastTurnId: `turn-${idx}`,
+        updatedAt: '2026-01-02T00:00:00.000Z',
+      },
+    ])
+  })
+  await Promise.all(writers)
+
+  const reader = new FileCursorStore(paths.cursorDir)
+  const snap = await reader.snapshot('codex')
+  assert.equal(Object.keys(snap).length, 16)
+  for (let idx = 0; idx < 16; idx += 1) {
+    assert.equal(snap[`sess-${idx}`]?.lastStepIndex, idx + 1)
+  }
+
+  // Concurrent updates on the SAME session never regress a higher step index
+  await Promise.all([
+    new FileCursorStore(paths.cursorDir).setSessions('codex', [
+      { sessionId: 'sess-race', lastStepIndex: 10, lastTurnId: 't10', updatedAt: '2026-01-02T00:00:00.000Z' },
+    ]),
+    new FileCursorStore(paths.cursorDir).setSessions('codex', [
+      { sessionId: 'sess-race', lastStepIndex: 3, lastTurnId: 't3', updatedAt: '2026-01-02T00:00:00.000Z' },
+    ]),
+    new FileCursorStore(paths.cursorDir).setSessions('codex', [
+      { sessionId: 'sess-race', lastStepIndex: 7, lastTurnId: 't7', updatedAt: '2026-01-02T00:00:00.000Z' },
+    ]),
+  ])
+  assert.equal((await reader.getSession('codex', 'sess-race'))?.lastStepIndex, 10)
 })

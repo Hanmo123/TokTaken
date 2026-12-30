@@ -32,6 +32,7 @@ export async function runHook(options: CliRunOptions): Promise<number> {
       loadReporterConfig,
       RelayClient,
       resolveReporterPaths,
+      sanitizedTurnIdentity,
       TelemetryReporter,
     } = await import('@toktaken/harness-core/hook')
     const { env = process.env, fetchImpl, stdinText: stdinOverride } = options
@@ -83,9 +84,29 @@ export async function runHook(options: CliRunOptions): Promise<number> {
           logger,
           ...(fetchImpl ? { fetchImpl } : {}),
         })
-        const queued = await reporter.enqueueTurns(hookOutput.turns)
-        if (hookOutput.cursorUpdates && hookOutput.cursorUpdates.length > 0) {
-          await cursorStore.setSessions(adapter.id, hookOutput.cursorUpdates)
+        const { queued, persistedTurnKeys } = await reporter.enqueueTurnsDetailed(hookOutput.turns)
+        if (queued > 0 && hookOutput.cursorUpdates && hookOutput.cursorUpdates.length > 0) {
+          const failedSessions = new Set<string>()
+          const persistedSessions = new Set<string>()
+          for (const turn of hookOutput.turns) {
+            const id = sanitizedTurnIdentity(turn)
+            const turnKey = JSON.stringify([id.harness, id.sessionId, id.turnId])
+            if (persistedTurnKeys.has(turnKey)) {
+              persistedSessions.add(turn.sessionId)
+              persistedSessions.add(id.sessionId)
+            } else {
+              failedSessions.add(turn.sessionId)
+              failedSessions.add(id.sessionId)
+            }
+          }
+          const readyCursors = hookOutput.cursorUpdates.filter((cursor) => {
+            const parent = cursor.sessionId.split(/:(?:agent|subagent|source):/, 1)[0]!
+            if (failedSessions.has(cursor.sessionId) || failedSessions.has(parent)) return false
+            return persistedSessions.has(cursor.sessionId) || persistedSessions.has(parent)
+          })
+          if (readyCursors.length > 0) {
+            await cursorStore.setSessions(adapter.id, readyCursors)
+          }
         }
 
         if (queued > 0) {
