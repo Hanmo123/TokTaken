@@ -15,13 +15,21 @@ import type {
   TelemetryTurnIngestRecord,
   TelemetryTurnIngestResponse,
 } from '@toktaken/shared'
+import { nanoUsdToUsd } from '@toktaken/shared'
 import type { AuthenticatedDeviceContext } from '#dtos/device_dto'
 import ModelPricingService from '#services/model_pricing_service'
 import {
   TelemetryStoreContract,
+  type RealtimeSeedCursor,
+  type RealtimeSeedQueryOptions,
   type RealtimeSeedRecord,
 } from '#telemetry/contracts/telemetry_store_contract'
 import MemoryRealtimeTelemetryStore from '#telemetry/realtime/memory_realtime_store'
+import type { RealtimeBucketChange } from '#telemetry/realtime/realtime_store_contract'
+import {
+  formatProjectRankingLabel,
+  normalizeProjectRankingKey,
+} from '#services/realtime_ranking_aggregator'
 
 const MINUTE_MS = 60_000
 
@@ -125,7 +133,502 @@ class SeedableTelemetryStore extends TelemetryStoreContract {
   }
 }
 
+interface ReferenceRequest {
+  deviceId: string
+  ownerUserId: number
+  requestId: string
+  occurredAtMs: number
+  projectKey: string
+  totalTokens: number
+  costNanoUsd: number
+  authoritative: boolean
+}
+
+function buildReferenceSnapshot(
+  entries: Iterable<ReferenceRequest>,
+  userIds: readonly number[],
+  mode: 'personal' | 'organization',
+  nowMs: number,
+  deviceNames: ReadonlyMap<string, string>,
+  memberNames: ReadonlyMap<number, string>
+) {
+  const minuteStart = Math.floor(nowMs / MINUTE_MS) * MINUTE_MS
+  const from = minuteStart - 29 * MINUTE_MS
+  const all = [...entries].filter(
+    (entry) =>
+      userIds.includes(entry.ownerUserId) &&
+      entry.occurredAtMs >= from &&
+      entry.occurredAtMs < minuteStart + MINUTE_MS
+  )
+  const minute = new Map<number, { tokens: number; cost: number; requests: number }>()
+  const primary = new Map<string, Map<number, { tokens: number; cost: number }>>()
+  const projects = new Map<string, Map<number, { tokens: number; cost: number }>>()
+  for (const entry of all) {
+    const bucket = Math.floor(entry.occurredAtMs / MINUTE_MS) * MINUTE_MS
+    const total = minute.get(bucket) ?? { tokens: 0, cost: 0, requests: 0 }
+    total.tokens += entry.totalTokens
+    total.cost += entry.costNanoUsd
+    total.requests++
+    minute.set(bucket, total)
+    const key = mode === 'personal' ? entry.deviceId : String(entry.ownerUserId)
+    const primaryByMinute = primary.get(key) ?? new Map()
+    const primaryAcc = primaryByMinute.get(bucket) ?? { tokens: 0, cost: 0 }
+    primaryAcc.tokens += entry.totalTokens
+    primaryAcc.cost += entry.costNanoUsd
+    primaryByMinute.set(bucket, primaryAcc)
+    primary.set(key, primaryByMinute)
+    if (mode === 'personal') {
+      const projectByMinute = projects.get(entry.projectKey) ?? new Map()
+      const projectAcc = projectByMinute.get(bucket) ?? { tokens: 0, cost: 0 }
+      projectAcc.tokens += entry.totalTokens
+      projectAcc.cost += entry.costNanoUsd
+      projectByMinute.set(bucket, projectAcc)
+      projects.set(entry.projectKey, projectByMinute)
+    }
+  }
+  const rankings = (
+    source: Map<string, Map<number, { tokens: number; cost: number }>>,
+    label: (key: string) => string
+  ) => {
+    const rows = []
+    for (const [key, byMinute] of source) {
+      const ordered = [...byMinute.entries()]
+        .filter(([, acc]) => acc.tokens > 0)
+        .sort((a, b) => a[0] - b[0])
+      if (!ordered.length) continue
+      const tokens = ordered.map(([, acc]) => acc.tokens)
+      const costs = ordered.map(([, acc]) => nanoUsdToUsd(acc.cost))
+      const median = (values: number[]) => {
+        const sorted = [...values].sort((a, b) => a - b)
+        const mid = Math.floor(sorted.length / 2)
+        return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2
+      }
+      rows.push({
+        key,
+        label: label(key),
+        activeMinutes: ordered.length,
+        lastBucketStart: new Date(ordered.at(-1)![0]).toISOString(),
+        latestTokens: tokens.at(-1)!,
+        medianTokens: Math.round(median(tokens)),
+        maxTokens: Math.max(...tokens),
+        latestCostUsd: Math.round(costs.at(-1)! * 10_000) / 10_000,
+        medianCostUsd: Math.round(median(costs) * 10_000) / 10_000,
+        maxCostUsd: Math.round(Math.max(...costs) * 10_000) / 10_000,
+      })
+    }
+    return rows.sort(
+      (a, b) =>
+        b.latestTokens - a.latestTokens ||
+        b.lastBucketStart.localeCompare(a.lastBucketStart) ||
+        a.label.localeCompare(b.label)
+    )
+  }
+  const points = Array.from({ length: 30 }, (_, index) => {
+    const bucketStart = from + index * MINUTE_MS
+    const acc = minute.get(bucketStart)
+    return {
+      bucketStart: new Date(bucketStart).toISOString(),
+      totalTokens: acc?.tokens ?? 0,
+      estimatedCostUsd: nanoUsdToUsd(acc?.cost ?? 0),
+      turnCount: 0,
+      requestCount: acc?.requests ?? 0,
+    }
+  })
+  const totalTokens = all.reduce((sum, entry) => sum + entry.totalTokens, 0)
+  const totalCost = all.reduce((sum, entry) => sum + entry.costNanoUsd, 0)
+  const response = {
+    generatedAt: new Date(nowMs).toISOString(),
+    windowMinutes: 30,
+    points,
+    totals: {
+      totalTokens,
+      estimatedCostUsd: nanoUsdToUsd(totalCost),
+      turnCount: 0,
+      requestCount: all.length,
+    },
+    rankings:
+      mode === 'personal'
+        ? {
+            devices: rankings(primary, (key) => deviceNames.get(key) ?? key.slice(0, 8)),
+            projects: rankings(projects, (key) => formatProjectRankingLabel(key)),
+          }
+        : { members: rankings(primary, (key) => memberNames.get(Number(key)) ?? `成员 #${key}`) },
+  }
+  return response
+}
+
+function applyBucketPayload(
+  baseline: {
+    buckets: [string, string, number, number, number, number][]
+    labels: [string, string, string | null][]
+  },
+  patch: {
+    buckets: [string, string, number, number, number, number][]
+    labels: [string, string, string | null][]
+  }
+) {
+  const buckets = new Map(baseline.buckets.map((row) => [`${row[0]}\0${row[1]}\0${row[2]}`, row]))
+  const labels = new Map(baseline.labels.map((row) => [`${row[0]}\0${row[1]}`, row]))
+  for (const row of patch.buckets) {
+    const key = `${row[0]}\0${row[1]}\0${row[2]}`
+    if (row[3] === 0 && row[4] === 0 && row[5] === 0) buckets.delete(key)
+    else buckets.set(key, row)
+  }
+  for (const row of patch.labels) {
+    const key = `${row[0]}\0${row[1]}`
+    if (row[2] === null) labels.delete(key)
+    else labels.set(key, row)
+  }
+  return {
+    buckets: [...buckets.values()].sort((a, b) => {
+      const order: Record<string, number> = { total: 0, device: 1, project: 2, member: 3 }
+      return order[a[0]]! - order[b[0]]! || a[1].localeCompare(b[1]) || a[2] - b[2]
+    }),
+    labels: [...labels.values()].sort((a, b) =>
+      `${a[0]}\0${a[1]}`.localeCompare(`${b[0]}\0${b[1]}`)
+    ),
+  }
+}
+
 test.group('MemoryRealtimeTelemetryStore', () => {
+  test('bucket updates are absolute, retract old groups, and equal a fresh sparse baseline', ({
+    assert,
+  }) => {
+    const store = new MemoryRealtimeTelemetryStore(new ModelPricingService(), {
+      sweepIntervalMs: 0,
+    })
+    const nowMs = Date.parse('2026-12-28T16:12:25.000Z')
+    const aliceDevice = makeDevice('alice-bucket-device', 71, 'Alice Mac')
+    const bobDevice = makeDevice('bob-bucket-device', 72, 'Bob Linux')
+    store.ingestRealtime(
+      {
+        projectKey: 'project-old',
+        requests: [
+          {
+            requestId: 'bucket-request',
+            model: 'gpt-5',
+            inputTokens: 1000,
+            outputTokens: 0,
+            occurredAt: nowMs - MINUTE_MS,
+          },
+        ],
+      },
+      aliceDevice,
+      nowMs
+    )
+    store.ingestRealtime(
+      {
+        projectKey: 'bob-private-project',
+        requests: [
+          {
+            requestId: 'bob-request',
+            model: 'gpt-5',
+            inputTokens: 400,
+            outputTokens: 0,
+            occurredAt: nowMs,
+          },
+        ],
+      },
+      bobDevice,
+      nowMs
+    )
+
+    const devices = [
+      { id: aliceDevice.deviceId, name: aliceDevice.name },
+      { id: bobDevice.deviceId, name: bobDevice.name },
+    ]
+    const members = [
+      { userId: 71, displayName: 'Alice' },
+      { userId: 72, displayName: 'Bob' },
+    ]
+    const personalBaseline = store.buildPersonalBucketSnapshot(71, [devices[0]!], nowMs)
+    const organizationBaseline = store.buildOrganizationBucketSnapshot(members, nowMs)
+    const dirty: Array<RealtimeBucketChange[]> = []
+    const unsubscribe = store.onUsersDirty((_users, changes) => {
+      dirty.push([...(changes ?? [])])
+    })
+
+    store.ingestRealtime(
+      {
+        projectKey: 'project-new',
+        requests: [
+          {
+            requestId: 'bucket-request',
+            model: 'gpt-5',
+            inputTokens: 1600,
+            outputTokens: 0,
+            occurredAt: nowMs,
+          },
+        ],
+      },
+      aliceDevice,
+      nowMs
+    )
+    unsubscribe()
+
+    const changes = dirty.flat()
+    const personalDelta = store.buildPersonalBucketDelta(71, [devices[0]!], changes, nowMs)
+    const organizationDelta = store.buildOrganizationBucketDelta(members, changes, nowMs)
+    assert.isTrue(
+      personalDelta.buckets.some(
+        (row) => row[0] === 'project' && row[1] === 'project-old' && row[3] === 0
+      )
+    )
+    assert.isTrue(
+      personalDelta.buckets.some(
+        (row) => row[0] === 'project' && row[1] === 'project-new' && row[3] === 1600
+      )
+    )
+    assert.isTrue(personalDelta.labels.some((row) => row[1] === 'project-old' && row[2] === null))
+    assert.isTrue(
+      organizationDelta.buckets.every((row) => row[0] === 'total' || row[0] === 'member')
+    )
+    assert.notInclude(JSON.stringify(organizationDelta), 'project-new')
+    assert.notInclude(JSON.stringify(organizationDelta), aliceDevice.deviceId)
+    assert.deepEqual(
+      applyBucketPayload(personalBaseline, personalDelta),
+      store.buildPersonalBucketSnapshot(71, [devices[0]!], nowMs)
+    )
+    assert.deepEqual(
+      applyBucketPayload(organizationBaseline, organizationDelta),
+      store.buildOrganizationBucketSnapshot(members, nowMs)
+    )
+    store.dispose()
+  })
+
+  test('paged cold hydration keeps equal timestamps, retries failed pages, and preserves absolute seed order', async ({
+    assert,
+  }) => {
+    const nowMs = Date.parse('2026-12-28T14:20:00.000Z')
+    const occurredAt = nowMs - MINUTE_MS
+    const seeds: RealtimeSeedRecord[] = Array.from({ length: 7 }, (_, index) => ({
+      deviceId: `device-${index}`,
+      ownerUserId: 31,
+      requestId: `request-${index}`,
+      sessionId: `session-${index % 2}`,
+      turnId: `turn-${index % 3}`,
+      occurredAt,
+      projectKey: index % 2 === 0 ? 'shared-project' : 'other-project',
+      harness: 'codex',
+      model: 'gpt-5',
+      totalTokens: index + 1,
+      costNanoUsd: (index + 1) * 100_000,
+    }))
+    let calls = 0
+    let failSecondPageOnce = true
+    const cursorFor = (seed: RealtimeSeedRecord): RealtimeSeedCursor => ({
+      occurredAt: new Date(seed.occurredAt).toISOString(),
+      deviceId: seed.deviceId,
+      sessionId: seed.sessionId ?? '',
+      turnId: seed.turnId ?? '',
+      requestId: seed.requestId,
+    })
+    const compare = (left: RealtimeSeedCursor, right: RealtimeSeedCursor) => {
+      const time = Date.parse(left.occurredAt) - Date.parse(right.occurredAt)
+      if (time) return time
+      for (const field of ['deviceId', 'sessionId', 'turnId', 'requestId'] as const) {
+        const result = left[field].localeCompare(right[field])
+        if (result) return result
+      }
+      return 0
+    }
+    class PagedSeedStore extends SeedableTelemetryStore {
+      override async queryRecentRealtimeSeeds(
+        _sinceIso: string,
+        options: RealtimeSeedQueryOptions = {}
+      ): Promise<RealtimeSeedRecord[]> {
+        calls++
+        if (failSecondPageOnce && options.after) {
+          failSecondPageOnce = false
+          throw new Error('temporary page failure')
+        }
+        const ordered = [...seeds].sort((a, b) => -compare(cursorFor(a), cursorFor(b)))
+        const remaining = options.after
+          ? ordered.filter((seed) => compare(cursorFor(seed), options.after!) < 0)
+          : ordered
+        return remaining.slice(0, (options.limit ?? 2) + 1)
+      }
+    }
+    const store = new MemoryRealtimeTelemetryStore(new ModelPricingService(), {
+      sweepIntervalMs: 0,
+      seedPageSize: 2,
+    })
+    const backing = new PagedSeedStore()
+    await assert.rejects(() => store.ensureHydrated(backing, nowMs), /temporary page failure/)
+    assert.equal(store.buildPersonalSnapshot(31, [], nowMs).totals.totalTokens, 13)
+    await store.ensureHydrated(backing, nowMs)
+    assert.equal(store.buildPersonalSnapshot(31, [], nowMs).totals.totalTokens, 28)
+    assert.equal(store.buildPersonalSnapshot(31, [], nowMs).totals.requestCount, 7)
+    assert.equal(calls, 6)
+    store.dispose()
+  })
+
+  test('incremental aggregates equal a full request-map rebuild after corrections, privacy scopes, deletion, and idle expiry', ({
+    assert,
+  }) => {
+    const pricing = new ModelPricingService()
+    const store = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
+    const nowMs = Date.parse('2026-12-28T13:40:35.000Z')
+    const aliceA = makeDevice('alice-device-a', 1, 'Alice Desktop')
+    const aliceB = makeDevice('alice-device-b', 1, 'Alice Laptop')
+    const bobA = makeDevice('bob-device-a', 2, 'Bob Private Device')
+    const reference = new Map<string, ReferenceRequest>()
+    const deviceNames = new Map([
+      [aliceA.deviceId, aliceA.name],
+      [aliceB.deviceId, aliceB.name],
+      [bobA.deviceId, bobA.name],
+    ])
+    const memberNames = new Map([
+      [1, 'Alice'],
+      [2, 'Bob'],
+    ])
+    const key = (deviceId: string, requestId: string) => `${deviceId}\0${requestId}`
+    const ingest = (
+      device: AuthenticatedDeviceContext,
+      requestId: string,
+      occurredAt: number,
+      projectKey: string,
+      inputTokens: number,
+      outputTokens: number
+    ) => {
+      store.ingestRealtime(
+        {
+          projectKey,
+          requests: [{ requestId, model: 'gpt-5', occurredAt, inputTokens, outputTokens }],
+        },
+        device,
+        nowMs
+      )
+      const existing = reference.get(key(device.deviceId, requestId))
+      if (existing?.authoritative) return
+      const usage = { inputTokens, outputTokens, cacheReadTokens: 0, cacheWriteTokens: 0 }
+      const costNanoUsd = pricing.estimateUsageCostNano('gpt-5', usage).costNanoUsd
+      reference.set(key(device.deviceId, requestId), {
+        deviceId: device.deviceId,
+        ownerUserId: device.ownerUserId,
+        requestId,
+        occurredAtMs: occurredAt,
+        projectKey: normalizeProjectRankingKey(projectKey),
+        totalTokens: inputTokens + outputTokens,
+        costNanoUsd,
+        authoritative: false,
+      })
+    }
+    const verify = (at: number) => {
+      for (const [entryKey, entry] of reference) {
+        if (entry.occurredAtMs < at - 35 * MINUTE_MS) reference.delete(entryKey)
+      }
+      const expectedPersonal = buildReferenceSnapshot(
+        reference.values(),
+        [1],
+        'personal',
+        at,
+        deviceNames,
+        memberNames
+      )
+      const actualPersonal = store.buildPersonalSnapshot(
+        1,
+        [
+          { id: aliceA.deviceId, name: aliceA.name },
+          { id: aliceB.deviceId, name: aliceB.name },
+        ],
+        at
+      )
+      assert.deepEqual(actualPersonal, expectedPersonal)
+      const expectedOrganization = buildReferenceSnapshot(
+        reference.values(),
+        [1, 2],
+        'organization',
+        at,
+        deviceNames,
+        memberNames
+      )
+      const actualOrganization = store.buildOrganizationSnapshot(
+        [
+          { userId: 1, displayName: 'Alice' },
+          { userId: 2, displayName: 'Bob' },
+        ],
+        at
+      )
+      assert.deepEqual(actualOrganization, expectedOrganization)
+      assert.isUndefined(actualOrganization.rankings.devices)
+      assert.isUndefined(actualOrganization.rankings.projects)
+      assert.notInclude(JSON.stringify(actualOrganization), aliceA.deviceId)
+      assert.notInclude(JSON.stringify(actualOrganization), 'private-project')
+    }
+
+    ingest(aliceA, 'request-1', nowMs - 3 * MINUTE_MS, 'project-alpha', 1000, 200)
+    ingest(aliceA, 'request-2', nowMs - 2 * MINUTE_MS, 'private-project', 400, 50)
+    ingest(aliceB, 'request-3', nowMs - MINUTE_MS, 'project-alpha', 900, 100)
+    ingest(bobA, 'request-4', nowMs, 'bob-secret', 700, 70)
+    verify(nowMs)
+
+    // Durable hydration corrects identity, minute, project grouping, tokens, and materialized cost.
+    store.seedRequests(
+      [
+        {
+          deviceId: aliceA.deviceId,
+          ownerUserId: 1,
+          requestId: 'request-1',
+          occurredAt: nowMs - 10_000,
+          projectKey: 'project-beta',
+          harness: 'codex',
+          model: 'gpt-5',
+          totalTokens: 1600,
+          costNanoUsd: 18_000_000,
+        },
+      ],
+      nowMs
+    )
+    reference.set(key(aliceA.deviceId, 'request-1'), {
+      deviceId: aliceA.deviceId,
+      ownerUserId: 1,
+      requestId: 'request-1',
+      occurredAtMs: nowMs - 10_000,
+      projectKey: 'project-beta',
+      totalTokens: 1600,
+      costNanoUsd: 18_000_000,
+      authoritative: true,
+    })
+    verify(nowMs)
+
+    // Replaying the persisted seed is idempotent, and stale live updates cannot beat it.
+    store.seedRequests(
+      [
+        {
+          deviceId: aliceA.deviceId,
+          ownerUserId: 1,
+          requestId: 'request-1',
+          occurredAt: nowMs - 10_000,
+          projectKey: 'project-beta',
+          harness: 'codex',
+          model: 'gpt-5',
+          totalTokens: 1600,
+          costNanoUsd: 18_000_000,
+        },
+      ],
+      nowMs
+    )
+    ingest(aliceA, 'request-1', nowMs - 3 * MINUTE_MS, 'project-alpha', 5000, 5000)
+    verify(nowMs)
+
+    // A live in-flight request moves across minute and project, retracting both old cells.
+    ingest(aliceA, 'request-2', nowMs - 30_000, 'project-gamma', 1400, 200)
+    ingest(aliceA, 'request-2', nowMs - 30_000, 'project-gamma', 1400, 200)
+    verify(nowMs)
+
+    store.evictByDevice(aliceA.deviceId)
+    for (const [entryKey, entry] of reference) {
+      if (entry.deviceId === aliceA.deviceId) reference.delete(entryKey)
+    }
+    verify(nowMs)
+
+    // Idle wall-clock movement slides the view, then sweeps all records past retention.
+    verify(nowMs + 31 * MINUTE_MS)
+    verify(nowMs + 36 * MINUTE_MS)
+    store.dispose()
+  })
+
   test('upserts streaming pulses idempotently by (deviceId, requestId), isolates devices, and notifies dirty users', ({
     assert,
   }) => {
