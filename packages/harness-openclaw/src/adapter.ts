@@ -47,7 +47,7 @@ import {
   readOpenClawConfigFile,
   writeOpenClawConfigFile,
 } from './plugin-config.js'
-import { isSiblingTokTakenHarnessInstalled, readString, sanitizeOpenClawSessionId } from './privacy.js'
+import { isSiblingTokTakenHarnessInstalled, readString, resolveOpenClawSessionId } from './privacy.js'
 import {
   computeOpenClawSessionPrefixDigest,
   extractTurnsFromOpenClawSession,
@@ -357,7 +357,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
 
         if (storedList.length === 0) continue
         const stored = storedList[0]!
-        const safeSessionId = sanitizeOpenClawSessionId(
+        const safeSessionId = resolveOpenClawSessionId(
           stored.session.sessionId,
           stored.session.sessionKey
         )
@@ -438,7 +438,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
         if (scan?.mode === 'skip') {
           const known = scan.previous!.cursors
           const safeFilter = options.sessionId
-            ? sanitizeOpenClawSessionId(options.sessionId)
+            ? resolveOpenClawSessionId(options.sessionId)
             : undefined
           yield sessionBatch(
             options.since,
@@ -481,7 +481,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
 
         for (const session of sessions) {
           if (source.source === 'jsonl' && options.sessionId) {
-            const safeId = sanitizeOpenClawSessionId(
+            const safeId = resolveOpenClawSessionId(
               session.session.sessionId,
               session.session.sessionKey
             )
@@ -530,7 +530,7 @@ export class OpenClawHarnessAdapter implements HarnessAdapter {
     mark?: ScannedSession
     pending: boolean
   }> {
-    const safeSessionId = sanitizeOpenClawSessionId(
+    const safeSessionId = resolveOpenClawSessionId(
       stored.session.sessionId,
       stored.session.sessionKey
     )
@@ -698,7 +698,7 @@ async function readSingleJsonlMatch(
 ): Promise<OpenClawStoredSession[]> {
   const stored = await readOpenClawJsonlSession(filePath, agentId)
   if (!stored) return []
-  const safeId = sanitizeOpenClawSessionId(stored.session.sessionId, stored.session.sessionKey)
+  const safeId = resolveOpenClawSessionId(stored.session.sessionId, stored.session.sessionKey)
   if (stored.session.sessionId === sessionId || safeId === sessionId) {
     return [stored]
   }

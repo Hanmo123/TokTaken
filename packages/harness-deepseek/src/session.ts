@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import * as zlib from 'node:zlib'
 import { elapsedMs, estimateGapMs, type TurnActivity } from '@toktaken/harness-core'
@@ -11,7 +10,6 @@ import {
 import { Execution, type ExecutionData } from './execution.js'
 
 export const id = 'deepseek-harness'
-const hash = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 32)
 const iso = (time: number) => new Date(time).toISOString()
 
 // Each append can introduce another independent Zstandard frame. Some Node
@@ -217,8 +215,8 @@ export async function parseSession(file: string, filter?: string) {
     !header.id
   )
     throw Error('Invalid DSH header')
-  const sessionId = 'dsh-' + hash(header.id)
-  if (filter && filter !== sessionId && filter !== header.id) return
+  const sessionId: string = header.id
+  if (filter && filter !== sessionId) return
   const subagent = header.origin === 'subagent' || header.delegationDepth > 0
   const parts: { seq: number; turn: TelemetryTurnIngestInput }[] = []
   let current: Turn | undefined
@@ -321,7 +319,7 @@ export async function parseSession(file: string, filter?: string) {
         const timing = requestTiming(e, owner.execution.activity, compact?.start)
         const item = request(e, route, subagent, timing)
         if (item) {
-          item.requestId = 'dsh-' + hash(JSON.stringify([header.id, e.seq]))
+          item.requestId = String(e.seq)
           owner.requests.push(item)
           owner.lastRequestSeq = e.seq
         }

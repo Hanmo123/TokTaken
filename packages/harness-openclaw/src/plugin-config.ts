@@ -188,14 +188,10 @@ export default definePluginEntry({
           }
         }
         return created
-      } catch (error) {
+      } catch {
         loadFailed = true
         pendingEvents.length = 0
-        api?.logger?.debug?.(
-          \`TokTaken telemetry runtime unavailable (failed open): \${
-            error instanceof Error ? error.message : String(error)
-          }\`
-        )
+        api?.logger?.debug?.('TokTaken telemetry runtime unavailable')
         return null
       }
     })()
@@ -233,12 +229,8 @@ export default definePluginEntry({
     for (const hookName of REGISTERED_HOOKS) {
       try {
         api.on(hookName, (event, ctx) => dispatch(hookName, event, ctx))
-      } catch (error) {
-        api?.logger?.debug?.(
-          \`TokTaken telemetry: optional hook "\${hookName}" unavailable (\${
-            error instanceof Error ? error.message : String(error)
-          })\`
-        )
+      } catch {
+        api?.logger?.debug?.('TokTaken telemetry: optional hook unavailable')
       }
     }
   },

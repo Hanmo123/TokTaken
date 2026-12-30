@@ -1,9 +1,7 @@
-import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
-  boundIdentifier,
   inferProviderFromModel,
   normalizeModelIdentifier,
   toNonNegativeInt,
@@ -30,11 +28,7 @@ import type {
   OpenClawWhitelistedAgentContext,
 } from './types.js'
 
-const OPAQUE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$/
-const SAFE_ROLE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/
 const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/
-const PHONE_LIKE_RE = /\+?\d{7,}/
-const EMAIL_LIKE_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/
 
 const HUMAN_WAIT_TOOLS = new Set([
   'ask_user',
@@ -110,63 +104,10 @@ export function readTimestampMs(value: unknown): number | undefined {
   return undefined
 }
 
-function shortSha256(value: string, length = 24): string {
-  return createHash('sha256').update(value).digest('hex').slice(0, length)
-}
-
-/**
- * Deterministically hashes an OpenClaw `sessionKey` (which commonly embeds
- * channel/DM user IDs, phone numbers, emails, or account handles).
- * Raw session keys MUST NEVER be logged, spooled, or sent to TokTaken.
- */
-export function hashSessionKey(rawSessionKey: string | undefined): string | undefined {
-  const cleaned = readString(rawSessionKey)
-  if (!cleaned) return undefined
-  return `oc-sk:${shortSha256(cleaned, 24)}`
-}
-
-/**
- * Produces a privacy-safe, deterministic TokTaken `sessionId`.
- *
- * - Keeps opaque session IDs (UUID / alphanumeric slugs with no PII delimiters) verbatim.
- * - Hashes any value containing `:` / `@` / `/` / whitespace / phone-like patterns.
- * - Falls back to a deterministic SHA-256 hash of `sessionKey` (never the raw key).
- */
-export function sanitizeOpenClawSessionId(
-  rawSessionId?: string,
-  rawSessionKey?: string
-): string {
-  const sid = readString(rawSessionId)
-  if (sid) {
-    if (
-      OPAQUE_SESSION_ID_RE.test(sid) &&
-      !PHONE_LIKE_RE.test(sid) &&
-      !EMAIL_LIKE_RE.test(sid)
-    ) {
-      return boundIdentifier(sid, 128)
-    }
-    return `oc-sid:${shortSha256(sid, 24)}`
-  }
-
-  const keyHash = hashSessionKey(rawSessionKey)
-  if (keyHash) {
-    return keyHash
-  }
-
-  return 'oc-unknown-session'
-}
-
-export function sanitizeSubagentRole(rawRole: string | undefined): string | undefined {
-  const cleaned = readString(rawRole)
-  if (!cleaned) return undefined
-  if (
-    SAFE_ROLE_RE.test(cleaned) &&
-    !PHONE_LIKE_RE.test(cleaned) &&
-    !EMAIL_LIKE_RE.test(cleaned)
-  ) {
-    return cleaned.toLowerCase()
-  }
-  return 'subagent'
+// These values are logical IDs only. The delivery boundary HMACs them before persistence.
+export function resolveOpenClawSessionId(rawSessionId?: string, rawSessionKey?: string): string {
+  const key = readString(rawSessionKey)
+  return readString(rawSessionId) ?? (key ? 'oc-sk:' + key : '')
 }
 
 export function sanitizeErrorCode(
@@ -399,7 +340,8 @@ export function extractWhitelistedMessage(raw: unknown): WhitelistedMessageSumma
     role = 'toolResult'
   }
 
-  const id = readString(raw.id) ?? readString(inner.id)
+  // A nested provider message ID is not the persisted OpenClaw entry ID.
+  const id = readString(raw.id)
   const provider = readString(inner.provider) ?? readString(raw.provider)
   const model = readString(inner.model) ?? readString(raw.model)
   const reasoningEffort =

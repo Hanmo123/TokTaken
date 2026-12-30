@@ -1,3 +1,4 @@
+import { transformTurnToV2 } from '@toktaken/harness-core'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -16,7 +17,7 @@ const message = {
   usage: { inputTokens: 2, outputTokens: 3, cacheReadTokens: 10, totalTokens: 15 },
 }
 const base = 1_700_000_000_000
-const legacySession = 'dsh-a5b0b59fcaac0530f94c6009ea5d4e74'
+const logicalSession = 'private-id'
 type Row = [type: string, data?: unknown, offset?: number]
 
 function streamed(start: number, end: number) {
@@ -101,7 +102,10 @@ test(
       cacheReadTokens: 10,
       cacheWriteTokens: 0,
     })
-    assert.doesNotMatch(JSON.stringify(result), /private/)
+    assert.doesNotMatch(JSON.stringify(result), /private prompt/)
+    const wire = result.turns.map((turn) => transformTurnToV2(turn, Buffer.alloc(32)))
+    assert.ok(wire.every((r) => r.ok))
+    assert.doesNotMatch(JSON.stringify(wire), /private/)
     assert.equal((await f.scan({ since: new Date(0) })).cursorUpdates.length, 0)
     assert.equal((await f.scan({ sessionId: 'different' })).turns.length, 0)
     await f.store.setSessions('deepseek-harness', result.cursorUpdates)
@@ -111,15 +115,15 @@ test(
 )
 
 test(
-  'keep the legacy first-part ID and all 501 requests on replay, including compaction',
+  'keep the logical first-part ID and all 501 requests on replay, including compaction',
   { skip },
   async (t) => {
     const events: Row[] = [['turn/start']]
     for (let i = 0; i < 500; i++) events.push(['assistant/message', streamed(i, i + 1)])
     const old = await fixture(t, [...events, ['turn/end']])
     const oldTurn = (await old.scan()).turns[0]!
-    assert.equal(oldTurn.turnId, legacySession + '-1-0')
-    assert.equal(oldTurn.requests[0]!.requestId, 'dsh-aac583d8995aa4f291549836ec0ed27d')
+    assert.equal(oldTurn.turnId, logicalSession + '-1-0')
+    assert.equal(oldTurn.requests[0]!.requestId, '2')
     const f = await fixture(t, [
       ...events,
       ['compaction/start'],
@@ -134,7 +138,7 @@ test(
     assert.equal(turn.requests.length, 501)
     assert.deepEqual(turn.requests.slice(0, 500), oldTurn.requests)
     assert.equal(turn.requests[500]?.type, 'compact')
-    assert.equal(turn.requests[500]?.requestId, 'dsh-051b81e7d5d8e5a54f9210239a7fa9b8')
+    assert.equal(turn.requests[500]?.requestId, '503')
     assert.equal(new Set(turn.requests.map((r) => r.requestId)).size, 501)
     assert.equal(turn.durationMs, 502)
     assert.equal(turn.durationSource, 'derived')
@@ -403,7 +407,7 @@ test(
     await writeFile(f.file, Buffer.concat(f.frames))
     const result = await f.scan()
     const [turn] = result.turns
-    assert.equal(turn?.turnId, legacySession + '-2-0')
+    assert.equal(turn?.turnId, logicalSession + '-2-0')
     assert.equal(turn?.durationMs, 6200)
     assert.equal(turn?.durationSource, 'derived')
     assert.equal(turn?.requests[0]?.durationMs, 6000)
@@ -467,7 +471,7 @@ test(
     const filtered = await f.scan({ since: new Date(base + 5) })
     assert.deepEqual(
       filtered.turns.map((t) => t.turnId),
-      [legacySession + '-4-0']
+      [logicalSession + '-4-0']
     )
     assert.deepEqual(filtered.cursorUpdates, [])
     const full = await f.scan()
@@ -478,7 +482,7 @@ test(
     const next = await f.scan()
     assert.deepEqual(
       next.turns.map((t) => t.turnId),
-      [legacySession + '-7-0']
+      [logicalSession + '-7-0']
     )
     assert.equal(next.cursorUpdates[0]?.lastStepIndex, 8)
     await f.store.setSessions('deepseek-harness', next.cursorUpdates)

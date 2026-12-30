@@ -1,7 +1,7 @@
 import { stat } from 'node:fs/promises'
 import {
   DiskSpoolStore,
-  RelayClient,
+  RelayClient, TelemetryReporter, prepareRealtime, type RoutedPulse,
   createReporterLogger,
   loadReporterConfig,
   resolveReporterPaths,
@@ -12,7 +12,6 @@ import {
 } from '@toktaken/harness-core/hook'
 import {
   REALTIME_MAX_REQUESTS_PER_BATCH,
-  type TelemetryRealtimeIngestInput,
   type TelemetryRealtimeRequestItem,
 } from '@toktaken/shared'
 import type { OpenClawCollectedEmission } from './collector.js'
@@ -108,11 +107,7 @@ export class OpenClawPluginDelivery {
     }
 
     const task = this.persistAndSchedule(emission)
-      .catch((error) => {
-        this.logger.debug('OpenClaw plugin delivery failed (failed open)', {
-          error: error instanceof Error ? error.message : String(error),
-        })
-      })
+      .catch(() => this.logger.debug('OpenClaw plugin delivery failed (failed open)'))
       .finally(() => {
         this.inFlightWrites.delete(task)
       })
@@ -171,30 +166,19 @@ export class OpenClawPluginDelivery {
     const config = await this.getConfig()
     if (!config || config.disabled) return
 
-    const enabledUpstreams = config.upstreams.filter((u) => u.enabled)
-    const targetUpstreams = enabledUpstreams.map((u) => u.name)
-
-    // 1. Write-first durable spool persistence (works 100% offline).
-    await this.spool.enqueue(emission.turn, {
-      sanitize: true,
-      ...(targetUpstreams.length > 0 ? { targetUpstreams } : {}),
-    })
-
-    if (targetUpstreams.length === 0) {
-      return
-    }
-
-    // 2. Buffer real-time request pulses for 1.5s coalesced relay delivery.
-    if (emission.realtime && emission.realtime.requests.length > 0) {
-      this.bufferRealtime(emission.realtime)
+    const reporter = new TelemetryReporter({ config, spool: this.spool, logger: this.logger })
+    if (!(await reporter.enqueueTurns([emission.turn]))) return
+    if (emission.realtime) {
+      const pulses = await prepareRealtime(config, [{ ...emission.realtime, sessionId: emission.turn.sessionId }], this.logger)
+      for (const pulse of pulses) this.bufferRealtime(pulse)
     }
 
     // 3. Request non-blocking relay drain (slightly debounced under burst load).
     this.scheduleRelayFlush()
   }
 
-  private bufferRealtime(batch: TelemetryRealtimeIngestInput): void {
-    const projectKey = batch.projectKey ?? ''
+  private bufferRealtime(batch: RoutedPulse): void {
+    const projectKey = batch.upstreamId + ':' + (batch.projectId ?? '')
     let group = this.pendingRealtimeByProject.get(projectKey)
     if (!group) {
       group = new Map()
@@ -219,13 +203,15 @@ export class OpenClawPluginDelivery {
       return
     }
 
-    const batches: TelemetryRealtimeIngestInput[] = []
+    const batches: RoutedPulse[] = []
     for (const [projectKey, map] of this.pendingRealtimeByProject.entries()) {
+      const [upstreamId, projectId] = projectKey.split(':')
       const requests = Array.from(map.values())
       for (let i = 0; i < requests.length; i += REALTIME_MAX_REQUESTS_PER_BATCH) {
         batches.push({
           harness: OPENCLAW_HARNESS_ID,
-          ...(projectKey ? { projectKey } : {}),
+          identityVersion: 2, upstreamId: upstreamId!,
+          ...(projectId ? { projectId } : {}),
           requests: requests.slice(i, i + REALTIME_MAX_REQUESTS_PER_BATCH),
         })
       }

@@ -1,3 +1,4 @@
+import type { LocalPulse } from '@toktaken/harness-core/hook'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
@@ -41,7 +42,6 @@ import {
 import {
   normalizeClientVersion,
   REALTIME_MAX_REQUESTS_PER_BATCH,
-  type TelemetryRealtimeIngestInput,
   type TelemetryRealtimeRequestItem,
 } from '@toktaken/shared'
 import {
@@ -520,9 +520,10 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
 
     const projectKey = resolveProjectKey(payload.workspacePaths, payload.cwd)
     const allItems = Array.from(itemsById.values())
-    const realtime: TelemetryRealtimeIngestInput[] = []
+    const realtime: LocalPulse[] = []
     for (let i = 0; i < allItems.length; i += REALTIME_MAX_REQUESTS_PER_BATCH) {
       realtime.push({
+        sessionId: conversationId,
         harness: this.id,
         ...(projectKey ? { projectKey } : {}),
         requests: allItems.slice(i, i + REALTIME_MAX_REQUESTS_PER_BATCH),

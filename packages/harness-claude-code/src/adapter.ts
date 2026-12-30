@@ -1,3 +1,4 @@
+import type { LocalPulse } from '@toktaken/harness-core/hook'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -37,7 +38,6 @@ import {
 } from '@toktaken/harness-core/hook'
 import {
   REALTIME_MAX_REQUESTS_PER_BATCH,
-  type TelemetryRealtimeIngestInput,
   type TelemetryRealtimeRequestItem,
   type TelemetryTurnIngestInput,
 } from '@toktaken/shared'
@@ -295,7 +295,9 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
     const stdoutJson: Record<string, unknown> = {}
     try {
       const payload = parseHookStdin(ctx.rawStdin)
-      const sessionId = payload?.session_id?.trim()
+      const sessionId = payload?.transcript_path
+        ? path.basename(payload.transcript_path.trim(), '.jsonl')
+        : payload?.session_id?.trim()
       const transcriptPath = payload?.transcript_path?.trim()
       if (!payload || !sessionId || !transcriptPath || !existsSync(transcriptPath)) {
         ctx.logger.debug('Claude Code hook without readable transcript', { event: ctx.event })
@@ -594,11 +596,9 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
 
     const consumeLines = (
       rawLines: readonly string[],
-      cursorKey: string,
-      baseOffset: number,
       strictSession: boolean
     ): void => {
-      for (const [idx, line] of rawLines.entries()) {
+      for (const line of rawLines) {
         try {
           const entry = JSON.parse(line) as ClaudeCodeTranscriptEntry
           if (!resolvedCwd && typeof entry.cwd === 'string' && entry.cwd.trim()) {
@@ -628,11 +628,8 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
           }
 
           const normalized = normalizeModelIdentifier(entry.message.model ?? 'unknown')
-          const requestId = entry.message.id
-            ? `${sessionId}:${entry.message.id}`
-            : entry.uuid
-              ? `${sessionId}:${entry.uuid}`
-              : `${cursorKey}:offset:${baseOffset}:${idx}`
+          if (!entry.message.id?.trim()) continue
+          const requestId = `${sessionId}:${entry.message.id}`
           const occurredAt =
             toValidIsoTimestamp(entry.timestamp) ?? ctx.now.toISOString()
 
@@ -655,7 +652,7 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
       }
     }
 
-    consumeLines(mainDelta.lines, sessionId, mainCursor?.byteOffset ?? 0, true)
+    consumeLines(mainDelta.lines, true)
     if (
       !mainCursor ||
       mainDelta.nextByteOffset !== mainCursor.byteOffset ||
@@ -691,7 +688,7 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
       }
 
       const subDelta = await readIncrementalJsonlLines(subFile.filePath, subCursor)
-      consumeLines(subDelta.lines, subKey, subCursor?.byteOffset ?? 0, false)
+      consumeLines(subDelta.lines, false)
 
       if (!subCursor || subDelta.nextByteOffset !== subCursor.byteOffset) {
         realtimeCursorUpdates.push({
@@ -704,9 +701,10 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
 
     const projectKey = resolvedCwd ? resolveProjectKey(undefined, resolvedCwd) : undefined
     const allItems = Array.from(itemsById.values())
-    const realtime: TelemetryRealtimeIngestInput[] = []
+    const realtime: LocalPulse[] = []
     for (let i = 0; i < allItems.length; i += REALTIME_MAX_REQUESTS_PER_BATCH) {
       realtime.push({
+        sessionId: sessionId,
         harness: this.id,
         ...(projectKey ? { projectKey } : {}),
         requests: allItems.slice(i, i + REALTIME_MAX_REQUESTS_PER_BATCH),

@@ -1,3 +1,4 @@
+import type { LocalPulse } from '@toktaken/harness-core/hook'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -37,7 +38,6 @@ import {
 } from '@toktaken/harness-core/hook'
 import {
   REALTIME_MAX_REQUESTS_PER_BATCH,
-  type TelemetryRealtimeIngestInput,
   type TelemetryRealtimeRequestItem,
   type TelemetryTurnIngestInput,
 } from '@toktaken/shared'
@@ -64,7 +64,6 @@ import {
   CODEX_HOOK_EVENTS,
   CODEX_RUNNER_FILENAME,
   CODEX_WINDOWS_RUNNER_FILENAME,
-  type CodexEventMsgPayload,
   type CodexHookStdin,
   type CodexRolloutEntry,
   type CodexSessionMetaPayload,
@@ -354,10 +353,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         return { turns: [], stdoutJson }
       }
 
-      const fallbackSessionId =
-        (isSubagentHook ? payload.agent_id?.trim() : undefined) ||
-        sessionId ||
-        inferSessionIdFromFilename(transcriptPath)
+      const fallbackSessionId = extractSessionIdQuick(lines) ?? inferSessionIdFromFilename(transcriptPath)
       const cursorKey = fallbackSessionId
       const [cursor, version] = await Promise.all([
         ctx.cursorStore.getSession(this.id, cursorKey),
@@ -541,11 +537,10 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     )
 
     let resolvedSessionId =
-      explicitSessionId ||
       (typeof existingCursor?.meta?.sessionId === 'string' && existingCursor.meta.sessionId
         ? existingCursor.meta.sessionId
         : undefined) ||
-      cursorKey
+      inferSessionIdFromFilename(transcriptPath)
     let resolvedHarness =
       typeof existingCursor?.meta?.harness === 'string' && existingCursor.meta.harness
         ? existingCursor.meta.harness
@@ -560,12 +555,6 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       (typeof existingCursor?.meta?.lastModel === 'string' && existingCursor.meta.lastModel
         ? existingCursor.meta.lastModel
         : undefined)
-    let hasExplicitRecords = Boolean(existingCursor?.meta?.hasExplicitRecords)
-    let lastTokenCountFp =
-      typeof existingCursor?.meta?.lastTokenCountFp === 'string'
-        ? existingCursor.meta.lastTokenCountFp
-        : ''
-
     // If starting from a non-zero offset without cached session metadata, peek at line 0 (`session_meta`).
     if (!resolvedHarness && (existingCursor?.byteOffset ?? 0) > 0) {
       const headerLine = await readFirstJsonlLine(transcriptPath)
@@ -598,12 +587,6 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         const entry = JSON.parse(line) as CodexRolloutEntry
         if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
           parsedEntries.push(entry)
-          if (
-            entry.type === 'token_usage_record' &&
-            Boolean((entry.payload as CodexTokenUsageRecordPayload | undefined)?.usage)
-          ) {
-            hasExplicitRecords = true
-          }
         }
       } catch {
         // Ignore malformed JSONL line.
@@ -611,9 +594,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     }
 
     const itemsById = new Map<string, TelemetryRealtimeRequestItem>()
-    const baseOffset = existingCursor?.byteOffset ?? 0
 
-    for (const [idx, entry] of parsedEntries.entries()) {
+    for (const entry of parsedEntries) {
       if (entry.type === 'session_meta' && entry.payload) {
         const metaPayload = entry.payload as CodexSessionMetaPayload
         resolvedHarness = classifyCodexHarness(metaPayload.source, metaPayload.originator)
@@ -666,9 +648,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
           typeof rec.response_id === 'string' && rec.response_id.trim()
             ? rec.response_id.trim()
             : undefined
-        const requestId = responseId
-          ? `${resolvedSessionId}:${responseId}`
-          : `${resolvedSessionId}:offset:${baseOffset}:${idx}`
+        if (!responseId) continue
+        const requestId = `${resolvedSessionId}:${responseId}`
         const occurredAt = toValidIsoTimestamp(entry.timestamp) ?? ctx.now.toISOString()
 
         itemsById.set(requestId, {
@@ -687,54 +668,16 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         continue
       }
 
-      if (entry.type === 'event_msg' && entry.payload && !hasExplicitRecords) {
-        const ev = entry.payload as CodexEventMsgPayload
-        if (ev.type !== 'token_count') continue
-        const lastUsage = ev.info?.last_token_usage
-        if (!lastUsage || !hasPositiveCodexTokens(lastUsage)) continue
-        const totalUsage = ev.info?.total_token_usage
-        const fp = totalUsage ? codexUsageFingerprint(totalUsage) : ''
-        if (fp && fp === lastTokenCountFp) {
-          continue
-        }
-        if (fp) lastTokenCountFp = fp
-
-        const mapped = mapCodexUsage(lastUsage)
-        const total =
-          mapped.inputTokens +
-          mapped.outputTokens +
-          (mapped.cacheReadTokens ?? 0) +
-          (mapped.cacheWriteTokens ?? 0)
-        if (total <= 0) continue
-
-        const normalizedModel = normalizeModelIdentifier(latestModel ?? 'unknown')
-        const requestId = fp
-          ? `${resolvedSessionId}:tc:${fp}`
-          : `${resolvedSessionId}:offset:${baseOffset}:${idx}`
-        const occurredAt = toValidIsoTimestamp(entry.timestamp) ?? ctx.now.toISOString()
-
-        itemsById.set(requestId, {
-          requestId,
-          model: normalizedModel.model,
-          inputTokens: mapped.inputTokens,
-          outputTokens: mapped.outputTokens,
-          ...(mapped.cacheReadTokens && mapped.cacheReadTokens > 0
-            ? { cacheReadTokens: mapped.cacheReadTokens }
-            : {}),
-          ...(mapped.cacheWriteTokens && mapped.cacheWriteTokens > 0
-            ? { cacheWriteTokens: mapped.cacheWriteTokens }
-            : {}),
-          occurredAt,
-        })
-      }
+      // token_count may later be superseded by explicit records. Only history can decide.
     }
 
     const effectiveHarness = resolvedHarness || CODEX_CLI_HARNESS_ID
     const projectKey = resolvedCwd ? resolveProjectKey(undefined, resolvedCwd) : undefined
     const allItems = Array.from(itemsById.values())
-    const realtime: TelemetryRealtimeIngestInput[] = []
+    const realtime: LocalPulse[] = []
     for (let i = 0; i < allItems.length; i += REALTIME_MAX_REQUESTS_PER_BATCH) {
       realtime.push({
+        sessionId: resolvedSessionId,
         harness: effectiveHarness,
         ...(projectKey ? { projectKey } : {}),
         requests: allItems.slice(i, i + REALTIME_MAX_REQUESTS_PER_BATCH),
@@ -744,10 +687,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     const nextMeta: Record<string, string | number | boolean> = {
       sessionId: resolvedSessionId,
       harness: effectiveHarness,
-      hasExplicitRecords,
       ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
       ...(latestModel ? { lastModel: latestModel } : {}),
-      ...(lastTokenCountFp ? { lastTokenCountFp } : {}),
     }
 
     const realtimeCursorUpdates: RealtimeFileCursor[] = []
@@ -913,17 +854,6 @@ function hasPositiveCodexTokens(usage: CodexTokenUsage): boolean {
     (usage.cache_write_input_tokens ?? 0) > 0 ||
     (usage.total_tokens ?? 0) > 0
   )
-}
-
-function codexUsageFingerprint(usage: CodexTokenUsage): string {
-  return [
-    usage.input_tokens ?? 0,
-    usage.cached_input_tokens ?? 0,
-    usage.cache_write_input_tokens ?? 0,
-    usage.output_tokens ?? 0,
-    usage.reasoning_output_tokens ?? 0,
-    usage.total_tokens ?? 0,
-  ].join(':')
 }
 
 /**

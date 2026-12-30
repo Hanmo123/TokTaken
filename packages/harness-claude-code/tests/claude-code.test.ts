@@ -1,3 +1,4 @@
+import { transformPulseToV2, transformTurnToV2 } from '@toktaken/harness-core'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -601,7 +602,25 @@ describe('ClaudeCodeHarnessAdapter', () => {
       )
       const stopOut = await adapter.handleHook(stopCtx)
       assert.equal(stopOut.turns.length, 4)
+      const mask = Buffer.alloc(32)
+      const wireRequests = stopOut.turns.flatMap((turn) => {
+        const result = transformTurnToV2(turn, mask)
+        assert.ok(result.ok)
+        return result.payload.requests.map((r) => r.requestId)
+      })
+      const live = [pulse1, pulse2].flatMap((p) => {
+        const wire = transformPulseToV2(p.realtime![0]!, mask)
+        assert.ok(wire)
+        return wire.requests.map((r) => r.requestId)
+      })
+      assert.deepEqual(live.sort(), wireRequests.sort())
 
+
+      const noId = JSON.parse(assistant('missing', 93, 'end_turn', U2))
+      delete noId.message.id
+      await appendFile(transcriptPath, JSON.stringify(noId) + '\n')
+      const skip = await adapter.handleHook(await makeCtx(dir, 'PostToolUse', stdin, rtStore))
+      assert.equal(skip.realtime?.length ?? 0, 0)
       // 4. Verify runner script 3-second cooldown on burst PostToolUse invocations.
       const counterFile = path.join(dir, 'pulse-count.log')
       const stampFile = path.join(dir, 'pulse.ts')
