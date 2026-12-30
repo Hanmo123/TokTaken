@@ -28,6 +28,12 @@ export interface FlushDirtyRollupsResult {
   processedUsers: number
 }
 
+export interface RollupQueueStatus {
+  supported: boolean
+  dirtyBucketCount: number | null
+  oldestDirtyBucketAt: string | null
+}
+
 export interface BackfillRollupsOptions {
   ownerUserId?: number
   from?: string
@@ -166,6 +172,15 @@ export abstract class TelemetryStoreContract {
    */
   async flushDirtyRollups(_options?: FlushDirtyRollupsOptions): Promise<FlushDirtyRollupsResult> {
     return { processedBuckets: 0, processedUsers: 0 }
+  }
+
+  /** Returns aggregate dirty-queue status without scanning telemetry fact tables. */
+  async getRollupQueueStatus(): Promise<RollupQueueStatus> {
+    return {
+      supported: false,
+      dirtyBucketCount: null,
+      oldestDirtyBucketAt: null,
+    }
   }
 
   /**

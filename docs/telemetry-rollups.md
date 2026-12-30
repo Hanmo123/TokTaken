@@ -125,9 +125,9 @@
 ### 3.3 冷热双通道重算 Worker 与幂等整桶覆盖
 
 - **运行形态**：
-  - 独立常驻/单次命令：`node ace telemetry:rollup-worker [--once]`
-  - 内嵌后台循环：通过环境变量 `TELEMETRY_EMBEDDED_ROLLUP_WORKER` 控制（开发环境默认可开启，`NODE_ENV=test` 默认关闭以便测试确定性触发）。
-  - **并发安全**：重算事务内使用 `FOR UPDATE SKIP LOCKED` 抢占脏桶（或按 `pg_try_advisory_xact_lock` 锁定 `(owner_user_id, day)`），多 API 实例并发运行绝不死锁或冲突。
+  - 通过 `TELEMETRY_ROLLUP_WORKER_MODE` 显式选 `disabled`、`embedded` 或 `external`。测试和生产默认关闭，开发默认内嵌。旧 `TELEMETRY_EMBEDDED_ROLLUP_WORKER` 只在新 mode 未设置时作为兼容项。
+  - `embedded` 只适合单 API 实例。横向扩展时将 API 设为 `external`，并仅运行一个独立进程 `node ace.js telemetry:rollup-worker`。连续 worker 命令在 mode 不是 `external` 时会退出；`--once` 仍可用于人工排空。
+  - **并发安全**：每个用户的重算事务使用 `pg_try_advisory_xact_lock`。该锁用于部署重叠期间的恢复保护，不能代替生产上只配置一个常驻 worker。
 - **冷热分流与防抖合并**：
   - **热桶（`bucket_start >= now - 2h`）**：无静默等待，每 5 秒立即消费。
   - **历史回填冷桶（`bucket_start < now - 2h`）**：要求 `last_dirty_at <= now - 5s`（静默防抖 5 秒），使 `toktaken sync` 连续上传几千条历史 Turn 时自动合并为一次区间扫描。
@@ -195,9 +195,22 @@
 
 ## 6. 运维 CLI 命令体系
 
-1. `node ace telemetry:rollup-worker [--once] [--batch-size=50]`：运行脏桶重算 Worker（支持常驻轮询或 `--once` 单次排空）。
-2. `node ace telemetry:rollup-backfill [--user-id=<id>] [--from=<iso>] [--to=<iso>]`：将存量历史明细按用户与时间段批量构建/重建 `1h` 与 `1d` 预聚合表。
-3. `node ace telemetry:reprice [--model=<prefix>] [--from=<iso>] [--to=<iso>]`：当模型单价表调整或新增模型定价后，按明细表重新计算指定范围的 `cost_nano_usd` / `cache_savings_nano_usd` 并自动登记脏桶触发预聚合刷新。
+1. `node ace telemetry:rollup-status`：输出不含 owner ID 的队列总量、最老 UTC 桶时间与年龄、当前 driver 和 worker mode。它只聚合 `telemetry_dirty_buckets`，不会重扫 turn/request 事实表。按分钟级频率调用，避免把聚合查询当成高频 liveness probe。
+2. `node ace telemetry:rollup-worker [--once] [--batch-size=50]`：运行脏桶 worker。独立常驻进程需 `TELEMETRY_ROLLUP_WORKER_MODE=external`。worker 输出 `event=started`、`event=drained`、每分钟 `event=heartbeat` 和错误日志。可通过 `processedBuckets` / `processedUsers` 观察消费进度。
+3. `node ace telemetry:rollup-backfill [--user-id=<id>] [--from=<iso>] [--to=<iso>]`：将存量历史明细按用户与时间段批量构建/重建 `1h` 与 `1d` 预聚合表。
+4. `node ace telemetry:reprice [--model=<prefix>] [--from=<iso>] [--to=<iso>]`：当模型单价表调整或新增模型定价后，按明细表重新计算指定范围的 `cost_nano_usd` / `cache_savings_nano_usd` 并自动登记脏桶触发预聚合刷新。
+
+### 6.1 观测和告警
+
+- 队列指标为 user-hour dirty row 总数和最老 `bucket_start`。查询只访问 dirty queue，不包含用户 ID、项目名、模型名或事实表数据。
+- 对 `telemetry_rollup_worker` 日志设置 `event=heartbeat` 超过 2 分钟未出现告警。对于持续增长的 backlog 或最老桶年龄超过 10 分钟告警。冷桶有 5 秒静默防抖，告警窗口应大于此值。
+- 搜索 `event=telemetry_rollup_hybrid_fallback`。它表示查询窗口超过 72 个不同 dirty UTC 小时，路由已安全回退到事实表。建议出现即告警，并同时观察 status 命令中的队列量和最老桶。
+- `event=drained` 的 bucket/user 数用于消费速率和无进展告警。worker heartbeat 仍会每分钟报告空闲状态，因此可区分空队列和进程失联。
+- `/health` 保持服务依赖探活用途，不暴露租户数据或做事实表扫描。不要用每次 HTTP health probe 替代分钟级 status 采样。
+
+### 6.2 大表迁移发布与回退
+
+API 镜像仍默认先运行迁移再启动 HTTP 服务，现有发布流程不变。未来涉及大表的迁移应在独立的 one-off job 中演练和执行，API 进程可用 `RUN_MIGRATIONS_ON_START=false` 跳过重复迁移。先在代表性合成数据上记录 `EXPLAIN (ANALYZE, BUFFERS)` 和迁移耗时，再运行迁移 job，确认兼容后发布 API 和 worker。禁止改写已应用迁移或在未演练的情况下对有数据表自动执行破坏性 `down`。完整步骤见 [`deploy/README.md`](../deploy/README.md)。
 
 ---
 

@@ -51,7 +51,7 @@ const VALID_REQUEST_TYPES: ReadonlySet<TelemetryRequestType> = new Set([
 
 const SAFE_SQL_IDENTIFIER_PATTERN = /^[a-z_][a-z0-9_]*$/
 
-export type SqlBindingValue = string | number | boolean
+export type SqlBindingValue = string | number | boolean | number[]
 
 export interface ParameterizedClause {
   sql: string
@@ -206,9 +206,8 @@ function appendCommonScopeAndEntityFilters(
     if (filters.ownerUserIds.length === 0) {
       clauses.push('1 = 0')
     } else {
-      const placeholders = filters.ownerUserIds.map(() => '?').join(', ')
-      clauses.push(`${prefix}owner_user_id IN (${placeholders})`)
-      bindings.push(...filters.ownerUserIds)
+      clauses.push(`${prefix}owner_user_id = ANY(?::integer[])`)
+      bindings.push(filters.ownerUserIds)
     }
   }
 
