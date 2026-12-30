@@ -1,17 +1,28 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import type { CodexHarnessAdapter } from '@toktaken/harness-codex'
-import { CLI_VERSION } from './ui.js'
+import { resolvePackageVersion } from '@toktaken/harness-core'
+import type { CodexHarnessAdapter } from './adapter.js'
+
+const version = resolvePackageVersion(import.meta.url)
 
 /** Use a fresh, short-lived stdio session so each read sees the on-disk configuration. */
 export async function codexRequest<T>(
   adapter: CodexHarnessAdapter,
-  method: 'hooks/list' | 'config/batchWrite',
-  params: object
+  method:
+    | 'hooks/list'
+    | 'config/batchWrite'
+    | 'config/read'
+    | 'marketplace/add'
+    | 'marketplace/remove'
+    | 'plugin/read'
+    | 'plugin/install'
+    | 'plugin/uninstall',
+  params: object,
+  targetDir?: string
 ): Promise<T> {
   const binary = await adapter.resolveBinary()
   if (!binary) throw new Error('Codex CLI unavailable')
-  const home = adapter.getCodexHome()
+  const home = adapter.getCodexHome(targetDir)
   const child = spawn(binary, ['app-server'], {
     cwd: home,
     env: { ...process.env, CODEX_HOME: home },
@@ -32,7 +43,8 @@ export async function codexRequest<T>(
         try {
           const response = JSON.parse(line)
           if (response.method) return // Ignore notifications and server-initiated requests.
-          if (response.error) return reject(new Error('Codex request failed'))
+          if (response.error)
+            return reject(new Error(`Codex ${method} failed (${response.error.code})`))
           if (response.id === 1) {
             send({ method: 'initialized' })
             send({ id: 2, method, params })
@@ -47,7 +59,7 @@ export async function codexRequest<T>(
         id: 1,
         method: 'initialize',
         params: {
-          clientInfo: { name: 'toktaken', version: CLI_VERSION },
+          clientInfo: { name: 'toktaken', version },
           capabilities: { experimentalApi: true },
         },
       })

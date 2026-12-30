@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
-import { createCodexAdapter } from '@toktaken/harness-codex'
+import { pluginPaths, createCodexAdapter } from '@toktaken/harness-codex'
 import {
   HarnessRegistry,
   readStoredConfig,
@@ -357,7 +357,7 @@ async function seedHistoricalSessions(homeDir: string): Promise<void> {
 }
 
 describe('toktaken interactive OAuth setup wizard, historical sync & Main Control Hub', () => {
-  it('approves only reviewed TokTaken hooks once through the Codex app server', async (t) => {
+  it('discloses and approves only the selected local Codex plugin without a second confirmation', async (t) => {
     const homeDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-review-'))
     t.after(() => rm(homeDir, { recursive: true, force: true }))
     const codexHome = path.join(homeDir, '.codex')
@@ -378,24 +378,24 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
       })
     )
 
-    async function setup(consent?: boolean, beforeConfirm?: () => Promise<void>, count = 4) {
+    async function setup(selected = true) {
       const { adapter: prompts } = createScriptedPrompts({
-        multiSelects: [['codex']],
+        multiSelects: [selected ? ['codex'] : []],
         selects: ['none'],
       })
       let output = ''
-      let reviews = 0
-      prompts.confirm = async (question) => {
-        if (question.message.includes('更换')) return false
-        assert.equal(question.defaultValue, false)
-        assert.ok(question.message.includes(`批准这 ${count} 条`))
+      const choose = prompts.multiSelect
+      prompts.multiSelect = async options => {
         for (const event of ['Stop', 'SubagentStop', 'SessionEnd', 'PostToolUse']) {
-          assert.ok(output.includes(event))
+          assert.ok(output.replace(/[│\s]/g, '').includes(event))
         }
-        assert.match(output.replace(/[│\s]/g, ''), /toktaken-codex-hook/)
-        reviews++
-        await beforeConfirm?.()
-        return consent ?? false
+        assert.match(output.replace(/[│\s]/g, ''), /勾选Codex即同意安装/)
+        if (!selected) assert.equal(options.options[0]?.checked, false)
+        return choose(options)
+      }
+      prompts.confirm = async question => {
+        assert.match(question.message, /更换/)
+        return false
       }
       const code = await runCli({
         argv: ['setup'],
@@ -409,27 +409,25 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
           output += chunk
         },
       })
-      assert.equal(code, 0)
-      assert.equal(reviews, consent === undefined ? 0 : 1, output)
+      assert.equal(code, 0, output)
       return output
     }
 
-    assert.match(await setup(false), /\/hooks/)
+    await setup(false)
     assert.equal(await readFile(configPath, 'utf8'), config)
-    const changed = await setup(true, async () => {
-      const file = JSON.parse(await readFile(hooksPath, 'utf8'))
-      file.hooks.Stop[1].hooks[0].command = 'echo changed'
-      await writeFile(hooksPath, JSON.stringify(file))
+    const previous = createCodexAdapter({ codexHome, binaryName: null })
+    await previous.install({ nodePath: process.execPath, cliEntryPath: path.join(homeDir, 'old.js') })
+    await setup(false)
+    assert.ok((await previous.getStatus()).installed)
+    assert.match(await setup(), /已批准/)
+    assert.deepEqual(JSON.parse(await readFile(hooksPath, 'utf8')), {
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }] },
     })
-    assert.match(changed, /\/hooks/)
-    assert.equal(await readFile(configPath, 'utf8'), config)
-    const replaced = await setup(true, () => writeFile(adapter.getRunnerPath(), 'changed'))
-    assert.match(replaced, /\/hooks/)
-    assert.equal(await readFile(configPath, 'utf8'), config)
-    assert.match(await setup(true), /已批准/)
+    await assert.rejects(readFile(previous.getRunnerPath()), { code: 'ENOENT' })
     const written = await readFile(configPath, 'utf8')
     assert.equal(written.match(/trusted_hash/g)?.length, 4)
-    assert.doesNotMatch(written, /hooks\.json:stop:0:0/)
+    assert.match(written, /toktaken@toktaken-reporter:hooks\/hooks\.json:stop:0:0/)
+    assert.doesNotMatch(written, /\.codex\/hooks\.json:stop/)
     assert.match(written, /enabled = false/)
     assert.doesNotMatch(await setup(), /\/hooks\b/)
     async function doctor() {
@@ -474,13 +472,46 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
       )
       assert.equal(await readFile(configPath, 'utf8'), partial)
     }
-    assert.match(await setup(true, undefined, 1), /已禁用/)
+    assert.match(await setup(), /已禁用/)
     const after = await readFile(configPath, 'utf8')
     assert.equal(after.match(/trusted_hash/g)?.length, 3)
     assert.equal(after.match(/enabled = false/g)?.length, 2)
     assert.match(await setup(), /\/hooks/)
     assert.match(await doctor(), /\[REVIEW\] codex/)
     assert.equal(await readFile(configPath, 'utf8'), after)
+    const plugin = await pluginPaths(adapter)
+    await writeFile((await plugin.current()).runner, 'changed')
+    const { reviewCodexHooks } = await import('../src/codex-approval.js')
+    let warning = ''
+    await reviewCodexHooks(adapter, path.join(homeDir, 'test-bin.js'), chunk => { warning += chunk }, createCliUi({ useColor: false }))
+    assert.match(warning, /无法核实/)
+    assert.equal(await readFile(configPath, 'utf8'), after)
+    await adapter.uninstall()
+    assert.equal((await adapter.getStatus()).installed, false)
+    const removed = await readFile(configPath, 'utf8')
+    assert.match(removed, /unrelated/)
+    assert.doesNotMatch(removed, /trusted_hash|trusted_content_hash/)
+    assert.equal(removed.match(/enabled = false/g)?.length, 2)
+  })
+
+  it('preserves disabled plugins and refuses a conflicting marketplace', async (t) => {
+    const codexHome = await mkdtemp(path.join(os.tmpdir(), 'toktaken-disabled-'))
+    t.after(() => rm(codexHome, { recursive: true, force: true }))
+    const adapter = createCodexAdapter({ codexHome })
+    if (!(await adapter.getStatus()).version) return t.skip('Codex unavailable')
+    const options = { nodePath: process.execPath, cliEntryPath: path.join(codexHome, 'cli.js') }
+    const configPath = path.join(codexHome, 'config.toml')
+    await adapter.install(options)
+    const installed = await readFile(configPath, 'utf8')
+    const disabled = installed.replace('enabled = true', 'enabled = false')
+    await writeFile(configPath, disabled)
+    await assert.rejects(adapter.install(options), /已禁用/)
+    assert.equal(await readFile(configPath, 'utf8'), disabled)
+    const conflict = installed.replace(/source = ".+"/, 'source = ' + JSON.stringify(codexHome))
+    await writeFile(configPath, conflict)
+    await assert.rejects(adapter.install(options), /conflict/)
+    await assert.rejects(adapter.uninstall(), /conflict/)
+    assert.equal(await readFile(configPath, 'utf8'), conflict)
   })
 
   it('keeps Codex approval instructions visible after setup with or without historical sync', async (t) => {
@@ -515,7 +546,7 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
       )
       const summary = choice === 'none' ? '已跳过历史数据同步' : '未发现需要同步'
       assert.ok(output.includes(summary))
-      assert.ok(output.lastIndexOf('/hooks') > output.indexOf(summary))
+      assert.ok(output.includes('/hooks'))
       assert.doesNotMatch(output, /后续新会话将自动实时上报/)
     }
     await assert.rejects(readFile(path.join(homeDir, '.codex', 'config.toml')), { code: 'ENOENT' })

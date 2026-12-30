@@ -83,7 +83,7 @@
 
 ### 4.3 运行入口与插件发现
 
-通过 npx 安装或更新时，CLI 将运行文件及依赖复制到本机状态目录下的 `runtime/<版本>/`，验证能启动后才写入插件配置。清理 npm 缓存不会移除该副本。运行 `toktaken doctor` 可检查副本能否启动。若旧配置仍指向 npx 缓存，升级 CLI 后执行 `toktaken update --force` 重新安装已启用的插件。仅通过 npx 使用 CLI 时，将命令中的 `toktaken` 替换为 `npx @toktaken/harness-cli@latest`。首次配置时，只有 skills 等共享配置目录的 Claude Code 和 Pi 不会被默认选中。
+通过 npx 安装或更新时，CLI 将运行文件及依赖复制到本机状态目录下的 `runtime/<版本>/`，验证能启动后才写入插件配置。清理 npm 缓存不会移除该副本。运行 `toktaken doctor` 可检查副本能否启动。若旧配置仍指向 npx 缓存，升级 CLI 后执行 `toktaken update --force` 重新安装已启用的插件。仅通过 npx 使用 CLI 时，将命令中的 `toktaken` 替换为 `npx @toktaken/harness-cli@latest`。首次配置时，Codex 需要主动勾选。仅有 skills 等共享配置目录的 Claude Code 和 Pi 也不会默认选中。
 
 OpenCode V2 从 `plugins/` 自动发现插件。升级时会从 `opencode.json` 清除旧的单文件注册项。重启 OpenCode 或执行 `opencode reload` 后生效。`session.step.started` 提供模型，结束或失败事件提供用量。实时请求和 SQLite 历史同步均以会话 ID 和助手消息 ID 组成请求 ID。
 
@@ -93,9 +93,10 @@ OpenCode V2 从 `plugins/` 自动发现插件。升级时会从 `opencode.json` 
 
 在 Windows 上，`setup` 和 `doctor` 优先使用 `PATH` 中的 `codex.exe`。如果找不到，TokTaken 会通过 Windows PowerShell 查询当前用户安装的 Codex 桌面应用，尝试使用其内置的 `app\resources\codex.exe`。即使普通终端无法直接运行 `codex`，也可以用这种方式审核钩子。TokTaken 不会修改 `PATH`。如果系统策略禁止查询或桌面应用未提供可用的 CLI，请按下方说明手动审核。
 
-1. 运行 `toktaken setup`，保留已有凭证并勾选 Codex。完成或跳过历史同步后，核对 `Stop`、`SubagentStop`、`SessionEnd` 和 `PostToolUse` 对应的实际命令。按 Y 一次批准待审核的 TokTaken 命令，直接回车默认拒绝。向导会回读授权状态，已批准的命令无需重复确认，已禁用的命令保持禁用。
-2. 如果本机没有支持查询和写入钩子状态的 Codex CLI、核对失败或选择了拒绝，请在 Codex CLI 的 `/hooks` 或桌面端「设置 → Hooks」中手动核对并批准。单独运行 `toktaken install codex` 或 `toktaken update codex` 不会写入批准记录。
-3. 重启 Codex，运行 `toktaken doctor`。看到 `[REVIEW] codex` 时，按提示检查未批准、已变更、已禁用或无法核实的命令。看到 `[OK] codex` 后，新建一次包含工具调用的对话，在看板核对实时用量和已完成轮次。本地诊断无法证明服务器已收到数据。
+1. 运行 `toktaken setup`，核对 Harness 选择页的上报说明。勾选 Codex 并按 Enter 即同意安装本地插件并批准本机四条命令，不再弹出第二次授权。工具调用后（`PostToolUse`）增量上报，回合、子代理和会话结束（`Stop`、`SubagentStop`、`SessionEnd`）处理完成轮次。读取本机会话，向已启用的服务器发送模型、Token、耗时和项目、会话标识等用量信息，不发送对话正文。登录与历史同步仍单独选择。
+2. 共享同一 `CODEX_HOME` 的 App 和 CLI 使用同一个 `toktaken@toktaken-reporter`。macOS 优先使用 App 随附的 Codex。向导通过 app-server 注册专用本地市场并安装插件，核验来源、事件、命令、脚本内容后仅合并待授权项，随后重新读取。旧版 TokTaken 用户钩子在新插件安装验证后移除，其他命令保留。无法确认来源或被禁用时请先检查配置。尚未完整授权的安装默认不选，未勾选保留现状。完整授权后取消勾选会卸载。
+3. 单独执行 `toktaken install codex` 或 `toktaken update codex` 不会新增授权。找不到可用的 Codex 时只能注册旧版用户钩子，安装 Codex 后请重新运行 setup。插件接口不受支持时请升级 Codex。核验失败时在 Codex CLI 的 `/hooks` 或桌面端「设置 → Hooks」核查。使用 `toktaken uninstall codex` 卸载插件及其本地市场，同时撤销该插件四个事件的信任，保留显式禁用状态。
+4. 重启 Codex，运行 `toktaken doctor`。看到 `[REVIEW] codex` 时，按提示检查未批准、已变更、已禁用或无法核实的命令。看到 `[OK] codex` 后，新建一次包含工具调用的对话，在看板核对实时用量和已完成轮次。本地诊断无法证明服务器已收到数据。
 
 如需补报本机仍有记录的历史轮次，可先用 `toktaken sync codex --dry-run` 检查范围，再执行 `toktaken sync codex`。历史同步无法重放当时的实时脉冲。
 
@@ -103,9 +104,9 @@ OpenCode V2 从 `plugins/` 自动发现插件。升级时会从 `opencode.json` 
 
 Antigravity CLI 通过 `cmd.exe` 调用 Node 运行 `PostInvocation` 和 `Stop`。前者在后台发送实时用量，后者等待整轮用量入队。
 
-Windows 版 Codex 通过 PowerShell 执行钩子。安装器使用 `&` 调用 Node 的绝对路径，运行 `hooks/toktaken-codex-hook.mjs`。事件数据通过标准输入传递，无需安装 Bash。macOS 和 Linux 继续使用原有的 Shell 脚本。Codex 的 `SessionEnd` 超时为 3 秒，其余事件为 15 秒。
+Windows 版 Codex 通过 PowerShell 执行钩子。安装器使用 `&` 调用 Node 的绝对路径，运行插件内的 `toktaken-codex-hook.mjs`。事件数据通过标准输入传递，无需安装 Bash。macOS 和 Linux 继续使用原有的 Shell 脚本。Codex 的 `SessionEnd` 超时为 3 秒，其余事件为 15 秒。
 
-如果旧版在 Windows 上报 `Unexpected token 'PostToolUse'`，请先升级到包含修复的 CLI，再运行 `toktaken update codex`。这会替换四个旧命令并保留用户的其他钩子。按上节步骤核对并批准变更后的命令。钩子返回 `{}` 仅表示允许 Codex 继续运行。
+如果旧版在 Windows 上报 `Unexpected token 'PostToolUse'`，请先升级到包含修复的 CLI，再运行 `toktaken update codex`。遇到无法核实的旧命令时，先在设置中检查并移除对应的 TokTaken 旧项，再按上节步骤安装。钩子返回 `{}` 仅表示允许 Codex 继续运行。
 
 ### 4.6 进度和批次
 

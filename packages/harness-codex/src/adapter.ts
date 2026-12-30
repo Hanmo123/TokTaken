@@ -1,6 +1,16 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -53,6 +63,8 @@ import {
   mapCodexUsage,
   parseRolloutFile,
 } from './rollout-parser.js'
+import { codexRequest } from './codex-app-server.js'
+import { pluginPaths, pluginRoot } from './plugin.js'
 import { findWindowsCodex } from './windows-codex.js'
 import { windowsHookCommand } from './windows-runner.js'
 import {
@@ -88,7 +100,7 @@ export interface CodexAdapterOptions {
 
 /**
  * Unified OpenAI Codex harness adapter covering Codex CLI (`codex-cli`) and
- * Codex Desktop App / VS Code / App Server (`codex-app`) via shared `~/.codex/hooks.json`.
+ * Codex Desktop App / VS Code / App Server (`codex-app`) via a shared local Codex plugin.
  *
  * Each ingested turn is dynamically tagged as `codex-cli` or `codex-app` based on
  * `session_meta.payload.source` and `session_meta.payload.originator`, preventing
@@ -98,7 +110,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
   readonly id = CODEX_HARNESS_ID
   readonly aliases = CODEX_HARNESS_ALIASES
   readonly displayName = 'Codex (CLI & App)'
-  readonly description = 'OpenAI Codex CLI, Desktop App & IDE (hooks.json Stop/SubagentStop/SessionEnd hooks)'
+  readonly description = 'OpenAI Codex CLI, Desktop App & IDE (TokTaken plugin)'
   readonly supportedEvents = CODEX_HOOK_EVENTS
   readonly defaultHookStdout: Record<string, unknown> = {}
 
@@ -114,7 +126,10 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     this.codexHome = path.resolve(
       options.codexHome ?? (envDir || path.join(options.homeDir ?? os.homedir(), '.codex'))
     )
-    this.binaryName = options.binaryName === undefined ? 'codex' : options.binaryName
+    const bundled = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
+    const useBundled = (options.platform ?? process.platform) === 'darwin' && existsSync(bundled)
+    this.binaryName =
+      options.binaryName === undefined ? (useBundled ? bundled : 'codex') : options.binaryName
   }
 
   getCodexHome(targetDir?: string): string {
@@ -140,8 +155,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     return path.join(this.codexHome, 'sessions')
   }
 
-  getHookEntries(nodePath: string, targetDir?: string) {
-    const runnerPath = this.getRunnerPath(targetDir)
+  getHookEntries(nodePath: string, targetDir?: string, runnerPath = this.getRunnerPath(targetDir)) {
     return CODEX_HOOK_EVENTS.map((event) => ({
       event,
       command: this.windows
@@ -182,9 +196,27 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       legacy =
         this.windows && listInstalledTokTakenCodexEvents(config, CODEX_RUNNER_FILENAME).length > 0
     } catch (error) {
-      details.push(`hooks.json unreadable: ${error instanceof Error ? error.message : String(error)}`)
+      details.push(
+        `hooks.json unreadable: ${error instanceof Error ? error.message : String(error)}`
+      )
     }
-    const installedPath = legacy ? path.join(codexHome, 'hooks', CODEX_RUNNER_FILENAME) : runnerPath
+    let installedPath = legacy ? path.join(codexHome, 'hooks', CODEX_RUNNER_FILENAME) : runnerPath
+    let installPath = hooksPath
+    if (existsSync(pluginRoot(codexHome))) {
+      try {
+        const plugin = await pluginPaths(this, codexHome)
+        const { summary } = await plugin.read()
+        if (summary.installed) {
+          const current = await plugin.current()
+          installPath = current.hooksPath
+          installedPath = current.runner
+          events = [...CODEX_HOOK_EVENTS]
+          details.push(summary.enabled ? 'Codex plugin installed' : 'Codex plugin disabled')
+        }
+      } catch (error) {
+        details.push(`Unable to read Codex plugin: ${String(error)}`)
+      }
+    }
     const runnerExists = existsSync(installedPath)
     const installed = events.length > 0 && runnerExists
     details.push(
@@ -233,7 +265,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       ...(version ? { version } : {}),
       ...versionMeta,
       hookRuntime,
-      installPath: hooksPath,
+      installPath,
       dataPath,
       details,
     }
@@ -244,6 +276,72 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     const runnerPath = this.getRunnerPath(options.targetDir)
     // Read existing hooks.json first so invalid JSON aborts before writing anything.
     const { config } = await readHooksConfigFile(hooksPath)
+
+    const home = this.getCodexHome(options.targetDir)
+    if (await this.detectBinaryVersion(await this.resolveBinary())) {
+      await mkdir(home, { recursive: true, mode: 0o700 })
+      const pruned = pruneTokTakenCodexHooks(config)
+      if (pruned.removed) {
+        const entries = this.getHookEntries(options.nodePath, home)
+        const result = await codexRequest<{
+          data: {
+            hooks: {
+              source: string
+              sourcePath: string
+              command: string
+              eventName: string
+              enabled: boolean
+              timeoutSec: number
+              matcher: string | null
+              async: boolean
+            }[]
+          }[]
+        }>(this, 'hooks/list', { cwds: [home] }, home)
+        const sourcePath = await realpath(hooksPath)
+        const owned = result.data[0]?.hooks.filter(
+          (hook) =>
+            hook.source === 'user' &&
+            hook.sourcePath === sourcePath &&
+            hook.enabled &&
+            hook.matcher === null &&
+            !hook.async &&
+            entries.some(
+              (e) =>
+                e.command === hook.command &&
+                e.timeoutSeconds === hook.timeoutSec &&
+                e.event.toLowerCase() === hook.eventName.toLowerCase()
+            )
+        )
+        const old = await readFile(runnerPath, 'utf8').catch(() => '')
+        if (
+          owned?.length !== pruned.removed ||
+          !old.includes('Managed by TokTaken harness reporter (codex).')
+        ) {
+          throw new Error('旧版 Codex 钩子已禁用或无法核实，请手动检查后再迁移。')
+        }
+      }
+      const plugin = await pluginPaths(this, home)
+      const targetPath = await plugin.install(
+        options.nodePath,
+        this.buildRunner(options),
+        resolvePluginVersion(options.pluginVersion, ADAPTER_PLUGIN_VERSION)
+      )
+      if (pruned.removed) {
+        const latest = await readHooksConfigFile(hooksPath)
+        if (JSON.stringify(latest.config) !== JSON.stringify(config))
+          throw new Error('Codex hooks changed during migration')
+        await writeHooksConfigFile(hooksPath, pruned.config)
+        await rm(runnerPath, { force: true })
+      }
+      return {
+        harness: this.id,
+        installed: true,
+        targetPath,
+        details: [`Installed TokTaken plugin for Codex CLI & App: ${targetPath}`],
+      }
+    }
+    if (existsSync(pluginRoot(home)))
+      throw new Error('Codex unavailable, cannot update existing plugin')
 
     await mkdir(path.dirname(runnerPath), { recursive: true, mode: 0o755 })
     await writeFile(runnerPath, this.buildRunner(options), { encoding: 'utf8', mode: 0o755 })
@@ -273,6 +371,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       harness: this.id,
       installed: true,
       targetPath: hooksPath,
+      warnings: ['Codex 不可用，仅注册旧版钩子。请安装 Codex 后重新运行 setup。'],
       details,
     }
   }
@@ -290,6 +389,17 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     const runnerPath = this.getRunnerPath(options?.targetDir)
     const details: string[] = []
 
+    const home = this.getCodexHome(options?.targetDir)
+    if (existsSync(pluginRoot(home))) {
+      const plugin = await pluginPaths(this, home)
+      await plugin.uninstall()
+      return {
+        harness: this.id,
+        removed: true,
+        targetPath: plugin.root,
+        details: ['Removed TokTaken Codex plugin and local marketplace'],
+      }
+    }
     const { config, existed } = await readHooksConfigFile(hooksPath)
     const pruned = existed ? pruneTokTakenCodexHooks(config) : { config, removed: 0 }
     if (pruned.removed > 0) {
@@ -419,10 +529,9 @@ export class CodexHarnessAdapter implements HarnessAdapter {
   ): Promise<HarnessSyncOutput> {
     const roots = options.dataDir
       ? [path.resolve(options.dataDir)]
-      : [
-          this.getDefaultSessionsDir(),
-          path.join(this.codexHome, 'archived_sessions'),
-        ].filter((dir) => existsSync(dir))
+      : [this.getDefaultSessionsDir(), path.join(this.codexHome, 'archived_sessions')].filter(
+          (dir) => existsSync(dir)
+        )
 
     if (roots.length === 0) {
       return { turns: [], scannedSessions: 0, cursorUpdates: [] }
@@ -463,8 +572,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         }
         if (options.since && lastActivity < options.since.getTime()) continue
 
-        const prelimSessionId =
-          extractSessionIdQuick(lines) ?? inferredId
+        const prelimSessionId = extractSessionIdQuick(lines) ?? inferredId
         if (options.sessionId && prelimSessionId !== options.sessionId) continue
         if (seenSessions.has(prelimSessionId)) continue
         seenSessions.add(prelimSessionId)
@@ -479,8 +587,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
           ...(version ? { fallbackHarnessVersion: version } : {}),
           ...(cursor ? { afterLineIndex: cursor.lastStepIndex } : {}),
           finalizeLastTurn:
-            isCompressedRolloutPath(filePath) ||
-            now.getTime() - lastActivity > IDLE_FINALIZE_MS,
+            isCompressedRolloutPath(filePath) || now.getTime() - lastActivity > IDLE_FINALIZE_MS,
         })
 
         const filteredTurns = options.since
@@ -880,7 +987,9 @@ export function inferSessionIdFromFilename(filePath: string): string {
   return uuidMatch?.[1] ?? base
 }
 
-function extractSessionIdQuick(lines: readonly { entry: { type?: string; payload?: Record<string, unknown> } }[]): string | undefined {
+function extractSessionIdQuick(
+  lines: readonly { entry: { type?: string; payload?: Record<string, unknown> } }[]
+): string | undefined {
   for (const { entry } of lines.slice(0, 5)) {
     if (entry.type === 'session_meta' && entry.payload) {
       const id = entry.payload.id ?? entry.payload.session_id

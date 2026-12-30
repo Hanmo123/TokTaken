@@ -2,11 +2,13 @@ import { readFile, realpath } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import {
   CODEX_HOOK_EVENTS,
+  CODEX_PLUGIN_ID,
+  codexRequest,
+  codexPluginHookKey,
+  pluginPaths,
   type CodexHarnessAdapter,
   type CodexHookEvent,
 } from '@toktaken/harness-codex'
-import { codexRequest } from './codex-app-server.js'
-import type { PromptAdapter } from './prompts.js'
 import { CLI_VERSION, type CliUi } from './ui.js'
 
 interface HookMetadata {
@@ -14,6 +16,7 @@ interface HookMetadata {
   eventName: string
   handlerType: string
   command?: string
+  pluginId: string
   source: string
   sourcePath: string
   matcher: string | null
@@ -35,7 +38,7 @@ interface HookReview {
   status: keyof typeof labels
 }
 
-/** Only accept the same user hooks that the adapter installs, never a filename substring. */
+/** Only accept the same plugin hooks that the adapter installs, never a filename substring. */
 export async function readCodexHooks(adapter: CodexHarnessAdapter): Promise<HookReview[] | null> {
   try {
     const result = await codexRequest<{ data: { hooks: HookMetadata[] }[] }>(
@@ -45,13 +48,28 @@ export async function readCodexHooks(adapter: CodexHarnessAdapter): Promise<Hook
     )
     const hooks = result.data[0]?.hooks
     if (!Array.isArray(hooks)) return null
-    const source = await realpath(adapter.getHooksConfigPath())
+    const plugin = await pluginPaths(adapter)
+    const { summary, hooks: declared } = await plugin.read()
+    if (
+      !summary.installed ||
+      !summary.enabled ||
+      declared.length !== CODEX_HOOK_EVENTS.length ||
+      hooks.filter((hook) => hook.pluginId === CODEX_PLUGIN_ID).length !== declared.length
+    )
+      return null
+    const { runner, hooksPath: source } = await plugin.current()
+    if ((await realpath(runner)) !== runner || (await realpath(source)) !== source) return null
     const reviews: HookReview[] = []
-    for (const { event, command, timeoutSeconds } of adapter.getHookEntries(process.execPath)) {
+    for (const { event, command, timeoutSeconds } of adapter.getHookEntries(
+      process.execPath,
+      undefined,
+      runner
+    )) {
       const eventName = event.charAt(0).toLowerCase() + event.slice(1)
       const matches = hooks.filter(
         (hook) =>
-          hook.source === 'user' &&
+          hook.source === 'plugin' &&
+          hook.pluginId === CODEX_PLUGIN_ID &&
           hook.sourcePath === source &&
           hook.isManaged === false &&
           hook.eventName === eventName &&
@@ -65,7 +83,8 @@ export async function readCodexHooks(adapter: CodexHarnessAdapter): Promise<Hook
       if (matches.length !== 1 || !hook) return null
       const { key, currentHash: hash, enabled, trustStatus } = hook
       if (
-        !key.startsWith(source + ':') ||
+        key !== codexPluginHookKey(event) ||
+        !declared.some((item) => item.key === key && item.eventName === eventName) ||
         typeof hash !== 'string' ||
         !hash ||
         typeof enabled !== 'boolean'
@@ -96,6 +115,12 @@ export function codexReviewHint(hooks: HookReview[] | null): string | undefined 
   return `${details}。历史同步不依赖钩子。${manualReview}`
 }
 
+async function installedRunner(adapter: CodexHarnessAdapter) {
+  const plugin = await pluginPaths(adapter)
+  const { runner } = await plugin.current()
+  return readFile(runner, 'utf8')
+}
+
 async function approveReviewedHooks(
   adapter: CodexHarnessAdapter,
   reviewed: HookReview[],
@@ -105,10 +130,7 @@ async function approveReviewedHooks(
   try {
     // Do not approve a replacement command, a reordered entry or a changed runner.
     const current = await readCodexHooks(adapter)
-    if (
-      !isDeepStrictEqual(current, reviewed) ||
-      (await readFile(adapter.getRunnerPath(), 'utf8')) !== runner
-    ) {
+    if (!isDeepStrictEqual(current, reviewed) || (await installedRunner(adapter)) !== runner) {
       return `审核期间钩子已变化，本次未批准。${manualReview}`
     }
     const value = Object.fromEntries(pending.map(({ key, hash }) => [key, { trusted_hash: hash }]))
@@ -119,6 +141,7 @@ async function approveReviewedHooks(
     const verified = await readCodexHooks(adapter)
     if (
       !verified ||
+      (await installedRunner(adapter)) !== runner ||
       verified.some(
         ({ key, hash }, index) => key !== reviewed[index]?.key || hash !== reviewed[index]?.hash
       )
@@ -134,7 +157,6 @@ async function approveReviewedHooks(
 export async function reviewCodexHooks(
   adapter: CodexHarnessAdapter,
   cliEntryPath: string,
-  prompts: PromptAdapter,
   writeOut: (chunk: string) => void,
   ui: CliUi
 ): Promise<void> {
@@ -145,25 +167,13 @@ export async function reviewCodexHooks(
     pluginVersion: CLI_VERSION,
   })
   const warn = (message: string) => writeOut(`${ui.statusLine('warn', message, 2)}\n`)
-  if (!hooks || (await readFile(adapter.getRunnerPath(), 'utf8').catch(() => null)) !== runner) {
+  if (!hooks || (await installedRunner(adapter).catch(() => null)) !== runner) {
     return warn(unavailable)
   }
 
   let hint = codexReviewHint(hooks)
   const pending = hooks.filter((hook) => hook.status === 'untrusted' || hook.status === 'modified')
-  if (pending.length && prompts.isInteractive) {
-    writeOut(`${ui.section('批准 Codex 自动上报')}\n`)
-    writeOut(`${ui.railLine('  批准后，Codex 将在本机运行以下命令，向已配置的服务器上报用量。')}\n`)
-    for (const hook of hooks) {
-      writeOut(`${ui.railLine(`  [${labels[hook.status]}] ${hook.event}`)}\n`)
-      writeOut(`${ui.railLine(`    ${hook.command}`, 4)}\n`)
-    }
-    const consent = await prompts.confirm({
-      message: `是否在本机批准这 ${pending.length} 条待审核的 TokTaken 命令？`,
-      defaultValue: false,
-    })
-    if (consent) hint = await approveReviewedHooks(adapter, hooks, pending, runner)
-  }
+  if (pending.length) hint = await approveReviewedHooks(adapter, hooks, pending, runner)
   if (hint) return warn(hint)
   writeOut(
     `${ui.statusLine('success', '本机 Codex 自动上报命令已批准。请重启 Codex 并新建会话验证上报。', 2)}\n`

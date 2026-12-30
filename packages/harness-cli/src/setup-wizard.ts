@@ -17,7 +17,7 @@ import {
   type ReporterPaths,
 } from '@toktaken/harness-core'
 import { tryOpenBrowser, type OpenBrowserFn } from './browser.js'
-import { reviewCodexHooks } from './codex-approval.js'
+import { readCodexHooks, reviewCodexHooks } from './codex-approval.js'
 import {
   collectHarnessStatuses,
   formatPluginVersionTransition,
@@ -360,12 +360,22 @@ export async function runHarnessConfigurationStep(
   if (outdatedStatuses.length > 0) {
     writeOut(
       `${ui.railLine()}\n${renderOutdatedPluginsCallout(outdatedStatuses, ui, {
-        actionHint: '已默认勾选已安装的 Harness，直接按 Enter 确认即可更新至当前 CLI 版本。',
+        actionHint: '勾选需更新的 Harness，按 Enter 更新至当前 CLI 版本。',
       })}`
     )
   }
 
   writeOut(`${ui.railLine()}\n`)
+  const codex = registry.get('codex')
+  const codexInstalled = statusMap.get('codex')?.installed
+  const keepCodex = codexInstalled && codex instanceof CodexHarnessAdapter &&
+    (await readCodexHooks(codex))?.every(hook => hook.status === 'trusted')
+  writeOut(`${ui.railLine('勾选并确认后，TokTaken 将读取本机会话，向已启用的服务器上报模型、Token、耗时、项目和会话标识等用量数据，不发送对话正文。')}\n`)
+  writeOut(`${ui.railLine('Codex 和 Claude Code 在工具调用后（PostToolUse）、回合结束（Stop）、子代理结束（SubagentStop）和会话结束（SessionEnd）上报。')}\n`)
+  writeOut(`${ui.railLine('Antigravity 在调用后和回合结束时、Pi 在消息和任务结束或关闭时、OpenCode 在步骤结束、会话空闲或执行结束时上报。')}\n`)
+  if (codex) {
+    writeOut(`${ui.railLine('勾选 Codex 即同意安装 App 与 CLI 共用的 TokTaken 插件，并授权本机执行上述四条上报命令，不再另行询问。')}\n`)
+  }
   const selectedIds = await prompts.multiSelect({
     message: '请选择要配置上报插件的 Harness',
     hint: '↑/↓ 移动 · Space 勾选 · A 全选 · Enter 确认 · Esc 取消',
@@ -386,8 +396,8 @@ export async function runHarnessConfigurationStep(
       return {
         value: adapter.id,
         label: `${adapter.displayName} (${adapter.id})`,
-        hint: badge,
-        checked: hadPreviouslyInstalled ? installed : detected,
+        hint: adapter === codex && installed ? `${badge} · ${keepCodex ? '取消勾选将卸载' : '未勾选保留现状'}` : badge,
+        checked: adapter === codex ? Boolean(keepCodex) : hadPreviouslyInstalled ? installed : detected,
       }
     }),
   })
@@ -418,11 +428,14 @@ export async function runHarnessConfigurationStep(
       for (const warning of result.warnings ?? []) {
         writeOut(`${ui.statusLine('warn', warning, 4)}\n`)
       }
+      if (adapter instanceof CodexHarnessAdapter && prompts.isInteractive) {
+        await reviewCodexHooks(adapter, cliEntryPath, writeOut, ui)
+      }
       const hint = getHarnessActivationHint(adapter.id, 'zh')
       if (hint && !(adapter instanceof CodexHarnessAdapter)) {
         activationHints.push({ displayName: adapter.displayName, hint })
       }
-    } else if (wasInstalled) {
+    } else if (wasInstalled && (adapter !== codex || keepCodex)) {
       const result = await adapter.uninstall()
       if (result.removed) {
         removedCount += 1
@@ -552,11 +565,6 @@ export async function runHarnessConfigurationStep(
         writePostSyncSummary(syncResult, writeOut, ui)
       }
     }
-  }
-
-  const codex = registry.get('codex')
-  if (codex instanceof CodexHarnessAdapter && selectedSet.has(codex.id)) {
-    await reviewCodexHooks(codex, cliEntryPath, prompts, writeOut, ui)
   }
 
   if (!options.suppressFooterHint) {
