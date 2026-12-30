@@ -1,9 +1,10 @@
+import { transformTurnToV2 } from '@toktaken/harness-core'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   OpenClawTelemetryCollector,
-  hashSessionKey,
-  sanitizeOpenClawSessionId,
+
+  resolveOpenClawSessionId,
   type OpenClawCollectedEmission,
 } from '../src/index.js'
 
@@ -241,6 +242,7 @@ describe('OpenClawTelemetryCollector', () => {
 
     assert.ok(emitted)
     // Must emit AT MOST ONE turn-summary request using attemptUsage ONLY (2000/600, NOT 3100/950!)
+    assert.equal(emitted.realtime, undefined)
     assert.equal(emitted.turn.requests.length, 1)
     assert.equal(emitted.turn.requests[0]!.usage.inputTokens, 2000)
     assert.equal(emitted.turn.requests[0]!.usage.outputTokens, 600)
@@ -248,7 +250,7 @@ describe('OpenClawTelemetryCollector', () => {
     assert.equal(emitted.turn.requests[0]!.model, 'gpt-5.4')
     assert.equal(emitted.turn.requests[0]!.provider, 'openai')
     assert.equal(emitted.turn.requests[0]!.reasoningEffort, 'xhigh')
-    assert.equal(emitted.turn.requests[0]!.tags?.usageGranularity, 'turn_summary')
+    assert.equal(emitted.turn.requests[0]!.tags?.usageGranularity, undefined)
     // Multi-call turn duration must NOT be attributed to a single request row
     assert.equal(emitted.turn.requests[0]!.durationMs, 0)
     // Turn active duration still sums the two observed model calls (800 + 700 = 1500ms)
@@ -276,8 +278,9 @@ describe('OpenClawTelemetryCollector', () => {
       t0 + 1010
     )
     assert.ok(emitted2)
+    assert.equal(emitted2.realtime, undefined)
     assert.equal(emitted2.turn.requests.length, 1)
-    assert.equal(emitted2.turn.requests[0]!.tags?.usageGranularity, 'last_call_only')
+    assert.equal(emitted2.turn.requests[0]!.tags?.usageGranularity, undefined)
     assert.equal(emitted2.turn.requests[0]!.usage.inputTokens, 500)
     assert.equal(emitted2.turn.requests[0]!.durationMs, 0)
 
@@ -388,7 +391,11 @@ describe('OpenClawTelemetryCollector', () => {
     assert.ok(childEmission)
     assert.equal(childEmission.turn.parentTurnId, parentEmission.turn.turnId)
     assert.equal(childEmission.turn.requests[0]!.type, 'subagent')
-    assert.equal(childEmission.turn.requests[0]!.subagentRole, 'researcher')
+    assert.equal(childEmission.turn.requests[0]!.subagentRole, 'subagent')
+    const wire = transformTurnToV2(childEmission.turn, Buffer.alloc(32))
+    assert.ok(wire.ok)
+    assert.match(wire.payload.tags?.agentId ?? '', /^[0-9a-f]{32}$/)
+    assert.doesNotMatch(JSON.stringify(wire.payload), /researcher/)
     assert.equal(childEmission.turn.requests[0]!.model, 'gemini-2.5-pro')
 
     // Run stopped cancels buffered run cleanly
@@ -550,7 +557,9 @@ describe('OpenClawTelemetryCollector', () => {
     )
 
     assert.ok(emission)
-    const serialized = JSON.stringify(emission)
+    const wire = transformTurnToV2(emission.turn, Buffer.alloc(32))
+    assert.ok(wire.ok)
+    const serialized = JSON.stringify(wire.payload)
     for (const forbidden of [
       SECRET_PROMPT,
       SECRET_REPLY,
@@ -567,13 +576,23 @@ describe('OpenClawTelemetryCollector', () => {
     }
 
     // PII sessionId MUST be hashed deterministically
-    assert.match(emission.turn.sessionId, /^oc-sid:[0-9a-f]{24}$/)
+    assert.match(wire.payload.sessionId, /^[0-9a-f]{32}$/)
     assert.equal(
-      sanitizeOpenClawSessionId(dirtyCtx.sessionId, dirtyCtx.sessionKey),
+      resolveOpenClawSessionId(dirtyCtx.sessionId, dirtyCtx.sessionKey),
       emission.turn.sessionId
     )
-    assert.match(hashSessionKey(dirtyCtx.sessionKey)!, /^oc-sk:[0-9a-f]{24}$/)
+
 
     collector.dispose()
   })
+})
+
+it('does not pulse for a nested provider ID or invent a session for an unbound callback', () => {
+  const collector = new OpenClawTelemetryCollector()
+  const event = { messages: [{ message: { role: 'assistant', id: 'nested', model: 'gpt-5', usage: { input: 1, output: 2 } } }] }
+  const ctx = { runId: 'run', completedTurn: { entryId: 'nested' }, sessionId: 'session' }
+  const emission = collector.onAgentEnd(event, ctx)
+  assert.ok(emission)
+  assert.equal(emission.realtime, undefined)
+  assert.equal(collector.onAgentEnd(event, { runId: 'unbound' }), null)
 })

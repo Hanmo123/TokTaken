@@ -1,3 +1,4 @@
+import { transformPulseToV2, transformTurnToV2 } from '@toktaken/harness-core'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -547,8 +548,32 @@ describe('@toktaken/harness-codex', () => {
       assert.equal(pulse2.realtime?.[0]?.requests[0]?.requestId, `${sid}:resp_rt_2`)
       assert.equal(pulse2.realtime?.[0]?.requests[0]?.model, 'gpt-6.2-sol')
       assert.equal(pulse2.realtime?.[0]?.requests[0]?.inputTokens, 2500)
+      const mask = Buffer.alloc(32)
+      const wireRequests = extractTurnsFromRollout(await parseRolloutFile(rolloutPath), { finalizeLastTurn: true }).turns.flatMap((turn) => {
+        const result = transformTurnToV2(turn, mask)
+        assert.ok(result.ok)
+        return result.payload.requests.map((r) => r.requestId)
+      })
+      const live = [pulse1, pulse2].flatMap((p) => {
+        const wire = transformPulseToV2(p.realtime![0]!, mask)
+        assert.ok(wire)
+        return wire.requests.map((r) => r.requestId)
+      })
+      assert.deepEqual(live.sort(), wireRequests.sort())
+
 
       // Verify runner script 3-second cooldown on burst PostToolUse calls.
+      await realtimeCursorStore.setMany(adapter.id, pulse2.realtimeCursorUpdates ?? [])
+      await appendFile(rolloutPath, [
+        { type: 'token_usage_record', payload: { usage: { input_tokens: 321, output_tokens: 12 } } },
+        { type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 15, output_tokens: 3 } } } },
+      ].map((line) => JSON.stringify(line)).join('\n') + '\n')
+      const skipped = await adapter.handleHook({
+        event: 'PostToolUse', rawStdin: JSON.stringify({ session_id: sid, transcript_path: rolloutPath }),
+        cliCommand: { nodePath: process.execPath, cliEntryPath: path.join(tmpDir, 'bin.js') },
+        config: dummyConfig, cursorStore, realtimeCursorStore, logger: noopLogger, now: new Date(),
+      })
+      assert.equal(skipped.realtime?.length ?? 0, 0)
       const counterFile = path.join(tmpDir, 'codex-pulse-count.log')
       const stampFile = path.join(tmpDir, 'codex-pulse.ts')
       const fakeCli = path.join(tmpDir, 'count-cli.js')

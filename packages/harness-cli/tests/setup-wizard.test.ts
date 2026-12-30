@@ -68,6 +68,7 @@ function createScriptedPrompts(script: ScriptedPromptOptions) {
       return next
     },
     async select<T extends string = string>(options: SelectPromptOptions<T>) {
+      if (options.options[1]?.value === 'full') return options.defaultValue!
       seenSelectOptions.push(options as unknown as SelectPromptOptions<string>)
       const next = selectQueue.shift()
       if (next === undefined) {
@@ -1236,4 +1237,47 @@ describe('toktaken interactive OAuth setup wizard, historical sync & Main Contro
       await rm(tmpDir, { recursive: true, force: true })
     }
   })
+})
+
+it('preselects each saved privacy mode, and cancellation leaves auth, policy and plugins untouched', async (t) => {
+  const homeDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-privacy-wizard-'))
+  t.after(() => rm(homeDir, { recursive: true, force: true }))
+  const paths = resolveReporterPaths({ homeDir, env: {} })
+  const registry = createDefaultHarnessRegistry({ homeDir })
+  let output = ''
+  let calls = 0
+  const base = { paths, env: {}, registry, stdout: (s: string) => { output += s },
+    stderr: (s: string) => { output += s }, fetchImpl: async () => {
+      calls++
+      return new Response(null, { status: 503 })
+    } }
+  assert.equal(await runCli({ ...base, argv: ['config', 'set', '--device-key', 'tt_dev_wizard_sample'] }), 0)
+  assert.match(output, /project-name-mode=partial/)
+  const defaults: string[] = []
+  const setup = async (action: 'full' | 'cancel' | 'enter') => {
+    const script = createScriptedPrompts({ confirms: [false], multiSelects: [[]] })
+    script.adapter.select = async <T extends string>(options: SelectPromptOptions<T>) => {
+      assert.match(options.message, /显示项目名/)
+      assert.ok(options.options.some((o) => o.label.includes('To****en')))
+      assert.ok(options.options.some((o) => o.label.includes('3e134aa7')))
+      defaults.push(options.defaultValue!)
+      if (action === 'cancel') throw new PromptCancelledError()
+      return (action === 'enter' ? options.defaultValue! : action) as T
+    }
+    const code = await runCli({ ...base, argv: ['setup'], prompts: script.adapter })
+    assert.equal(script.seenMultiSelectOptions.length, action === 'cancel' ? 0 : 1)
+    return code
+  }
+  assert.equal(await setup('full'), 0)
+  const before = await readStoredConfig(paths)
+  assert.equal(before.upstreams?.[0]?.privacy?.projectNameMode, 'full')
+  assert.equal(await setup('cancel'), 130)
+  assert.deepEqual(await readStoredConfig(paths), before)
+  assert.equal(await setup('enter'), 0)
+  assert.deepEqual(defaults, ['partial', 'full', 'full'])
+  assert.equal(calls, 0)
+  assert.equal(await runCli({ ...base, argv: ['config', 'set', '--project-name-mode', 'partial'] }), 0)
+  assert.equal((await readStoredConfig(paths)).upstreams?.[0]?.privacy?.projectNameMode, 'partial')
+  assert.equal(await runCli({ ...base, argv: ['config', 'set', '--project-name-mode', 'bad'] }), 1)
+  assert.match(output, /partial 或 full/)
 })

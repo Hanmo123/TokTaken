@@ -84,6 +84,9 @@ function countTokens({ usage }: TelemetryRequestInput): number {
   return usage.inputTokens + (usage.cacheReadTokens ?? 0) + writes + usage.outputTokens
 }
 
+// Only intentional, static adapter capability notices may reach diagnostics verbatim.
+export class SyncCapabilityError extends Error {}
+
 export function isSyncCapableAdapter(adapter: HarnessAdapter): boolean {
   return typeof adapter.streamTurns === 'function' || typeof adapter.collectTurns === 'function'
 }
@@ -108,11 +111,16 @@ export function formatFlushSummary(
   const tone = summary.deferred || summary.dropped ? 'warn' : 'success'
   const headline = `${prefix}: sent=${summary.sent}, duplicates=${summary.duplicates}, deferred=${summary.deferred}, dropped=${summary.dropped}, remaining=${summary.remaining}`
   const lines = [ui.statusLine(tone, headline)]
+  for (const u of summary.upstreams ?? []) {
+    if (u.pauseReason) lines.push(ui.statusLine('warn', u.name + (u.pauseReason === 'E_CLIENT_UPGRADE_REQUIRED'
+      ? ' 已暂停上报，请升级 TokTaken 客户端。'
+      : ' 已暂停上报，project-name-mode 必须为 partial 或 full。')))
+  }
   if (summary.upstreams && summary.upstreams.length > 1) {
     for (const u of summary.upstreams) {
       lines.push(
         ui.railLine(
-          `    ${u.name.padEnd(14)} sent=${u.sent}, duplicates=${u.duplicates}, deferred=${u.deferred}, dropped=${u.dropped}, remaining=${u.remaining} ${ui.dim(`(${u.apiUrl})`)}`,
+          `    ${u.name.padEnd(14)} sent=${u.sent}, duplicates=${u.duplicates}, deferred=${u.deferred}, dropped=${u.dropped}, remaining=${u.remaining} ${ui.dim(`(${new URL(u.apiUrl).origin})`)}`,
           18
         )
       )
@@ -146,13 +154,13 @@ export async function runHistoricalSync(
     writeOut(`\n${ui.banner(title)}\n${ui.railLine()}\n`)
   }
 
-  const config = await loadReporterConfig({ paths, env })
+  const config = await loadReporterConfig({ paths, env, readOnly: Boolean(options.dryRun) })
   const logger = createReporterLogger({ logFile: paths.logFile, debug: config.debug })
   // Even an older adapter returning ordinary cursorUpdates cannot write into
   // the full-history namespace during a date-filtered scan.
   const cursorStore = new FileCursorStore(
     paths.cursorDir,
-    options.since ? { since: options.since } : {}
+    { configDir: paths.configDir, ...(options.since ? { since: options.since } : {}) }
   )
 
   const adapterStats: AdapterSyncStats[] = []
@@ -261,7 +269,7 @@ export async function runHistoricalSync(
 
       for await (const batch of source) {
         if (batch.skippedReason) {
-          if (syncAdapters.length === 1) throw new Error(batch.skippedReason)
+          if (syncAdapters.length === 1) throw new SyncCapabilityError(batch.skippedReason)
           writeOut(ui.statusLine('warn', `Skipped ${adapter.id}: ${batch.skippedReason}`) + '\n')
           skipped = true
           break
@@ -277,7 +285,7 @@ export async function runHistoricalSync(
             if (samples.length < 10) {
               const tokens = requests.reduce((sum, req) => sum + countTokens(req), 0)
               samples.push(
-                `    • ${turn.turnId}  ${turn.endedAt}  project=${turn.projectKey ?? '-'}  reqs=${requests.length}  tokens=${tokens}`
+                `    • ${turn.endedAt}  reqs=${requests.length}  tokens=${tokens}`
               )
             }
             if (requests.length > LEGACY_TURN_REQUEST_LIMIT) {
@@ -366,7 +374,7 @@ export async function runHistoricalSync(
     if (totalTurns === 0) {
       const pending = config.disabled ? {} : await spool.countPendingByUpstream(names)
       if (Object.values(pending).some((count) => count > 0)) {
-        const flushSummary = await reporter.flush({ upstreams: names })
+        const flushSummary = await reporter.flush({ upstreams: names, historical: true })
         await commitScans(!hasFailures(flushSummary))
         writeOut(formatFlushSummary('Flush result', flushSummary, ui))
         if (!embedded) writeOut(ui.footer() + '\n')
@@ -379,6 +387,7 @@ export async function runHistoricalSync(
           exitCode: hasFailures(flushSummary) ? 1 : 0,
         }
       }
+      await reporter.flushProjectLabels(reporter.getTargetUpstreams(targetUpstreams))
       await commitScans(true)
       if (!embedded) {
         writeOut(
@@ -505,6 +514,9 @@ function createDelivery(params: {
   // An old spool file may be drained before its transcript is reached. Remember
   // only identities and outcomes, also covering repeated turns in overlapping sources.
   const confirmed = new Map<string, boolean>()
+  const failedWireSessions = new Set<string>()
+  const wireKey = (name: string, turn: TelemetryTurnIngestInput) => JSON.stringify([name, deliveryKey(turn)])
+  const wireSession = (name: string, turn: TelemetryTurnIngestInput) => JSON.stringify([name, sessionKey(turn)])
   const failedSessions = new Set<string>()
   const aggregatedByUpstream = new Map<string, UpstreamFlushSummary>(
     resolvedTargets.map((u) => [
@@ -527,29 +539,34 @@ function createDelivery(params: {
   async function send(batch: UploadChunk) {
     const activeTargetNames = initialTargetNames.filter((name) => !run.state(name).paused)
     const chunkTurns = batch.turns
-    const queued = await reporter.enqueueTurns(
-      chunkTurns.filter((turn) => !confirmed.has(deliveryKey(turn))),
-      {
-        ...(targetUpstreams ? { targetUpstreams } : {}),
-      }
-    )
+    const prepared = new Map<string, Map<string, { turn: string; session: string }>>()
+    const queued = await reporter.enqueueTurns(chunkTurns, {
+      ...(targetUpstreams ? { targetUpstreams } : {}),
+      onPrepared(source, payload, name) {
+        const sourceKey = deliveryKey(source)
+        const targets = prepared.get(sourceKey) ?? new Map()
+        const turn = wireKey(name, payload)
+        targets.set(name, { turn, session: wireSession(name, payload) })
+        prepared.set(sourceKey, targets)
+        return !confirmed.has(turn)
+      },
+    })
     const skippedInChunk = Math.max(0, chunkTurns.length - queued)
 
     let chunkMaxDue = queued
     const chunkSummary = await reporter.flush({
       upstreams: activeTargetNames,
       run,
+      historical: true,
+      deferLabels: true,
       onDelivery: (turn, deliveries) => {
-        // A selectively queued backlog entry may not yet have been staged
-        // for every target. Its later transcript chunk must still enqueue it.
-        if (!initialTargetNames.every((name) => deliveries[name])) return
-        const key = deliveryKey(turn)
-        const success = initialTargetNames.every((name) => {
-          const status = deliveries[name]?.status
-          return status === 'sent' || status === 'duplicate'
-        })
-        if (!success) failedSessions.add(sessionKey(turn))
-        confirmed.set(key, success && confirmed.get(key) !== false)
+        for (const [name, { status }] of Object.entries(deliveries)) {
+          if (!initialTargetNames.includes(name)) continue
+          const key = wireKey(name, turn)
+          const success = status === 'sent' || status === 'duplicate'
+          if (!success) failedWireSessions.add(wireSession(name, turn))
+          confirmed.set(key, success && confirmed.get(key) !== false)
+        }
       },
       onProgress: (step) => {
         displayTotal += Math.max(0, step.total - chunkMaxDue)
@@ -570,6 +587,7 @@ function createDelivery(params: {
     for (const u of chunkSummary.upstreams ?? []) {
       const agg = aggregatedByUpstream.get(u.name)
       if (agg) {
+        if (u.pauseReason) agg.pauseReason = u.pauseReason
         agg.sent += u.sent
         agg.duplicates += u.duplicates
         agg.deferred += u.deferred
@@ -579,9 +597,12 @@ function createDelivery(params: {
     }
 
     for (const turn of chunkTurns) {
-      const delivered = confirmed.get(deliveryKey(turn))
-      if (!delivered) failedSessions.add(sessionKey(turn))
-      if (delivered === undefined) missingDeliveries++
+      const targets = prepared.get(deliveryKey(turn))
+      const missing = !targets || targets.size !== initialTargetNames.length ||
+        [...targets.values()].some((t) => !confirmed.has(t.turn))
+      if (missing || [...targets.values()].some((t) => !confirmed.get(t.turn) || failedWireSessions.has(t.session)))
+        failedSessions.add(sessionKey(turn))
+      if (missing) missingDeliveries++
     }
 
     const remainingActiveUpstreams = initialTargetNames.filter((name) => !run.state(name).paused)
@@ -619,6 +640,11 @@ function createDelivery(params: {
   }
 
   async function finish(): Promise<FlushSummary> {
+    await reporter.flushProjectLabels(resolvedTargets)
+    for (const target of resolvedTargets) {
+      if (target.localId && await spool.upgradeRequired(target.localId))
+        aggregatedByUpstream.get(target.name)!.pauseReason = 'E_CLIENT_UPGRADE_REQUIRED'
+    }
     const finalRemainingTotal = await spool.count()
     const finalPendingByUpstream = await spool.countPendingByUpstream(initialTargetNames)
 

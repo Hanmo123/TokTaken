@@ -1,3 +1,4 @@
+import { LocalState } from './local-state.js'
 import crypto from 'node:crypto'
 import { mkdir, open, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -11,6 +12,7 @@ import type {
 export const DEFAULT_MAX_REALTIME_CURSORS_PER_HARNESS = 5_000
 
 export interface FileRealtimeCursorStoreOptions {
+  configDir?: string
   maxCursorsPerHarness?: number
 }
 
@@ -32,10 +34,12 @@ export interface IncrementalJsonlReadResult {
  * advance or mutate durable turn-end `SessionCursor` watermarks.
  */
 export class FileRealtimeCursorStore implements RealtimeCursorStoreLike {
+  private readonly storage: LocalState
   private readonly realtimeCursorDir: string
   private readonly maxCursorsPerHarness: number
 
   constructor(realtimeCursorDir: string, options: FileRealtimeCursorStoreOptions = {}) {
+    this.storage = new LocalState(options.configDir ?? realtimeCursorDir)
     this.realtimeCursorDir = realtimeCursorDir
     this.maxCursorsPerHarness =
       options.maxCursorsPerHarness ?? DEFAULT_MAX_REALTIME_CURSORS_PER_HARNESS
@@ -68,7 +72,7 @@ export class FileRealtimeCursorStore implements RealtimeCursorStoreLike {
   private async readState(harness: HarnessId): Promise<RealtimeCursorState> {
     try {
       const raw = await readFile(this.filePathFor(harness), 'utf8')
-      const parsed = JSON.parse(raw) as Partial<RealtimeCursorState>
+      const parsed = await this.storage.decode(raw) as Partial<RealtimeCursorState>
       if (
         parsed &&
         parsed.version === 1 &&
@@ -87,7 +91,7 @@ export class FileRealtimeCursorStore implements RealtimeCursorStoreLike {
     await mkdir(this.realtimeCursorDir, { recursive: true, mode: 0o700 })
     const target = this.filePathFor(harness)
     const temp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
-    await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    await writeFile(temp, await this.storage.encode(state), { encoding: 'utf8', mode: 0o600 })
     await rename(temp, target)
   }
 

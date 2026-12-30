@@ -1,3 +1,4 @@
+import { identities } from './wire-fixture.js'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -11,7 +12,6 @@ import {
   FileCursorStore,
   orderedMap,
   resolveReporterPaths,
-  sanitizeTurnPayload,
   sessionBatch,
   type HarnessAdapter,
   type SessionCursor,
@@ -27,12 +27,13 @@ async function fixture(t: TestContext) {
   const homeDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-stream-'))
   t.after(() => rm(homeDir, { recursive: true, force: true }))
   const paths = resolveReporterPaths({ homeDir, env: {} })
-  const store = new FileCursorStore(paths.cursorDir)
+  const store = new FileCursorStore(paths.cursorDir, { configDir: paths.configDir })
   const registry = createDefaultHarnessRegistry({ homeDir })
   const accepted = new Map<string, Turn>()
   const wire: Turn[] = []
   function ack(init?: RequestInit, reject?: (turns: Turn[]) => Response | undefined) {
     const body = JSON.parse(String(init?.body))
+    if (body.labels) return Response.json({ data: body })
     const turns: Turn[] = body.turns ?? [body]
     const fault = reject?.(turns)
     if (fault) return fault
@@ -57,7 +58,7 @@ async function fixture(t: TestContext) {
         : results[0],
     })
   }
-  return { homeDir, paths, store, registry, accepted, wire, ack }
+  return { homeDir, paths, store, registry, accepted, wire, ack, ids: await identities(paths, env) }
 }
 
 const hasZstd = typeof zlib.zstdCompressSync === 'function'
@@ -111,7 +112,7 @@ test(
         assert.equal(result.exitCode, 0)
         assert.equal(result.totalSessions, serial.scannedSessions)
         assert.equal(result.totalRequests, serial.turns.length * 3)
-        assert.deepEqual(f.wire, serial.turns.map(sanitizeTurnPayload), adapter.id)
+        assert.deepEqual(f.wire, serial.turns.map(f.ids.turn), adapter.id)
         const snapshot = await f.store.snapshot(adapter.id)
         const reference = await adapter.collectTurns!({ ...opts, includeReported: true }, deps)
         assert.deepEqual(
@@ -123,7 +124,7 @@ test(
           ordered(
             [...f.accepted.values()].filter((turn) => turn.harness === reference.turns[0]!.harness)
           ),
-          ordered(reference.turns.map(sanitizeTurnPayload)),
+          ordered(reference.turns.map(f.ids.turn)),
           adapter.id
         )
         const warm = await sync()
@@ -181,7 +182,7 @@ for (const fault of ['rejection', 'interruption'] as const) {
           adapters: [wrapped],
           fetchImpl: async (_, init) =>
             f.ack(init, (turns) =>
-              turns.some((turn) => turn.turnId.endsWith('legacy-terminal'))
+              turns.some((turn) => turn.turnId === f.ids.id(id + ':entry:legacy-terminal'))
                 ? new Response(null, { status: 422 })
                 : undefined
             ),
@@ -357,7 +358,7 @@ for (const fault of [422, 500, 'empty ACK', 'interrupt'] as const) {
             f.ack(init, (turns) => {
               if (
                 !turns.some(
-                  (turn) => turn.sessionId === 'session-xxxx1' && turn.turnId.endsWith(':u1')
+                  (turn) => turn.sessionId === f.ids.id('session-xxxx1', 'session') && turn.turnId === f.ids.id('session-xxxx1:u1')
                 )
               )
                 return

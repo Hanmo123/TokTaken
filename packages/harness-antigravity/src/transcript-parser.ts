@@ -155,7 +155,7 @@ export function extractTurnsFromSteps(
     const turnId = isContinuation
       ? `${baseTurnId}:c:${newPlannerSteps[0]!.step_index}`
       : baseTurnId
-    const parentTurnId = isContinuation ? baseTurnId : options.parentConversationId
+    const parentTurnId = isContinuation ? baseTurnId : undefined
 
     const turnTiming = computeTurnTiming(
       effectiveSegment,
@@ -173,7 +173,7 @@ export function extractTurnsFromSteps(
       tags.terminationReason = options.latestTerminationReason
     }
     if (options.parentConversationId) {
-      tags.parentConversationId = options.parentConversationId
+      tags.parentSessionId = options.parentConversationId
     }
 
     const turn: TelemetryTurnIngestInput = {

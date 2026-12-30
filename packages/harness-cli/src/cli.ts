@@ -1,6 +1,9 @@
+import { applyProjectMode, replaceLegacyRelay, needsPluginRefresh, markPluginsUpdated } from './privacy.js'
 import {
   loadReporterConfig,
   maskDeviceKey,
+  validMode,
+  setProjectNameMode,
   normalizeUpstreamName,
   RelayServer,
   removeUpstreamConfig,
@@ -38,6 +41,7 @@ import { runHook } from './hook.js'
 import { runSetupWizard, runUpstreamAuthorizationWizard } from './setup-wizard.js'
 import {
   isSyncCapableAdapter,
+  SyncCapabilityError,
   parseSinceOption,
   runHistoricalSync,
 } from './sync-runner.js'
@@ -219,7 +223,11 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           hasCustomStdout
         )
       case 'update':
-        return await handleUpdate(rest, registry, cliEntryPath, writeOut, ui)
+        await replaceLegacyRelay(paths, env, cliEntryPath)
+        const refresh = !target && needsPluginRefresh(paths)
+        const result = await handleUpdate(refresh ? [...rest, '--force'] : rest, registry, cliEntryPath, writeOut, ui)
+        if (refresh && !result) await markPluginsUpdated(paths)
+        return result
       case 'uninstall':
         return await handleUninstall(rest, registry, paths, writeOut, writeErr, ui, Boolean(targeted))
       case 'status':
@@ -288,7 +296,9 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         return 1
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+    const sensitive = ['sync', 'flush', 'doctor', 'status', 'relay'].includes(command)
+    const message = sensitive && !(error instanceof SyncCapabilityError) ? '本地遥测操作失败，请检查配置和文件访问权限。' :
+      error instanceof Error ? error.message : String(error)
     writeErr(`${ui.statusLine('error', `Error: ${message}`)}\n`)
     return 1
   }
@@ -403,17 +413,44 @@ async function handleConfig(
       changed = true
     }
 
-    if (!changed) {
+    const mode = parsed.flags['project-name-mode']
+    if (mode !== undefined && !validMode(mode)) {
+      const { upstreams } = await loadReporterConfig({ paths, env })
+      const target = parsed.flags.upstream === undefined
+        ? upstreams.find((u) => u.primary) ?? upstreams[0]
+        : upstreams.find((u) => u.name === parsed.flags.upstream)
+      if (target) await setProjectNameMode(paths, target, 'invalid')
+      writeErr(target ? '已暂停该上游上报，--project-name-mode 必须为 partial 或 full。\n' : 'Unknown upstream.\n')
+      return 1
+    }
+    if (parsed.flags.upstream !== undefined && (mode === undefined || changed)) {
+      writeErr('--upstream 仅适用于单独设置 --project-name-mode。\n')
+      return 1
+    }
+    if (!changed && mode === undefined) {
       writeErr(
-        'Usage: toktaken config set [--api-url <url>] [--device-key <key>] [--disabled true|false] [--debug true|false] [--timeout-ms <ms>]\n'
+        'Usage: toktaken config set [--api-url <url>] [--device-key <key>] [--disabled true|false] [--debug true|false] [--timeout-ms <ms>] [--project-name-mode partial|full] [--upstream <name>]\n'
       )
       return 1
     }
 
-    await updateStoredConfig(patch, paths)
+    if (changed) await updateStoredConfig(patch, paths)
     const relayStopped =
       patch.disabled === true ? await stopRelayService({ paths, writeOut, ui, quiet: true }) : false
     const next = await loadReporterConfig({ paths, env })
+    const profile = parsed.flags.upstream !== undefined
+      ? next.upstreams.find((u) => u.name === parsed.flags.upstream)
+      : next.upstreams.find((u) => u.primary) ?? next.upstreams[0]
+    if (!profile) {
+      writeErr('Unknown upstream.\n')
+      return 1
+    }
+    if (mode !== undefined) await applyProjectMode(paths, next, profile, mode, env, cliEntryPath, fetchImpl)
+    if (!validMode(profile.projectNameMode)) {
+      writeErr('已暂停上报，project-name-mode 必须为 partial 或 full。\n')
+      return 1
+    }
+    writeOut(`${profile.name} · project-name-mode=${profile.projectNameMode}\n`)
     writeOut(`${ui.statusLine('success', `Updated ${paths.configFile}`)}\n`)
     writeOut(
       `${ui.kvRows(
@@ -539,6 +576,7 @@ async function handleUpstream(
         [
           { key: 'apiUrl', value: result.upstream.apiUrl },
           { key: 'deviceKey', value: maskDeviceKey(result.upstream.deviceKey) },
+          { key: 'project-name-mode', value: result.upstream.privacy?.projectNameMode ?? 'partial' },
           { key: 'enabled', value: String(result.upstream.enabled !== false) },
         ],
         { sep: '=' }
@@ -698,6 +736,11 @@ async function handleInstall(
   const targetDir = typeof parsed.flags.dir === 'string' ? parsed.flags.dir : undefined
   const verbose = Boolean(parsed.flags.verbose)
 
+  const config = await loadReporterConfig({ paths, env })
+  for (const u of config.upstreams) {
+    writeOut(`${u.name} · ${validMode(u.projectNameMode) ? 'project-name-mode=' + u.projectNameMode : '已暂停上报，project-name-mode 必须为 partial 或 full。'}\n`)
+  }
+  await replaceLegacyRelay(paths, env, cliEntryPath)
   const installedRows = []
   for (const adapter of adapters) {
     const result = await adapter.install({
@@ -709,6 +752,7 @@ async function handleInstall(
     installedRows.push({ adapter, result })
   }
 
+  if (target === 'all' && !targetDir) await markPluginsUpdated(paths)
   writeOut(
     renderInstallSummaryCard({
       title: `TokTaken CLI v${CLI_VERSION} · Installed ${installedRows.length} Harness${installedRows.length === 1 ? '' : 'es'}`,
@@ -1000,7 +1044,7 @@ async function handleRelay(
         writeOut(
           `${ui.statusLine(
             'info',
-            `Relay already running (pid=${started.pid ?? 'unknown'}, socket=${started.socketPath})`
+            `Relay already running (pid=${started.pid ?? 'unknown'})`
           )}\n`
         )
       }
@@ -1018,7 +1062,7 @@ async function handleRelay(
         writeOut(
           `${ui.statusLine(
             'success',
-            `Relay listening on ${started.socketPath} (pid=${started.pid})`
+            `Relay running (pid=${started.pid})`
           )}\n`
         )
       }
@@ -1057,6 +1101,7 @@ export function formatHelpText(
     ['(no args)', 'Interactive Main Control Hub covering all CLI features'],
     ['setup [--api-url <url>]', 'Interactive device authorization, Harness setup & historical sync'],
     ['config [show|set|path]', 'Inspect or update API URL, device key, disabled, debug & timeout'],
+    ['config set --project-name-mode partial|full', 'Set project name privacy for the primary or named upstream (--upstream <name>)'],
     ['upstream <subcommand>', 'Manage reporting upstreams (list | add | set | enable | disable | remove)'],
     ['install [harness|all]', 'Interactive setup when omitted, or install a specific harness (--verbose)'],
     ['update [harness|all]', 'Update outdated installed Harness plugins to match CLI version (--verbose)'],

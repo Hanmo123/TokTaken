@@ -206,12 +206,8 @@ export function registerOpenClawHooks(
   for (const hookName of OPENCLAW_REGISTERED_HOOKS) {
     try {
       api.on(hookName, (event, ctx) => bridge.handleHook(hookName, event, ctx))
-    } catch (error) {
-      api.logger?.debug?.(
-        `TokTaken telemetry: optional hook "${hookName}" unavailable on this OpenClaw host (${
-          error instanceof Error ? error.message : String(error)
-        })`
-      )
+    } catch {
+      api.logger?.debug?.(`TokTaken telemetry: optional hook "${hookName}" unavailable`)
     }
   }
 

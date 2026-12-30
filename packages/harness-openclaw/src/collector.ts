@@ -1,6 +1,5 @@
 import {
   TurnActivity,
-  boundIdentifier,
   resolveProjectKey,
   sanitizeTurnPayload,
 } from '@toktaken/harness-core/hook'
@@ -14,14 +13,12 @@ import {
 import {
   extractWhitelistedMessage,
   extractWhitelistedUsage,
-  hashSessionKey,
   isHumanWaitToolName,
   isSyntheticDeliveryMirror,
   normalizeOpenClawModel,
   readString,
   sanitizeErrorCode,
-  sanitizeOpenClawSessionId,
-  sanitizeSubagentRole,
+  resolveOpenClawSessionId,
   shouldSkipDelegatedHarness,
   whitelistAgentContext,
   whitelistAgentEnd,
@@ -78,7 +75,7 @@ interface RunState {
   runKey: string
   runId?: string
   sessionId: string
-  sessionKeyHash?: string
+  sessionKey?: string
   agentId?: string
   workspaceDir?: string
   projectKey?: string
@@ -96,8 +93,9 @@ interface RunState {
 
 interface SubagentLink {
   parentTurnId?: string
-  requesterSessionKeyHash?: string
+  requesterSessionKey?: string
   subagentRole: string
+  agentId?: string
   resolvedProvider?: string
   resolvedModel?: string
   spawnedAtMs: number
@@ -145,9 +143,9 @@ export class OpenClawTelemetryCollector {
 
   private readonly activeRuns = new Map<string, RunState>()
   private readonly latestRunKeyBySession = new Map<string, string>()
-  private readonly latestRunKeyBySessionKeyHash = new Map<string, string>()
-  private readonly activeTurnHintBySessionKeyHash = new Map<string, string>()
-  private readonly subagentByChildKeyHash = new Map<string, SubagentLink>()
+  private readonly latestRunKeyBySessionKey = new Map<string, string>()
+  private readonly activeTurnHintBySessionKey = new Map<string, string>()
+  private readonly subagentByChildKey = new Map<string, SubagentLink>()
   private readonly emittedKeys = new Set<string>()
   private readonly seenMessageIdsBySession = new Map<string, Set<string>>()
 
@@ -298,49 +296,49 @@ export class OpenClawTelemetryCollector {
   onSubagentSpawned(rawEvent: unknown, rawCtx?: unknown, nowMs = this.now()): void {
     const event = whitelistSubagentSpawned(rawEvent)
     const ctx = whitelistSubagentContext(rawCtx)
-    const childKeyHash = hashSessionKey(event.childSessionKey ?? ctx.childSessionKey)
-    if (!childKeyHash) return
+    const childKey = readString(event.childSessionKey ?? ctx.childSessionKey)
+    if (!childKey) return
 
-    const requesterKeyHash = hashSessionKey(ctx.requesterSessionKey)
-    const parentTurnId = requesterKeyHash
-      ? this.activeTurnHintBySessionKeyHash.get(requesterKeyHash)
+    const requesterKey = readString(ctx.requesterSessionKey)
+    const parentTurnId = requesterKey
+      ? this.activeTurnHintBySessionKey.get(requesterKey)
       : undefined
-    const subagentRole = sanitizeSubagentRole(event.agentId) ?? 'subagent'
 
-    this.subagentByChildKeyHash.set(childKeyHash, {
+    this.subagentByChildKey.set(childKey, {
       ...(parentTurnId ? { parentTurnId } : {}),
-      ...(requesterKeyHash ? { requesterSessionKeyHash: requesterKeyHash } : {}),
-      subagentRole,
+      ...(requesterKey ? { requesterSessionKey: requesterKey } : {}),
+      subagentRole: 'subagent',
+      ...(event.agentId ? { agentId: event.agentId } : {}),
       ...(event.resolvedProvider ? { resolvedProvider: event.resolvedProvider } : {}),
       ...(event.resolvedModel ? { resolvedModel: event.resolvedModel } : {}),
       spawnedAtMs: nowMs,
     })
-    pruneMapOldest(this.subagentByChildKeyHash, MAX_SUBAGENT_LINKS)
+    pruneMapOldest(this.subagentByChildKey, MAX_SUBAGENT_LINKS)
   }
 
   onSubagentProgress(rawEvent: unknown, rawCtx?: unknown): void {
     const event = whitelistSubagentProgress(rawEvent)
     const ctx = whitelistSubagentContext(rawCtx)
-    const childKeyHash = hashSessionKey(event.childSessionKey ?? ctx.childSessionKey)
-    if (!childKeyHash) return
-    if (!this.subagentByChildKeyHash.has(childKeyHash)) {
-      const requesterKeyHash = hashSessionKey(ctx.requesterSessionKey)
-      this.subagentByChildKeyHash.set(childKeyHash, {
-        ...(requesterKeyHash ? { requesterSessionKeyHash: requesterKeyHash } : {}),
+    const childKey = readString(event.childSessionKey ?? ctx.childSessionKey)
+    if (!childKey) return
+    if (!this.subagentByChildKey.has(childKey)) {
+      const requesterKey = readString(ctx.requesterSessionKey)
+      this.subagentByChildKey.set(childKey, {
+        ...(requesterKey ? { requesterSessionKey: requesterKey } : {}),
         subagentRole: 'subagent',
         spawnedAtMs: this.now(),
       })
-      pruneMapOldest(this.subagentByChildKeyHash, MAX_SUBAGENT_LINKS)
+      pruneMapOldest(this.subagentByChildKey, MAX_SUBAGENT_LINKS)
     }
   }
 
   onSubagentEnded(rawEvent: unknown, rawCtx?: unknown, nowMs = this.now()): OpenClawCollectedEmission | null {
     const event = whitelistSubagentEnded(rawEvent)
     const ctx = whitelistSubagentContext(rawCtx)
-    const childKeyHash = hashSessionKey(event.targetSessionKey ?? ctx.childSessionKey)
-    if (!childKeyHash) return null
+    const childKey = readString(event.targetSessionKey ?? ctx.childSessionKey)
+    if (!childKey) return null
 
-    const pendingRunKey = this.latestRunKeyBySessionKeyHash.get(childKeyHash)
+    const pendingRunKey = this.latestRunKeyBySessionKey.get(childKey)
     let emission: OpenClawCollectedEmission | null = null
     if (pendingRunKey) {
       const run = this.activeRuns.get(pendingRunKey)
@@ -348,7 +346,7 @@ export class OpenClawTelemetryCollector {
         emission = this.finalizeLlmOutputOnlyRun(run, event.endedAt ?? nowMs, 'completed')
       }
     }
-    this.subagentByChildKeyHash.delete(childKeyHash)
+    this.subagentByChildKey.delete(childKey)
     return emission
   }
 
@@ -464,8 +462,8 @@ export class OpenClawTelemetryCollector {
       return null
     }
 
-    const subagentLink = run.sessionKeyHash
-      ? this.subagentByChildKeyHash.get(run.sessionKeyHash)
+    const subagentLink = run.sessionKey
+      ? this.subagentByChildKey.get(run.sessionKey)
       : undefined
     const subagentRole = subagentLink?.subagentRole
 
@@ -526,8 +524,8 @@ export class OpenClawTelemetryCollector {
         }
 
         const requestId = msg.id
-          ? boundIdentifier(`${run.sessionId}:${msg.id}`, 128)
-          : boundIdentifier(`${turnId}:${sequence}`, 128)
+          ? `${run.sessionId}:${msg.id}`
+          : `${turnId}:${sequence}`
 
         requests.push({
           requestId,
@@ -557,7 +555,7 @@ export class OpenClawTelemetryCollector {
           run.llmOutput?.reasoningEffort
         )
         requests.push({
-          requestId: boundIdentifier(`${turnId}:err:${failed.callId}`, 128),
+          requestId: `${turnId}:err:${failed.callId}`,
           sequence,
           model: modelInfo.model,
           ...(modelInfo.provider ? { provider: modelInfo.provider } : {}),
@@ -588,7 +586,7 @@ export class OpenClawTelemetryCollector {
         for (const failed of run.completedCalls.filter((c) => c.outcome === 'error')) {
           const modelInfo = normalizeOpenClawModel(failed.model ?? run.model, failed.provider ?? run.provider)
           requests.push({
-            requestId: boundIdentifier(`${turnId}:err:${failed.callId}`, 128),
+            requestId: `${turnId}:err:${failed.callId}`,
             sequence,
             model: modelInfo.model,
             ...(modelInfo.provider ? { provider: modelInfo.provider } : {}),
@@ -627,6 +625,12 @@ export class OpenClawTelemetryCollector {
     return this.commitEmission(run, {
       turnId,
       requests,
+      // A terminal storage ID anchors this event. Summary rows and failed
+      // calls have no corresponding message entry and cannot emit pulses.
+      ...(terminalEntryId && assistantMessages.at(-1)?.id === terminalEntryId &&
+        !run.sessionId.startsWith('oc-sk:') ? {
+        messageIds: new Set(assistantMessages.flatMap((msg) => msg.id ? [run.sessionId + ':' + msg.id] : [])),
+      } : {}),
       startedAtMs: run.startedAtMs,
       endedAtMs,
       durationMs: duration.durationMs,
@@ -646,16 +650,16 @@ export class OpenClawTelemetryCollector {
   onSessionEnd(rawEvent: unknown, rawCtx?: unknown, nowMs = this.now()): OpenClawCollectedEmission[] {
     const event = whitelistSessionEvent(rawEvent)
     const ctx = whitelistAgentContext(rawCtx)
-    const safeSessionId = sanitizeOpenClawSessionId(
+    const safeSessionId = resolveOpenClawSessionId(
       event.sessionId ?? ctx.sessionId,
       event.sessionKey ?? ctx.sessionKey
     )
-    const sessionKeyHash = hashSessionKey(event.sessionKey ?? ctx.sessionKey)
+    const sessionKey = readString(event.sessionKey ?? ctx.sessionKey)
     const emissions: OpenClawCollectedEmission[] = []
     for (const run of Array.from(this.activeRuns.values())) {
       if (
         run.sessionId === safeSessionId ||
-        (sessionKeyHash && run.sessionKeyHash === sessionKeyHash)
+        (sessionKey && run.sessionKey === sessionKey)
       ) {
         const emitted = this.finalizeLlmOutputOnlyRun(run, nowMs, 'completed')
         if (emitted) emissions.push(emitted)
@@ -669,15 +673,15 @@ export class OpenClawTelemetryCollector {
   onRunStopped(rawEvent: unknown, nowMs = this.now()): OpenClawCollectedEmission[] {
     const event = whitelistRunStopped(rawEvent)
     const runIdSet = new Set(event.runIds ?? [])
-    const keyHashSet = new Set(
+    const sessionKeys = new Set(
       (event.sessions ?? [])
-        .map((s) => hashSessionKey(s.sessionKey))
+        .map((s) => readString(s.sessionKey))
         .filter((h): h is string => Boolean(h))
     )
     const emissions: OpenClawCollectedEmission[] = []
     for (const run of Array.from(this.activeRuns.values())) {
       const matchesRun = Boolean(run.runId && runIdSet.has(run.runId))
-      const matchesSession = Boolean(run.sessionKeyHash && keyHashSet.has(run.sessionKeyHash))
+      const matchesSession = Boolean(run.sessionKey && sessionKeys.has(run.sessionKey))
       if (matchesRun || matchesSession) {
         const emitted = this.finalizeLlmOutputOnlyRun(run, nowMs, 'cancelled')
         if (emitted) emissions.push(emitted)
@@ -737,8 +741,8 @@ export class OpenClawTelemetryCollector {
       return null
     }
 
-    const subagentLink = run.sessionKeyHash
-      ? this.subagentByChildKeyHash.get(run.sessionKeyHash)
+    const subagentLink = run.sessionKey
+      ? this.subagentByChildKey.get(run.sessionKey)
       : undefined
     const summaryRequest = this.buildTurnSummaryRequest(run, turnId, subagentLink, 0)
     if (!summaryRequest) {
@@ -798,8 +802,8 @@ export class OpenClawTelemetryCollector {
     const singleCall = run.completedCalls.length === 1 ? run.completedCalls[0] : undefined
     const requestId =
       out.lastAssistant?.id && run.completedCalls.length <= 1
-        ? boundIdentifier(`${run.sessionId}:${out.lastAssistant.id}`, 128)
-        : boundIdentifier(`${turnId}:summary`, 128)
+        ? `${run.sessionId}:${out.lastAssistant.id}`
+        : `${turnId}:summary`
 
     return {
       requestId,
@@ -827,6 +831,7 @@ export class OpenClawTelemetryCollector {
     run: RunState,
     params: {
       turnId: string
+      messageIds?: Set<string>
       requests: TelemetryRequestInput[]
       startedAtMs: number
       endedAtMs: number
@@ -836,8 +841,13 @@ export class OpenClawTelemetryCollector {
       subagentLink?: SubagentLink | undefined
       delegatedHarness?: string | undefined
     }
-  ): OpenClawCollectedEmission {
+  ): OpenClawCollectedEmission | null {
+    if (!run.sessionId) {
+      this.cleanupRun(run)
+      return null
+    }
     const tags: Record<string, string> = {}
+    if (params.subagentLink?.agentId) tags.agentId = params.subagentLink.agentId
     if (params.delegatedHarness && params.delegatedHarness !== OPENCLAW_HARNESS_ID) {
       tags.delegatedHarness = params.delegatedHarness
     }
@@ -864,15 +874,15 @@ export class OpenClawTelemetryCollector {
     const realtimeRequests: TelemetryRealtimeRequestItem[] = turn.requests
       .filter(
         (req) =>
-          Boolean(req.requestId) &&
+          params.messageIds?.has(req.requestId!) &&
           req.usage.inputTokens +
             req.usage.outputTokens +
             (req.usage.cacheReadTokens ?? 0) +
             (req.usage.cacheWriteTokens ?? 0) >
             0
       )
-      .map((req, idx) => ({
-        requestId: req.requestId ?? boundIdentifier(`${turn.turnId}:rt:${idx}`, 128),
+      .map((req) => ({
+        requestId: req.requestId!,
         model: req.model,
         inputTokens: req.usage.inputTokens,
         outputTokens: req.usage.outputTokens,
@@ -894,8 +904,8 @@ export class OpenClawTelemetryCollector {
       this.rememberEmittedKey(`run:${run.runId}`)
     }
     this.rememberEmittedKey(`turn:${turn.turnId}`)
-    if (run.sessionKeyHash) {
-      this.activeTurnHintBySessionKeyHash.set(run.sessionKeyHash, turn.turnId)
+    if (run.sessionKey) {
+      this.activeTurnHintBySessionKey.set(run.sessionKey, turn.turnId)
     }
 
     this.cleanupRun(run)
@@ -957,12 +967,12 @@ export class OpenClawTelemetryCollector {
 
   private resolveTurnId(run: RunState, terminalEntryId: string | undefined): string {
     if (terminalEntryId) {
-      return boundIdentifier(`${run.sessionId}:entry:${terminalEntryId}`, 128)
+      return `${run.sessionId}:entry:${terminalEntryId}`
     }
     if (run.runId) {
-      return boundIdentifier(`${run.sessionId}:run:${run.runId}`, 128)
+      return `${run.sessionId}:run:${run.runId}`
     }
-    return boundIdentifier(`${run.sessionId}:turn:${run.startedAtMs}`, 128)
+    return `${run.sessionId}:turn:${run.startedAtMs}`
   }
 
   private getOrCreateRun(params: {
@@ -978,25 +988,25 @@ export class OpenClawTelemetryCollector {
     fallbackToLatestSessionRun?: boolean
   }): RunState | null {
     const runId = readString(params.runId)
-    const sessionKeyHash = hashSessionKey(params.sessionKey)
-    const safeSessionId = sanitizeOpenClawSessionId(params.sessionId, params.sessionKey)
+    const sessionKey = readString(params.sessionKey)
+    const safeSessionId = resolveOpenClawSessionId(params.sessionId, params.sessionKey)
 
     let runKey = runId ? `run:${runId}` : undefined
     if (!runKey && params.fallbackToLatestSessionRun) {
       runKey =
-        (sessionKeyHash ? this.latestRunKeyBySessionKeyHash.get(sessionKeyHash) : undefined) ??
+        (sessionKey ? this.latestRunKeyBySessionKey.get(sessionKey) : undefined) ??
         this.latestRunKeyBySession.get(safeSessionId)
     }
     if (!runKey) {
       runKey =
-        (sessionKeyHash ? this.latestRunKeyBySessionKeyHash.get(sessionKeyHash) : undefined) ??
+        (sessionKey ? this.latestRunKeyBySessionKey.get(sessionKey) : undefined) ??
         `session:${safeSessionId}:${params.nowMs}`
     }
 
     let run = this.activeRuns.get(runKey)
-    if (!run && runId && sessionKeyHash) {
+    if (!run && runId && sessionKey) {
       // If an earlier hook lacked runId and created a session-keyed run, adopt it.
-      const priorKey = this.latestRunKeyBySessionKeyHash.get(sessionKeyHash)
+      const priorKey = this.latestRunKeyBySessionKey.get(sessionKey)
       const prior = priorKey ? this.activeRuns.get(priorKey) : undefined
       if (prior && !prior.runId) {
         this.activeRuns.delete(prior.runKey)
@@ -1015,7 +1025,7 @@ export class OpenClawTelemetryCollector {
         runKey,
         ...(runId ? { runId } : {}),
         sessionId: safeSessionId,
-        ...(sessionKeyHash ? { sessionKeyHash } : {}),
+        ...(sessionKey ? { sessionKey } : {}),
         ...(params.agentId ? { agentId: params.agentId } : {}),
         ...(params.workspaceDir ? { workspaceDir: params.workspaceDir } : {}),
         ...(projectKey ? { projectKey } : {}),
@@ -1033,10 +1043,10 @@ export class OpenClawTelemetryCollector {
         if (evicted.graceTimer) clearTimeout(evicted.graceTimer)
       })
     } else {
-      if (params.sessionId && run.sessionId.startsWith('oc-sk:')) {
+      if (params.sessionId && (!run.sessionId || run.sessionId.startsWith('oc-sk:'))) {
         run.sessionId = safeSessionId
       }
-      if (sessionKeyHash && !run.sessionKeyHash) run.sessionKeyHash = sessionKeyHash
+      if (sessionKey && !run.sessionKey) run.sessionKey = sessionKey
       if (params.workspaceDir && !run.projectKey) {
         run.workspaceDir = params.workspaceDir
         const key = resolveProjectKey([params.workspaceDir])
@@ -1048,9 +1058,9 @@ export class OpenClawTelemetryCollector {
     }
 
     this.latestRunKeyBySession.set(run.sessionId, run.runKey)
-    if (run.sessionKeyHash) {
-      this.latestRunKeyBySessionKeyHash.set(run.sessionKeyHash, run.runKey)
-      this.activeTurnHintBySessionKeyHash.set(run.sessionKeyHash, this.resolveTurnId(run, undefined))
+    if (run.sessionKey) {
+      this.latestRunKeyBySessionKey.set(run.sessionKey, run.runKey)
+      this.activeTurnHintBySessionKey.set(run.sessionKey, this.resolveTurnId(run, undefined))
     }
 
     return run
@@ -1065,8 +1075,8 @@ export class OpenClawTelemetryCollector {
     if (this.latestRunKeyBySession.get(run.sessionId) === run.runKey) {
       this.latestRunKeyBySession.delete(run.sessionId)
     }
-    if (run.sessionKeyHash && this.latestRunKeyBySessionKeyHash.get(run.sessionKeyHash) === run.runKey) {
-      this.latestRunKeyBySessionKeyHash.delete(run.sessionKeyHash)
+    if (run.sessionKey && this.latestRunKeyBySessionKey.get(run.sessionKey) === run.runKey) {
+      this.latestRunKeyBySessionKey.delete(run.sessionKey)
     }
   }
 

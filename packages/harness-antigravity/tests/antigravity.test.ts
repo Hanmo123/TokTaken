@@ -1,3 +1,4 @@
+import { transformPulseToV2, transformTurnToV2 } from '@toktaken/harness-core'
 import assert from 'node:assert/strict'
 import { execFileSync, execSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -500,6 +501,19 @@ describe('AntigravityHarnessAdapter install & hook flow', () => {
       assert.deepEqual(stopRun.stdoutJson, { decision: 'allow' })
       assert.equal(stopRun.turns.length, 1)
       assert.equal(stopRun.turns[0]?.requests.length, 2)
+      const mask = Buffer.alloc(32)
+      const wireRequests = stopRun.turns.flatMap((turn) => {
+        const result = transformTurnToV2(turn, mask)
+        assert.ok(result.ok)
+        return result.payload.requests.map((r) => r.requestId)
+      })
+      const live = [pulse1, pulse2].flatMap((p) => {
+        const wire = transformPulseToV2(p.realtime![0]!, mask)
+        assert.ok(wire)
+        return wire.requests.map((r) => r.requestId)
+      })
+      assert.deepEqual(live.sort(), wireRequests.sort())
+
     } finally {
       await rm(tmpHome, { recursive: true, force: true })
     }

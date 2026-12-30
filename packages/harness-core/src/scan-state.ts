@@ -245,7 +245,7 @@ export class FileScanState {
   ): Promise<FileScanState> {
     const state = new FileScanState(dir, harness, store, await store.snapshot(harness), filtered)
     try {
-      const parsed = JSON.parse(await readFile(state.target, 'utf8'))
+      const parsed = await store.storage.decode(await readFile(state.target, 'utf8')) as {version: number; records: Record<string, ScanRecord>; checksum: string}
       if (
         parsed.version !== FORMAT ||
         !parsed.records ||
@@ -420,7 +420,7 @@ export class FileScanState {
     await mkdir(path.dirname(this.target), { recursive: true, mode: 0o700 })
     const tmp = this.target + '.' + randomUUID() + '.tmp'
     try {
-      await writeFile(tmp, JSON.stringify(payload) + '\n', { mode: 0o600 })
+      await writeFile(tmp, await this.store.storage.encode(payload), { mode: 0o600 })
       await rename(tmp, this.target)
     } finally {
       await unlink(tmp).catch(() => undefined)

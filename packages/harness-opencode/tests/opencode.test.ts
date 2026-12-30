@@ -8,7 +8,7 @@ import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import type { TelemetryRealtimeIngestInput } from '@toktaken/shared'
 import {
-  FileCursorStore,
+  FileCursorStore, loadReporterConfig, upstreamMaskKey, transformTurnToV2,
   RelayServer,
   resolveReporterPaths,
   updateStoredConfig,
@@ -297,6 +297,7 @@ describe('@toktaken/harness-opencode', () => {
 
   it('streams coalesced message.updated pulses over node:net with outputTokens = output + reasoning and zero SQLite reads', async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-opencode-rt-'))
+    const prevConfigDir = process.env.TOKTAKEN_CONFIG_DIR
     const prevStateDir = process.env.TOKTAKEN_STATE_DIR
     const prevCoalesce = process.env.TOKTAKEN_PLUGIN_COALESCE_MS
     let relay: RelayServer | null = null
@@ -304,6 +305,7 @@ describe('@toktaken/harness-opencode', () => {
     try {
       const stateDir = path.join(tmpDir, 'state')
       const configDir = path.join(tmpDir, 'tt-config')
+      process.env.TOKTAKEN_CONFIG_DIR = configDir
       process.env.TOKTAKEN_STATE_DIR = stateDir
       process.env.TOKTAKEN_PLUGIN_COALESCE_MS = '30'
 
@@ -362,13 +364,16 @@ describe('@toktaken/harness-opencode', () => {
 
       const step = { sessionID: 'ses_oc_rt_1', assistantMessageID: 'msg_step' }
       const usage = { input: 42, output: 10, reasoning: 3, cache: { read: 2, write: 1 } }
+      const failed = { ...step, assistantMessageID: 'partial', tokens: { input: 6, output: 1 } }
       const events = [
+        { type: 'message.updated', properties: { info: { role: 'assistant', sessionID: 'ses_oc_rt_1', tokens: usage } } },
+        { type: 'message.updated', properties: { info: { role: 'assistant', id: 'no-session', tokens: usage } } },
         { type: 'session.step.started', data: { ...step, model: { id: 'openai/gpt-5' } } },
         { type: 'session.step.ended', created: 1791356760500, data: { ...step, tokens: usage } },
         { type: 'session.step.ended', created: 1791356760500, data: { ...step, tokens: usage } },
         { type: 'session.step.failed', data: { ...step, assistantMessageID: 'empty' } },
         { type: 'session.step.failed', created: 1791356760600, data: {
-          ...step, assistantMessageID: 'partial', tokens: { input: 6, output: 1 },
+          ...failed,
           error: { message: 'never transmit this' },
         } },
         {
@@ -433,22 +438,35 @@ describe('@toktaken/harness-opencode', () => {
 
       assert.equal(receivedBatches.length, 1)
       assert.equal(receivedBatches[0]?.harness, 'opencode')
-      assert.equal(receivedBatches[0]?.projectKey, 'opencode-live-project')
+      const profile = (await loadReporterConfig({ paths, env: {} })).upstreams[0]!
+      const history = extractTurnsFromOpenCodeSession({
+        id: step.sessionID, directory: '/tmp/opencode-live-project',
+      }, [
+        { id: step.assistantMessageID, tokens: usage },
+        { id: failed.assistantMessageID, tokens: failed.tokens },
+        { id: events.at(-1)!.properties!.info.id!, tokens: events.at(-1)!.properties!.info.tokens },
+      ].map((row, seq) => ({ ...row, seq, sessionId: step.sessionID, type: 'assistant' })),
+      { finalizeLastTurn: true })
+      const wire = transformTurnToV2(history.turns[0]!, await upstreamMaskKey(profile))
+      assert.ok(wire.ok)
+      assert.equal(receivedBatches[0]?.identityVersion, 2)
+      assert.equal(receivedBatches[0]?.projectKey, undefined)
+      assert.equal(receivedBatches[0]?.projectId, wire.payload.projectId)
       assert.deepEqual(receivedBatches[0]?.requests, [
         {
-          requestId: 'ses_oc_rt_1:msg_step',
+          requestId: wire.payload.requests[0]!.requestId,
           model: 'gpt-5',
           inputTokens: 42, outputTokens: 13, cacheReadTokens: 2, cacheWriteTokens: 1,
           occurredAt: 1791356760500,
         },
         {
-          requestId: 'ses_oc_rt_1:partial',
+          requestId: wire.payload.requests[1]!.requestId,
           model: 'unknown',
           inputTokens: 6, outputTokens: 1,
           occurredAt: 1791356760600,
         },
         {
-          requestId: 'ses_oc_rt_1:msg_oc_1',
+          requestId: wire.payload.requests[2]!.requestId,
           model: 'claude-opus-4-6',
           inputTokens: 1200,
           outputTokens: 240,
@@ -458,6 +476,8 @@ describe('@toktaken/harness-opencode', () => {
         },
       ])
     } finally {
+      if (prevConfigDir === undefined) delete process.env.TOKTAKEN_CONFIG_DIR
+      else process.env.TOKTAKEN_CONFIG_DIR = prevConfigDir
       if (prevStateDir === undefined) delete process.env.TOKTAKEN_STATE_DIR
       else process.env.TOKTAKEN_STATE_DIR = prevStateDir
       if (prevCoalesce === undefined) delete process.env.TOKTAKEN_PLUGIN_COALESCE_MS

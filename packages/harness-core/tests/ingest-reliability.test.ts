@@ -1,6 +1,6 @@
+import { encode } from './wire-fixture.js'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -19,7 +19,7 @@ import {
   repairDeadLetters,
   resolveReporterPaths,
   retryAfterMs,
-  sanitizeTurnPayload,
+  sanitizeTurnPayload, transformTurnToV2, upstreamMaskKey,
   TelemetryReporter,
   TokTakenIngestClient,
   UpstreamWsIngestClient,
@@ -83,19 +83,24 @@ async function setup(t: TestContext, multi = false) {
   const spool = new DiskSpoolStore(paths)
   const config = await loadReporterConfig({
     paths,
-    env: { TOKTAKEN_API_URL: 'https://primary.test', TOKTAKEN_DEVICE_KEY: 'tt_dev_abcdefgh' },
+    env: { TOKTAKEN_UPSTREAMS: JSON.stringify([
+      { name: 'default', apiUrl: 'https://primary.test', deviceKey: 'tt_dev_abcdefgh' },
+      ...(multi ? [{ name: 'secondary', apiUrl: 'https://secondary.test', deviceKey: 'tt_dev_secondary' }] : []),
+    ]) },
   })
-  if (multi)
-    config.upstreams.push({
-      ...config.upstreams[0]!,
-      name: 'secondary',
-      apiUrl: 'https://secondary.test',
-      primary: false,
-    })
+  const key = await upstreamMaskKey(config.upstreams[0]!)
+  const seed = async (count: number) => {
+    for (const upstream of config.upstreams) {
+      const mask = await upstreamMaskKey(upstream)
+      await spool.enqueueBatch(turns(count).map((t) => encode(t, mask)), {
+        upstreamId: upstream.localId!, deliveries: { [upstream.name]: { status: 'pending', attempts: 19 } },
+      })
+    }
+  }
   const reporter = (fetchImpl: typeof fetch) =>
     new TelemetryReporter({ config, spool, logger, fetchImpl })
   const dead = () => readdir(paths.deadLetterDir).catch(() => [])
-  return { config, paths, spool, reporter, dead }
+  return { config, paths, spool, reporter, dead, seed, key }
 }
 
 for (const status of [400, 422, 500]) {
@@ -149,9 +154,7 @@ test('a global 500 allows one bootstrap probe and no payload retries, including 
       if (down) return new Response(null, { status: 500 })
     })
   )
-  await f.spool.enqueueBatch(turns(100), {
-    deliveries: { default: { attempts: 19, status: 'pending' } },
-  })
+  await f.seed(100)
   const before = await f.spool.list()
   const result = await reporter.flush()
   assert.equal(calls, 2)
@@ -195,7 +198,7 @@ test('large spool drains in bounded pages with one failure budget and independen
     },
   })
   assert.equal(primaryCalls, 2)
-  assert.equal(progress.at(-1), 405)
+  assert.equal(progress.at(-1), 810)
   assert.equal(delivered.size, 405)
   assert.equal(failed.sent, 405)
   assert.equal(failed.deferred, 405)
@@ -203,7 +206,7 @@ test('large spool drains in bounded pages with one failure budget and independen
   assert.equal(pending.length, 405)
   for (const item of pending) {
     assert.equal(item.deliveries?.default?.attempts, 0)
-    assert.equal(item.deliveries?.secondary?.status, 'sent')
+    assert.equal(item.deliveries?.secondary, undefined)
   }
   down = false
   const limited = await reporter.flush({ maxItems: 205 })
@@ -261,12 +264,7 @@ for (const fault of ['401', '403', '429', '429-date', 'network', '408', '503']) 
         })
       })
       const reporter = f.reporter(fetch)
-      await f.spool.enqueueBatch(turns(65), {
-        deliveries: {
-          default: { attempts: 19, status: 'pending' },
-          secondary: { attempts: 0, status: 'pending' },
-        },
-      })
+      await f.seed(65)
       const result = await reporter.flush()
       assert.equal(result.sent, 65)
       assert.equal(result.deferred, 65)
@@ -277,7 +275,7 @@ for (const fault of ['401', '403', '429', '429-date', 'network', '408', '503']) 
       assert.equal(entries.length, 65)
       for (const item of entries) {
         assert.equal(item.deliveries?.default?.attempts, 19)
-        assert.equal(item.deliveries?.secondary?.status, 'sent')
+        assert.equal(item.deliveries?.secondary, undefined)
       }
       if (fault.startsWith('429')) {
         const retry = await f.reporter(fetch).flush()
@@ -291,85 +289,17 @@ for (const fault of ['401', '403', '429', '429-date', 'network', '408', '503']) 
   )
 }
 
-test('re-sanitizes old files without changing IDs, clean keys or upstream confirmations', async (t) => {
-  const f = await setup(t, true)
-  const dirty = 'a\0b'
-  const clean = 'ab'
-  const broken = Number.MAX_SAFE_INTEGER
-  const turn: Turn = {
-    ...turns(1)[0]!,
-    durationMs: broken,
-    sessionId: dirty,
-    turnId: dirty,
-    parentTurnId: dirty,
-    harness: dirty,
-    harnessVersion: dirty,
-    projectKey: dirty,
-    tags: { [dirty]: dirty },
-    requests: [dirty, clean].map((requestId) => ({
-      ...turns(1)[0]!.requests[0]!,
-      requestId,
-      durationMs: broken,
-      ttftMs: broken,
-      model: dirty,
-      provider: dirty,
-      subagentRole: dirty,
-      reasoningEffort: dirty,
-      errorCode: dirty,
-      tags: { [dirty]: dirty },
-    })),
+test('rejects malformed logical IDs before spooling and preserves long IDs up to the byte limit', async (t) => {
+  const f = await setup(t)
+  const raw = turns(1)[0]!
+  for (const sessionId of ['a\0b', 'x'.repeat(4097), '  ']) {
+    const bad = { ...raw, sessionId }
+    assert.equal(transformTurnToV2(bad, f.key).ok, false)
+    assert.equal(await f.reporter(transport(() => undefined)).enqueueTurns([bad]), 0)
   }
-  const first = sanitizeTurnPayload(turn)
-  assert.deepEqual(sanitizeTurnPayload(first), first)
-  for (const id of [
-    first.sessionId,
-    first.turnId,
-    first.parentTurnId,
-    first.requests[0]?.requestId,
-  ]) {
-    assert.ok(id && id !== clean && id.length <= 128 && !id.includes('\0'))
-  }
-  assert.equal(first.requests[1]?.requestId, clean)
-  const plain = sanitizeTurnPayload({
-    ...turn,
-    sessionId: clean,
-    parentTurnId: clean,
-    turnId: clean,
-  })
-  assert.deepEqual([plain.sessionId, plain.turnId, plain.parentTurnId], [clean, clean, clean])
-  const long = sanitizeTurnPayload({ ...turn, sessionId: 'a'.repeat(200) + dirty })
-  assert.ok(long.sessionId.length <= 128 && !long.sessionId.includes('\0'))
-  assert.notEqual(
-    long.sessionId,
-    sanitizeTurnPayload({ ...turn, sessionId: 'a'.repeat(200) + 'ab\0' }).sessionId
-  )
-  assert.doesNotMatch(JSON.stringify(first), /\\u0000/)
-  assert.deepEqual(first.tags, { ab: 'ab' })
-  assert.deepEqual(first.requests[0]?.tags, { ab: 'ab' })
-  assert.equal(first.durationMs, 0)
-  assert.equal(first.durationSource, 'unknown')
-  assert.equal(first.requests[0]?.durationMs, 0)
-  assert.equal(first.requests[0]?.ttftMs, null)
-  const deliveries = {
-    default: { status: 'sent' as const, attempts: 2 },
-    secondary: { status: 'pending' as const, attempts: 3 },
-  }
-  const original = await f.spool.enqueue(turn, { deliveries })
-  const sent: Array<[string, Turn]> = []
-  const reporter = f.reporter(
-    transport(([wire], url) => {
-      sent.push([url, wire!])
-      if (sent.length === 1) return new Response(null, { status: 503 })
-    })
-  )
-  await reporter.enqueueTurns([turn])
-  assert.equal(await f.spool.count(), 1)
-  assert.equal((await reporter.flush()).deferred, 1)
-  const [pending] = await f.spool.list()
-  assert.equal(pending?.id, original.id)
-  assert.deepEqual(pending?.deliveries, deliveries)
-  assert.equal((await reporter.flush()).sent, 1)
-  assert.deepEqual(sent, Array(2).fill(['https://secondary.test/api/v1/ingest/turns', first]))
+  const long = { ...raw, sessionId: 'a'.repeat(4096) }
+  assert.equal(sanitizeTurnPayload(long).sessionId.length, 4096)
+  assert.notEqual(encode(long, f.key).sessionId, encode({ ...long, sessionId: 'a'.repeat(4095) }, f.key).sessionId)
   assert.equal(await f.spool.count(), 0)
 })
 
@@ -440,7 +370,7 @@ for (const mode of ['http', 'ws']) {
       const isInvalid = (e: unknown) =>
         e instanceof IngestHttpError && e.code === 'E_INVALID_ACK' && e.retryable
       for (fault of invalidAcks) {
-        await assert.rejects(client.ingestTurnsBatch(input), isInvalid)
+        await assert.rejects(client.ingestTurnsBatch(before.map((e) => e.payload)), isInvalid)
         const result = await reporter.flush()
         assert.deepEqual(
           [result.sent, result.duplicates, result.dropped, result.deferred],
@@ -449,7 +379,7 @@ for (const mode of ['http', 'ws']) {
         assert.deepEqual(await f.spool.list(), before)
       }
       for (fault of [{ results: [] }, ...invalidAcks.filter((entry) => 'change' in entry)]) {
-        await assert.rejects(client.ingestTurn(input[0]!), isInvalid)
+        await assert.rejects(client.ingestTurn(before[0]!.payload), isInvalid)
         assert.equal((await reporter.reportTurnSync(input[0]!)).status, 'spooled')
         assert.deepEqual(await f.spool.list(), before)
       }
@@ -485,14 +415,15 @@ test('a custom transport cannot confirm a malformed ACK or lose the write-first 
 test('a poisoned bootstrap sample rotates on the next run without spending a payload attempt', async (t) => {
   const f = await setup(t)
   const batches: string[][] = []
+  const poison = encode(turns(8)[7]!, f.key).turnId
   const fetch = transport((batch) => {
     batches.push(batch.map((item) => item.turnId))
-    if (batch.some((item) => item.turnId === 'turn-7')) return new Response(null, { status: 500 })
+    if (batch.some((item) => item.turnId === poison)) return new Response(null, { status: 500 })
   })
   await f.reporter(fetch).enqueueTurns(turns(8))
   assert.equal((await f.reporter(fetch).flush()).deferred, 8)
   assert.equal(batches.length, 2)
-  assert.deepEqual(batches[1], ['turn-7'])
+  assert.deepEqual(batches[1], [poison])
   assert.ok((await f.spool.list()).every((entry) => entry.deliveries?.default?.attempts === 0))
   const recovered = await f.reporter(fetch).flush()
   assert.equal(recovered.sent, 7)
@@ -504,12 +435,10 @@ test('only an individually isolated 500 can spend the last payload attempt', asy
   const f = await setup(t)
   const reporter = f.reporter(
     transport((batch) => {
-      if (batch.some((item) => item.turnId === 'turn-0')) return new Response(null, { status: 500 })
+      if (batch.some((item) => item.turnId === encode(turns(1)[0]!, f.key).turnId)) return new Response(null, { status: 500 })
     })
   )
-  await f.spool.enqueueBatch(turns(8), {
-    deliveries: { default: { status: 'pending', attempts: 19 } },
-  })
+  await f.seed(8)
   const result = await reporter.flush()
   assert.equal(result.sent, 7)
   assert.equal(result.dropped, 1)
@@ -539,8 +468,8 @@ test('a rate-limited WS upgrade honors Retry-After without an immediate HTTP rep
   })
   const limited = (e: unknown) =>
     e instanceof IngestHttpError && e.status === 429 && e.retryAfterMs === 120_000
-  await assert.rejects(client.ingestTurnsBatch(turns(2)), limited)
-  await assert.rejects(client.ingestTurn(turns(1)[0]!), limited)
+  await assert.rejects(client.ingestTurnsBatch(turns(2).map((t) => encode(t))), limited)
+  await assert.rejects(client.ingestTurn(encode(turns(1)[0]!)), limited)
   assert.equal(fallbacks, 0)
 })
 
@@ -596,8 +525,7 @@ test('trims non-NUL whitespace IDs to match API validation while keeping NUL IDs
     sessionId: ' \0 ',
     turnId: '\0',
   })
-  assert.ok(nulOnly.sessionId.startsWith(':h:') && !nulOnly.sessionId.includes('\0'))
-  assert.ok(nulOnly.turnId.startsWith(':h:') && nulOnly.turnId !== nulOnly.sessionId)
+  assert.equal(transformTurnToV2(nulOnly, Buffer.alloc(32)).ok, false)
 })
 
 test('spool capacity backpressure rejects excess turns without deleting unconfirmed files', async (t) => {
@@ -617,7 +545,10 @@ test('spool capacity backpressure rejects excess turns without deleting unconfir
 
   const rejectedIds: string[] = []
   const batch = turns(3)
-  const stored = await spool.enqueueBatch(batch, {
+  const mask = await upstreamMaskKey(config.upstreams[0]!)
+  const wire = batch.map((t) => encode(t, mask))
+  const stored = await spool.enqueueBatch(wire, {
+    upstreamId: config.upstreams[0]!.localId!,
     targetUpstreams: ['default'],
     onRejected: (payload, reason) => {
       assert.equal(reason, 'spool_full')
@@ -625,13 +556,13 @@ test('spool capacity backpressure rejects excess turns without deleting unconfir
     },
   })
   assert.equal(stored.length, 2)
-  assert.deepEqual(rejectedIds, ['turn-2'])
+  assert.deepEqual(rejectedIds, [wire[2]!.turnId])
 
   // Original unconfirmed turns 0 and 1 remain intact on disk; turn 2 was never silently evicted over them.
   const onDisk = await spool.list()
   assert.deepEqual(
     onDisk.map((e) => e.payload.turnId).sort(),
-    ['turn-0', 'turn-1']
+    wire.slice(0, 2).map((t) => t.turnId).sort()
   )
 
   // Updating an existing pending turn while at capacity still succeeds via deduplication.
@@ -648,52 +579,21 @@ test('spool capacity backpressure rejects excess turns without deleting unconfir
   assert.equal((await reporter.flush()).sent, 1)
 })
 
-test('spool deduplication distinguishes colon-boundary sessionId/turnId pairs and still reads legacy hashes', async (t) => {
+test('spool deduplication distinguishes colon-boundary sessionId/turnId pairs and rejects legacy data', async (t) => {
   const f = await setup(t)
   const turnA: Turn = { ...turns(1)[0]!, sessionId: 'x:y', turnId: 'z' }
   const turnB: Turn = { ...turns(1)[0]!, sessionId: 'x', turnId: 'y:z' }
 
-  const stored = await f.spool.enqueueBatch([turnA, turnB], { targetUpstreams: ['default'] })
+  const options = { upstreamId: f.config.upstreams[0]!.localId!, targetUpstreams: ['default'] }
+  const wire = [turnA, turnB].map((turn) => encode(turn, f.key))
+  const stored = await f.spool.enqueueBatch(wire, options)
   assert.equal(stored.length, 2)
   assert.notEqual(stored[0]!.id, stored[1]!.id)
-
-  const entries = await f.spool.list()
-  assert.equal(entries.length, 2)
-  assert.deepEqual(
-    entries.map((e) => `${e.payload.sessionId}|${e.payload.turnId}`).sort(),
-    ['x:y|z', 'x|y:z']
-  )
-
-  // Re-enqueuing turnA deduplicates into turnA's file without colliding with turnB
-  const dedupA = await f.spool.enqueueBatch([turnA], { targetUpstreams: ['default'] })
-  assert.equal(dedupA.length, 1)
+  assert.notEqual(wire[0]!.requests[0]!.requestId, wire[1]!.requests[0]!.requestId)
+  const dedupA = await f.spool.enqueueBatch([wire[0]!], options)
   assert.equal(dedupA[0]!.id, stored[0]!.id)
-  assert.equal((await f.spool.list()).length, 2)
-
-  // Legacy pre-upgrade colon-delimited filename is still recognized by enqueueBatch and dead-letter repair
-  const legacyTurn: Turn = { ...turns(1)[0]!, sessionId: 'legacy-s', turnId: 'legacy-t' }
-  const legacyHash = createHash('sha256')
-    .update(`pi:${legacyTurn.sessionId}:${legacyTurn.turnId}`)
-    .digest('hex')
-    .slice(0, 16)
-  const legacyFile = path.join(f.paths.spoolDir, `0000000000001-${legacyHash}.json`)
-  await writeFile(
-    legacyFile,
-    JSON.stringify({
-      id: `0000000000001-${legacyHash}`,
-      createdAt: '2026-01-02T00:00:00.000Z',
-      attempts: 0,
-      payload: legacyTurn,
-      deliveries: { default: { status: 'pending', attempts: 0 } },
-    }),
-    'utf8'
-  )
-
-  const merged = await f.spool.enqueueBatch([legacyTurn], { targetUpstreams: ['default'] })
-  assert.equal(merged.length, 1)
-  assert.equal(merged[0]!.id, `0000000000001-${legacyHash}`)
-
-  // Dead-letter record matching the legacy active spool file merges cleanly without duplicating it
+  await assert.rejects(f.spool.enqueue(turnA, options), /Invalid V2/)
+  const legacyTurn = turnA
   await mkdir(f.paths.deadLetterDir, { recursive: true })
   await writeFile(
     path.join(f.paths.deadLetterDir, 'dead-legacy.json'),
@@ -710,8 +610,8 @@ test('spool deduplication distinguishes colon-boundary sessionId/turnId pairs an
   const diag = await inspectDeadLetters({ paths: f.paths, upstreams: f.config.upstreams })
   assert.equal(diag.totalFiles, 1)
   const repair = await repairDeadLetters({ paths: f.paths, upstreams: f.config.upstreams })
-  assert.equal(repair.repaired, 1)
-  assert.equal((await f.spool.list()).length, 3)
+  assert.equal(repair.repaired, 0)
+  assert.equal((await f.spool.list()).length, 2)
 })
 
 test('concurrent FileCursorStore writes preserve all sessions without clobbering or regressing', async (t) => {
@@ -752,4 +652,85 @@ test('concurrent FileCursorStore writes preserve all sessions without clobbering
     ]),
   ])
   assert.equal((await reader.getSession('codex', 'sess-race'))?.lastStepIndex, 10)
+})
+
+for (const mode of ['http', 'http-426', 'turns_error', 'error'] as const) {
+  test(mode + ' upgrade refusal pauses the binding without fallback, splitting or retries', async (t) => {
+    const f = await setup(t)
+    let frames = 0
+    let posts = 0
+    const fetchImpl: typeof fetch = async () => {
+      posts++
+      if (mode === 'http-426') return new Response(null, { status: 426 })
+      // Even a proxy mapping this to a validation status cannot trigger bisection.
+      return Response.json({ error: { code: 'E_CLIENT_UPGRADE_REQUIRED' } }, { status: 422 })
+    }
+    let reporter = f.reporter(fetchImpl)
+    if (!mode.startsWith('http')) {
+      const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+      await once(server, 'listening')
+      server.on('connection', (socket) => socket.on('message', (raw) => {
+        frames++
+        const { seq } = JSON.parse(raw.toString())
+        socket.send(JSON.stringify({ type: mode, code: 'E_CLIENT_UPGRADE_REQUIRED', seq, retryable: true }))
+        socket.close(1008)
+      }))
+      const client = new UpstreamWsIngestClient({
+        apiUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+        deviceKey: f.config.deviceKey, fetchImpl,
+      })
+      t.after(async () => { await client.close(); server.close() })
+      reporter = new TelemetryReporter({ config: f.config, spool: f.spool, logger, client })
+    }
+    await reporter.enqueueTurns(turns(8))
+    const before = await f.spool.list()
+    const summary = await reporter.flush({ historical: true })
+    assert.equal(summary.upstreams?.[0]?.pauseReason, 'E_CLIENT_UPGRADE_REQUIRED')
+    assert.equal(summary.deferred, 8)
+    assert.equal((await f.reporter(fetchImpl).flush()).deferred, 8)
+    assert.equal(posts, mode.startsWith('http') ? 1 : 0)
+    assert.equal(frames, mode.startsWith('http') ? 0 : 1)
+    assert.deepEqual(await f.spool.list(), before)
+    assert.equal((await f.dead()).length, 0)
+  })
+}
+
+test('historical HTTP 429 waits for Retry-After and resends exactly the pending wire batch', async (t) => {
+  const f = await setup(t)
+  const times: number[] = []
+  const batches: Turn[][] = []
+  const reporter = f.reporter(transport((batch) => {
+    times.push(Date.now())
+    batches.push(batch)
+    if (times.length === 2) return new Response(null, { status: 429, headers: { 'Retry-After': '1' } })
+  }))
+  await reporter.enqueueTurns(turns(55))
+  assert.equal((await reporter.flush({ historical: true })).sent, 55)
+  assert.deepEqual(batches.map((b) => b.length), [50, 5, 5])
+  assert.deepEqual(batches[1], batches[2])
+  assert.ok(times[2]! - times[1]! >= 990)
+  assert.equal(await f.spool.count(), 0)
+})
+
+test('WS throttle hints defer durable requests independently of realtime', async (t) => {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(server, 'listening')
+  const frames: string[] = []
+  server.on('connection', (socket) => socket.on('message', (raw) => {
+    const { seq, type } = JSON.parse(raw.toString())
+    frames.push(type)
+    socket.send(JSON.stringify({ type: 'turns_error', code: 'E_RATE_LIMIT_EXCEEDED',
+      seq, retryable: true, retryAfterMs: 5500 }))
+  }))
+  const client = new UpstreamWsIngestClient({
+    apiUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port, deviceKey: 'device',
+  })
+  t.after(async () => { await client.close(); server.close() })
+  const turn = encode(turns(1)[0]!)
+  await assert.rejects(client.ingestTurn(turn), (err: unknown) =>
+    err instanceof IngestHttpError && err.retryable && err.status === 429 && err.retryAfterMs === 5500)
+  await client.sendRealtime({ identityVersion: 2, requests: [{
+    requestId: turn.requests[0]!.requestId!, model: 'model', inputTokens: 1, outputTokens: 2,
+  }] })
+  await t.waitFor(() => assert.deepEqual(frames, ['turns', 'realtime']))
 })

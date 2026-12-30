@@ -1,6 +1,5 @@
 import {
   TurnActivity,
-  boundIdentifier,
   estimateGapMs,
   resolveProjectKey,
   sanitizeTurnPayload,
@@ -18,8 +17,7 @@ import {
   normalizeOpenClawModel,
   readString,
   readTimestampMs,
-  sanitizeOpenClawSessionId,
-  sanitizeSubagentRole,
+  resolveOpenClawSessionId,
   shouldSkipDelegatedHarness,
   type DelegatedSiblingHarness,
   type WhitelistedMessageSummary,
@@ -71,7 +69,7 @@ interface GroupedTurn {
  * or JSONL session transcript.
  *
  * Identity parity with live Gateway plugin:
- * - `sessionId` uses `sanitizeOpenClawSessionId(session.sessionId, session.sessionKey)`.
+ * - `sessionId` uses `resolveOpenClawSessionId(session.sessionId, session.sessionKey)`.
  * - `turnId` uses `${safeSessionId}:entry:${terminalEntryId}` (matching `ctx.completedTurn.entryId`).
  * - `requestId` uses `${safeSessionId}:${entry.id}` (matching live `agent_end` assistant IDs).
  *
@@ -156,17 +154,18 @@ export function extractTurnsFromOpenClawSession(
   }
 
   const harness = options.harness ?? OPENCLAW_HARNESS_ID
-  const safeSessionId = sanitizeOpenClawSessionId(
+  const safeSessionId = resolveOpenClawSessionId(
     stored.session.sessionId,
     stored.session.sessionKey
   )
+  if (!safeSessionId) {
+    return { turns: [], highestReportedSeq: null, highestReportedTurnId: null, pendingTurns: 0 }
+  }
   const projectKey = stored.session.workspaceDir
     ? resolveProjectKey([stored.session.workspaceDir])
     : undefined
   const isSubagent = Boolean(stored.session.parentSessionKey || stored.session.spawnedBy)
-  const subagentRole = isSubagent
-    ? sanitizeSubagentRole(stored.session.agentId) ?? 'subagent'
-    : undefined
+  const subagentRole = isSubagent ? 'subagent' : undefined
   const delegatedHarness =
     stored.session.agentHarnessId && stored.session.agentHarnessId !== OPENCLAW_HARNESS_ID
       ? stored.session.agentHarnessId
@@ -209,6 +208,7 @@ export function extractTurnsFromOpenClawSession(
       fallbackProvider: stored.session.modelProvider,
       fallbackModel: stored.session.model,
       subagentRole,
+      agentId: isSubagent ? stored.session.agentId : undefined,
       delegatedHarness,
       sessionEndedAtMs: stored.session.endedAt,
       sessionStatus: stored.session.status,
@@ -244,6 +244,7 @@ function buildTurnFromGroup(params: {
   fallbackProvider?: string | undefined
   fallbackModel?: string | undefined
   subagentRole?: string | undefined
+  agentId?: string | undefined
   delegatedHarness?: string | undefined
   sessionEndedAtMs?: number | undefined
   sessionStatus?: string | undefined
@@ -273,8 +274,8 @@ function buildTurnFromGroup(params: {
   const terminalEntryId =
     terminalMessageNode?.entryId ?? assistantNodes[assistantNodes.length - 1]?.entryId
   const turnId = terminalEntryId
-    ? boundIdentifier(`${safeSessionId}:entry:${terminalEntryId}`, 128)
-    : boundIdentifier(`${safeSessionId}:seq:${group.endSeq}`, 128)
+    ? `${safeSessionId}:entry:${terminalEntryId}`
+    : `${safeSessionId}:seq:${group.endSeq}`
 
   // Track Active Time across assistant messages and tool calls/results.
   let prevObservationMs = group.userNode?.timestampMs
@@ -346,8 +347,8 @@ function buildTurnFromGroup(params: {
       ts !== undefined && reqDurationMs > 0 ? Math.max(0, ts - reqDurationMs) : ts
 
     const requestId = node.entryId
-      ? boundIdentifier(`${safeSessionId}:${node.entryId}`, 128)
-      : boundIdentifier(`${turnId}:${idx}`, 128)
+      ? `${safeSessionId}:${node.entryId}`
+      : `${turnId}:${idx}`
 
     requests.push({
       requestId,
@@ -380,6 +381,7 @@ function buildTurnFromGroup(params: {
       : 'completed'
 
   const tags: Record<string, string> = {}
+  if (params.agentId) tags.agentId = params.agentId
   if (params.delegatedHarness) {
     tags.delegatedHarness = params.delegatedHarness
   }

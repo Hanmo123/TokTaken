@@ -1,3 +1,4 @@
+import { transformPulseToV2, transformTurnToV2, deriveWireId, upstreamMaskKey } from '@toktaken/harness-core'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
@@ -388,6 +389,11 @@ describe('OpenClawHarnessAdapter install, sync, and offline recovery', () => {
       liveEmission.turn.requests.map((r) => r.requestId),
       turn.requests.map((r) => r.requestId)
     )
+    const key = Buffer.alloc(32)
+    const historical = transformTurnToV2(turn, key)
+    assert.ok(historical.ok && liveEmission.realtime)
+    const pulse = transformPulseToV2({ ...liveEmission.realtime, sessionId: liveEmission.turn.sessionId }, key)
+    assert.deepEqual(pulse?.requests.map((r) => r.requestId), historical.payload.requests.map((r) => r.requestId))
     liveCollector.dispose()
 
     // Persist cursors + scan state; on a cleanly checkpointed WAL DB the first readOnly open
@@ -593,9 +599,14 @@ describe('OpenClawHarnessAdapter install, sync, and offline recovery', () => {
 
     assert.equal(await spool.count(), 0)
     assert.equal(receivedTurns.length, 2)
+    const key = await upstreamMaskKey((await loadReporterConfig({ paths, env: {} })).upstreams[0]!)
     assert.deepEqual(
       receivedTurns.map((item) => item.turnId).sort(),
-      ['sess-offline-1:entry:m1', 'sess-offline-1:entry:m2']
+      ['sess-offline-1:entry:m1', 'sess-offline-1:entry:m2'].map((id) => {
+        const wire = deriveWireId(key, 'turn', id)
+        assert.ok(wire.ok)
+        return wire.wireId
+      }).sort()
     )
     assert.ok(receivedRealtime.length >= 1)
     assert.equal(receivedRealtime[0]!.harness, 'openclaw')

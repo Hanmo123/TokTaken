@@ -31,6 +31,7 @@ export async function runHook(options: CliRunOptions): Promise<number> {
       FileRealtimeCursorStore,
       loadReporterConfig,
       RelayClient,
+      prepareRealtime,
       resolveReporterPaths,
       sanitizedTurnIdentity,
       TelemetryReporter,
@@ -41,8 +42,8 @@ export async function runHook(options: CliRunOptions): Promise<number> {
     const config = await loadReporterConfig({ paths, env })
     logger = createReporterLogger({ logFile: paths.logFile, debug: config.debug })
     const rawStdin = stdinOverride ?? (await readAllStdin())
-    const cursorStore = new FileCursorStore(paths.cursorDir)
-    const realtimeCursorStore = new FileRealtimeCursorStore(paths.realtimeCursorDir)
+    const cursorStore = new FileCursorStore(paths.cursorDir, { configDir: paths.configDir })
+    const realtimeCursorStore = new FileRealtimeCursorStore(paths.realtimeCursorDir, { configDir: paths.configDir })
     const hookOutput = await adapter.handleHook({
       event,
       rawStdin,
@@ -64,7 +65,7 @@ export async function runHook(options: CliRunOptions): Promise<number> {
       const spawnSpec = !fetchImpl ? { nodePath: process.execPath, cliEntryPath, env } : undefined
 
       // Empty reads may still advance over non-usage lines. Retry rejected pulses from the old offset.
-      const accepted = await relayClient.sendRealtime(hookOutput.realtime ?? [], spawnSpec)
+      const accepted = await relayClient.sendRealtime(await prepareRealtime(config, hookOutput.realtime ?? [], logger), spawnSpec)
       if (
         accepted &&
         hookOutput.realtimeCursorUpdates &&

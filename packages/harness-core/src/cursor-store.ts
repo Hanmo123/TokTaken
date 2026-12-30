@@ -1,3 +1,4 @@
+import { LocalState } from './local-state.js'
 import crypto from 'node:crypto'
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -7,6 +8,7 @@ import type { CursorStoreLike, HarnessCursorState, HarnessId, SessionCursor } fr
 export const DEFAULT_MAX_SESSIONS_PER_HARNESS = 50_000
 
 export interface FileCursorStoreOptions {
+  configDir?: string
   /** Isolate date-filtered progress from durable full-history watermarks. */
   since?: Date
   /** Maximum session cursors retained per harness (<= 0 or Infinity disables pruning). Default: 50,000. */
@@ -25,6 +27,7 @@ interface CachedCursorState {
  * offline sync never re-report already-ingested steps.
  */
 export class FileCursorStore implements CursorStoreLike {
+  readonly storage: LocalState
   private readonly cursorDir: string
   private readonly sinceMs: number | undefined
   private readonly maxSessionsPerHarness: number
@@ -32,6 +35,7 @@ export class FileCursorStore implements CursorStoreLike {
 
   constructor(cursorDir: string, options: FileCursorStoreOptions = {}) {
     this.sinceMs = options.since?.getTime()
+    this.storage = new LocalState(options.configDir ?? cursorDir)
     this.cursorDir = options.since ? path.join(cursorDir, 'partial') : cursorDir
     this.maxSessionsPerHarness = options.maxSessionsPerHarness ?? DEFAULT_MAX_SESSIONS_PER_HARNESS
   }
@@ -114,7 +118,7 @@ export class FileCursorStore implements CursorStoreLike {
   private async readStateFromDisk(harness: HarnessId): Promise<HarnessCursorState> {
     try {
       const raw = await readFile(this.filePathFor(harness), 'utf8')
-      const parsed = JSON.parse(raw) as Partial<HarnessCursorState> & { sinceMs?: number }
+      const parsed = await this.storage.decode(raw) as Partial<HarnessCursorState> & { sinceMs?: number }
       // Reuse a partial scan for the same or a narrower window. Widening
       // requires a rescan. Keep only one partial file per harness, even for --since 7d.
       if (
@@ -141,7 +145,7 @@ export class FileCursorStore implements CursorStoreLike {
     await mkdir(this.cursorDir, { recursive: true, mode: 0o700 })
     const target = this.filePathFor(harness)
     const temp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
-    await writeFile(temp, `${JSON.stringify({ ...state, sinceMs: this.sinceMs }, null, 2)}\n`, {
+    await writeFile(temp, await this.storage.encode({ ...state, sinceMs: this.sinceMs }), {
       encoding: 'utf8',
       mode: 0o600,
     })

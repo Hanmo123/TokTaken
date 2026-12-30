@@ -1,3 +1,4 @@
+import { applyProjectMode, replaceLegacyRelay, markPluginsUpdated } from './privacy.js'
 import os from 'node:os'
 import { emitKeypressEvents, type Key } from 'node:readline'
 import {
@@ -125,9 +126,10 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<numbe
       writeOut(`${ui.railLine()}\n`)
     }
 
-    const config = await loadReporterConfig({ paths, env })
+    const config = await loadReporterConfig({ paths, env, readOnly: true })
     const hasExistingAuth = Boolean(config.deviceKey && config.apiUrl)
     let needsAuth = !hasExistingAuth || Boolean(options.forceReauth)
+    let credentials: { apiUrl: string; deviceKey: string } | undefined
     let didAuthorizeNewCredentials = false
 
     if (hasExistingAuth && !options.forceReauth) {
@@ -197,7 +199,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<numbe
         ...(options.hasCustomStdout ? { hasCustomStdout: true } : {}),
         ...(options.hostname ? { hostname: options.hostname } : {}),
         onAuthorized: async ({ apiUrl, deviceKey }) => {
-          await updateStoredConfig({ apiUrl, deviceKey }, paths)
+          credentials = { apiUrl, deviceKey }
         },
       })
 
@@ -207,6 +209,22 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<numbe
       didAuthorizeNewCredentials = true
     }
 
+    const primary = config.upstreams.find((u) => u.primary) ?? config.upstreams[0]!
+    writeOut(ui.railLine(`上游 ${primary.name} · 部分脱敏会将少量首尾字符发送到服务端。`) + '\n')
+    writeOut(ui.railLine('完全脱敏只发送项目标识，不发送名称字符。') + '\n')
+    writeOut(ui.railLine('两种模式都可以在个人控制台添加仅自己可见的备注。') + '\n')
+    const mode = await prompts.select<'partial' | 'full'>({
+      message: '你希望如何显示项目名？',
+      defaultValue: primary.projectNameMode === 'full' ? 'full' : 'partial',
+      options: [
+        { value: 'partial', label: '部分脱敏（默认）    TokTaken → To****en' },
+        { value: 'full', label: '完全脱敏            TokTaken → 项目 3e134aa7' },
+      ],
+    })
+    if (credentials) await updateStoredConfig(credentials, paths)
+    const next = await loadReporterConfig({ paths, env })
+    await applyProjectMode(paths, next, next.upstreams.find((u) => u.primary) ?? next.upstreams[0]!, mode, env, cliEntryPath, options.fetchImpl)
+    await replaceLegacyRelay(paths, env, cliEntryPath)
     await runHarnessConfigurationStep({
       registry,
       paths,
@@ -221,6 +239,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<numbe
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     })
 
+    await markPluginsUpdated(paths)
     return 0
   } catch (error) {
     if (error instanceof PromptCancelledError) {

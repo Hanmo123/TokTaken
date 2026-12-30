@@ -96,7 +96,7 @@ it('keeps a realtime cursor unchanged until the local relay accepts usage', asyn
   const paths = resolveReporterPaths({ homeDir, env: {} })
   const registry = createDefaultHarnessRegistry({ homeDir })
   const transcript = path.join(homeDir, 'rollout.jsonl')
-  const cursor = new FileRealtimeCursorStore(paths.realtimeCursorDir)
+  const cursor = new FileRealtimeCursorStore(paths.realtimeCursorDir, { configDir: paths.configDir })
   const input = JSON.stringify({ session_id: 'test', transcript_path: transcript })
   const invoke = () =>
     runCli({

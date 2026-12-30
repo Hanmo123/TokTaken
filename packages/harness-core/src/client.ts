@@ -1,7 +1,13 @@
+import { isProjectHint } from './project-mask.js'
+import { isWirePulse, requireWireTurn } from './wire.js'
 import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
 import {
   CLI_VERSION_ENDPOINT_PATH,
+  E_CLIENT_UPGRADE_REQUIRED,
+  identityVersion,
+  isLabelRevision,
+  isWireId,
   REALTIME_HTTP_INGEST_PATH,
   TOKTAKEN_CLIENT_VERSION_HEADER,
   normalizeClientVersion,
@@ -9,6 +15,8 @@ import {
   type ApiSuccessResponse,
   type CliVersionInfoResponse,
   type TelemetryRealtimeIngestInput,
+  type ProjectLabelsRequest,
+  type ProjectLabelsResponse,
   type TelemetryTurnBatchIngestResponse,
   type TelemetryTurnIngestInput,
   type TelemetryTurnIngestResponse,
@@ -36,6 +44,7 @@ export interface TokTakenTransportClient {
     turns: readonly TelemetryTurnIngestInput[]
   ): Promise<TelemetryTurnBatchIngestResponse>
   ingestRealtime?(payload: TelemetryRealtimeIngestInput): Promise<void>
+  registerProjectLabels?(payload: ProjectLabelsRequest): Promise<ProjectLabelsResponse>
 }
 
 export class IngestHttpError extends Error {
@@ -55,9 +64,31 @@ export class IngestHttpError extends Error {
   }) {
     super(options.message)
     this.name = 'IngestHttpError'
-    this.status = options.status
-    this.code = options.code ?? `HTTP_${options.status}`
-    this.retryable = options.retryable
+    this.status = options.code === E_CLIENT_UPGRADE_REQUIRED ? 426 : options.status
+    this.code =
+      this.status === 426
+        ? E_CLIENT_UPGRADE_REQUIRED
+        : options.code &&
+            [
+              'E_INVALID_ACK',
+              'E_INVALID_RESPONSE',
+              'E_MISSING_DEVICE_KEY',
+              'E_NETWORK_ERROR',
+              'E_VALIDATION_ERROR',
+              'E_INVALID_TELEMETRY_PAYLOAD',
+              'E_VALIDATION_FAILURE',
+              'E_TELEMETRY_INGEST_FAILED',
+              'E_RATE_LIMIT_EXCEEDED',
+              'E_WS_ACK_TIMEOUT',
+              'E_WS_CLOSED',
+              'E_WS_SEND_ERROR',
+              'E_UNAUTHORIZED',
+              'E_FORBIDDEN',
+              'E_INVALID_DEVICE_KEY',
+            ].includes(options.code)
+          ? options.code
+          : `HTTP_${options.status}`
+    this.retryable = this.status !== 426 && options.retryable
     this.authFailure = Boolean(options.authFailure)
     this.retryAfterMs = options.retryAfterMs
   }
@@ -139,12 +170,14 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
   }
 
   async ingestTurn(payload: TelemetryTurnIngestInput): Promise<TelemetryTurnIngestResponse> {
+    requireWireTurn(payload)
     return validateTurnAck(payload, await this.postIngestJson('/api/v1/ingest/turns', payload))
   }
 
   async ingestTurnsBatch(
     turns: readonly TelemetryTurnIngestInput[]
   ): Promise<TelemetryTurnBatchIngestResponse> {
+    turns.forEach(requireWireTurn)
     if (turns.length === 0) {
       return {
         totalTurns: 0,
@@ -167,7 +200,7 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
    * Accepts `204 No Content` as well as any `2xx` empty or JSON response.
    */
   async ingestRealtime(payload: TelemetryRealtimeIngestInput): Promise<void> {
-    if (!payload.requests || payload.requests.length === 0) {
+    if (!isWirePulse(payload) || payload.requests.length === 0) {
       return
     }
 
@@ -206,20 +239,22 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
         const authFailure = status === 401 || status === 403
         const retryable = status >= 500 || status === 408 || status === 429 || authFailure
         throw new IngestHttpError({
-          message: apiErr?.message || `HTTP ${status} from TokTaken realtime ingest endpoint`,
+          message: `HTTP ${status} from TokTaken realtime ingest endpoint`,
           status,
           code: apiErr?.code ?? `HTTP_${status}`,
           retryable,
           authFailure,
+          ...(status === 429
+            ? { retryAfterMs: retryAfterMs(response.headers.get('retry-after')) }
+            : {}),
         })
       }
     } catch (error) {
       if (error instanceof IngestHttpError) {
         throw error
       }
-      const message = error instanceof Error ? error.message : String(error)
       throw new IngestHttpError({
-        message: `Network error posting realtime telemetry: ${message}`,
+        message: `Network error posting realtime telemetry`,
         status: 0,
         code: 'E_NETWORK_ERROR',
         retryable: true,
@@ -227,6 +262,16 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  async registerProjectLabels(payload: ProjectLabelsRequest): Promise<ProjectLabelsResponse> {
+    if (payload.identityVersion !== identityVersion) throw new Error('Invalid labels version')
+    const labels = payload.labels.map(({ projectId, maskedLabel, labelRevision }) => {
+      if (!isWireId(projectId) || !isProjectHint(maskedLabel) || !isLabelRevision(labelRevision))
+        throw new Error('Invalid project label registration')
+      return { projectId, maskedLabel, labelRevision }
+    })
+    return this.postIngestJson('/api/v1/telemetry/project-labels', { identityVersion, labels })
   }
 
   async checkHealth(): Promise<HealthCheckResult> {
@@ -254,15 +299,16 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
       return {
         ok: true,
         status: response.status,
-        ...(parsed?.data?.service ? { service: parsed.data.service } : {}),
-        ...(parsed?.data?.telemetryDriver
+        ...(parsed?.data?.service === 'toktaken-api' ? { service: parsed.data.service } : {}),
+        ...(parsed?.data?.telemetryDriver === 'postgres' ||
+        parsed?.data?.telemetryDriver === 'doris'
           ? { telemetryDriver: parsed.data.telemetryDriver }
           : {}),
       }
     } catch (error) {
       return {
         ok: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: 'Health check unavailable',
       }
     } finally {
       clearTimeout(timer)
@@ -296,7 +342,7 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
         const apiErr = (parsed as ApiErrorResponse | null)?.error
         const status = response.status
         throw new IngestHttpError({
-          message: apiErr?.message || `HTTP ${status} from TokTaken CLI version endpoint`,
+          message: `HTTP ${status} from TokTaken CLI version endpoint`,
           status,
           code: apiErr?.code ?? `HTTP_${status}`,
           retryable: status >= 500 || status === 408 || status === 429,
@@ -318,9 +364,8 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
       if (error instanceof IngestHttpError) {
         throw error
       }
-      const message = error instanceof Error ? error.message : String(error)
       throw new IngestHttpError({
-        message: `Network error fetching CLI version info: ${message}`,
+        message: `Network error fetching CLI version info`,
         status: 0,
         code: 'E_NETWORK_ERROR',
         retryable: true,
@@ -371,7 +416,7 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
         // 400/404/422 indicate an invalid payload or unsupported route that cannot succeed on retry.
         const retryable = status >= 500 || status === 408 || status === 429 || authFailure
         throw new IngestHttpError({
-          message: apiErr?.message || `HTTP ${status} from TokTaken ingest endpoint`,
+          message: `HTTP ${status} from TokTaken ingest endpoint`,
           status,
           code: apiErr?.code ?? `HTTP_${status}`,
           retryable,
@@ -397,9 +442,8 @@ export class TokTakenIngestClient implements TokTakenTransportClient {
       if (error instanceof IngestHttpError) {
         throw error
       }
-      const message = error instanceof Error ? error.message : String(error)
       throw new IngestHttpError({
-        message: `Network error posting telemetry: ${message}`,
+        message: `Network error posting telemetry`,
         status: 0,
         code: 'E_NETWORK_ERROR',
         retryable: true,

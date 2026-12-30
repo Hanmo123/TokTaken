@@ -1,3 +1,4 @@
+import { encode, expectedIds } from './wire-fixture.js'
 import assert from 'node:assert/strict'
 import { access, appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
@@ -17,7 +18,7 @@ import {
 } from '@toktaken/shared'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
-  DiskSpoolStore,
+  DiskSpoolStore, prepareRealtime, loadReporterConfig, TelemetryReporter, createReporterLogger, type ReporterPaths,
   FileCursorStore,
   FileRealtimeCursorStore,
   readIncrementalJsonlLines,
@@ -30,6 +31,17 @@ import {
   upsertUpstreamConfig,
   UpstreamWsIngestClient,
 } from '../src/index.js'
+
+async function pulse(paths: ReporterPaths, client: RelayClient, batches: TelemetryRealtimeIngestInput[], spec?: Parameters<RelayClient['sendRealtime']>[1]) {
+  const config = await loadReporterConfig({ paths, env: {} })
+  return client.sendRealtime(await prepareRealtime(config, batches.map((batch) => ({ ...batch, sessionId: 'test' }))), spec)
+}
+
+async function queue(paths: ReporterPaths, spool: DiskSpoolStore, turn: TelemetryTurnIngestInput) {
+  const config = await loadReporterConfig({ paths, env: {} })
+  const reporter = new TelemetryReporter({ config, spool, logger: createReporterLogger() })
+  await reporter.enqueueTurns([turn])
+}
 
 function sampleTurn(turnId: string): TelemetryTurnIngestInput {
   return {
@@ -555,7 +567,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       spoolDir: paths.spoolDir,
       deadLetterDir: paths.deadLetterDir,
     })
-    await spool.enqueue(sampleTurn('stop:durable:pending'))
+    await queue(paths, spool, sampleTurn('stop:durable:pending'))
     const relay = new RelayServer({
       paths,
       env: {},
@@ -583,7 +595,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       await relay.waitUntilStopped()
       assert.ok(Date.now() - beganAt < 800)
       assert.equal(await spool.count(), 1)
-      assert.equal((await spool.list())[0]?.payload.turnId, 'stop:durable:pending')
+      assert.equal((await spool.list())[0]?.payload.turnId, (await expectedIds(paths))('stop:durable:pending'))
       assert.equal(idleSocket.destroyed, true)
       await assert.rejects(access(paths.relaySocketPath))
     } finally {
@@ -608,7 +620,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       spoolDir: paths.spoolDir,
       deadLetterDir: paths.deadLetterDir,
     })
-    await spool.enqueue(sampleTurn('idle:durable:pending'))
+    await queue(paths, spool, sampleTurn('idle:durable:pending'))
     const relay = new RelayServer({
       paths,
       env: {},
@@ -624,7 +636,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       })
       const client = new RelayClient({ socketPath: paths.relaySocketPath })
       assert.equal(
-        await client.sendRealtime([
+        await pulse(paths, client, [
           {
             harness: 'codex',
             requests: [
@@ -646,7 +658,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       assert.ok(upstream.wsConnections >= 1)
       assert.equal(idleSocket.destroyed, true)
       assert.equal(await spool.count(), 1)
-      assert.equal((await spool.list())[0]?.payload.turnId, 'idle:durable:pending')
+      assert.equal((await spool.list())[0]?.payload.turnId, (await expectedIds(paths))('idle:durable:pending'))
       await assert.rejects(access(paths.relaySocketPath))
     } finally {
       await relay.stop()
@@ -703,7 +715,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       }))
 
       assert.equal(
-        await client.sendRealtime([
+        await pulse(paths, client, [
           {
             harness: 'claude-code',
             projectKey: 'TokTaken',
@@ -720,7 +732,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
         true
       )
       assert.equal(
-        await client.sendRealtime([
+        await pulse(paths, client, [
           {
             harness: 'claude-code',
             projectKey: 'TokTaken',
@@ -733,7 +745,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       await waitFor(() => mockServer.wsRealtimePayloads.length === 2)
       assert.equal(mockServer.wsRealtimePayloads[0]?.requests.length, REALTIME_MAX_REQUESTS_PER_BATCH)
       assert.equal(mockServer.wsRealtimePayloads[1]?.requests.length, 5)
-      assert.equal(mockServer.wsRealtimePayloads[0]?.requests[0]?.requestId, 'sess:req-1')
+      assert.equal(mockServer.wsRealtimePayloads[0]?.requests[0]?.requestId, (await expectedIds(paths))('sess:req-1', 'test'))
       assert.equal(mockServer.wsRealtimePayloads[0]?.requests[0]?.inputTokens, 10)
 
       // Enqueue 2 durable turns in DiskSpoolStore and trigger concurrent flushes through RelayClient.
@@ -741,8 +753,8 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
         spoolDir: paths.spoolDir,
         deadLetterDir: paths.deadLetterDir,
       })
-      await spool.enqueue(sampleTurn('mux:turn:1'))
-      await spool.enqueue(sampleTurn('mux:turn:2'))
+      await queue(paths, spool, sampleTurn('mux:turn:1'))
+      await queue(paths, spool, sampleTurn('mux:turn:2'))
 
       const [asyncFlush, syncFlush] = await Promise.all([
         client.requestFlush({ wait: false }),
@@ -764,7 +776,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       assert.equal(mockServer.httpTurnBatches.length, 0)
 
       // Stop drains a newly queued realtime micro-batch and a scheduled durable flush.
-      await client.sendRealtime([
+      await pulse(paths, client, [
         {
           harness: 'claude-code',
           projectKey: 'TokTaken',
@@ -778,7 +790,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
           ],
         },
       ])
-      await spool.enqueue(sampleTurn('mux:turn:3'))
+      await queue(paths, spool, sampleTurn('mux:turn:3'))
       assert.equal((await client.requestFlush({ wait: false })).scheduled, true)
 
       assert.equal(await client.stop(), true)
@@ -786,10 +798,11 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       relay = null
       assert.equal(await spool.count(), 0)
       assert.equal(mockServer.wsTurnBatches.flat().length, 3)
+      const shutdown = (await expectedIds(paths))('shutdown:req:1', 'test')
       assert.equal(
         mockServer.wsRealtimePayloads
           .flatMap((batch) => batch.requests)
-          .some((req) => req.requestId === 'shutdown:req:1'),
+          .some((req) => req.requestId === shutdown),
         true
       )
     } finally {
@@ -841,9 +854,9 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
         spoolDir: paths.spoolDir,
         deadLetterDir: paths.deadLetterDir,
       })
-      await spool.enqueue(sampleTurn('multi-ws:turn:1'))
+      await queue(paths, spool, sampleTurn('multi-ws:turn:1'))
 
-      await client.sendRealtime([
+      await pulse(paths, client, [
         {
           harness: 'codex-app',
           projectKey: 'Demo',
@@ -916,7 +929,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       await relay.start()
       const client = new RelayClient({ socketPath: paths.relaySocketPath })
 
-      await client.sendRealtime([
+      await pulse(paths, client, [
         {
           harness: 'antigravity-cli',
           projectKey: 'TokTaken',
@@ -931,14 +944,14 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
         },
       ])
       await waitFor(() => httpOnlyServer.httpRealtimePayloads.length === 1)
-      assert.equal(httpOnlyServer.httpRealtimePayloads[0]?.requests[0]?.requestId, 'conv:step:1')
+      assert.equal(httpOnlyServer.httpRealtimePayloads[0]?.requests[0]?.requestId, (await expectedIds(paths))('conv:step:1', 'test'))
 
       const spool = new DiskSpoolStore({
         spoolDir: paths.spoolDir,
         deadLetterDir: paths.deadLetterDir,
       })
-      await spool.enqueue(sampleTurn('http-fb:turn:1'))
-      await spool.enqueue(sampleTurn('http-fb:turn:2'))
+      await queue(paths, spool, sampleTurn('http-fb:turn:1'))
+      await queue(paths, spool, sampleTurn('http-fb:turn:2'))
 
       const flushed = await client.requestFlush({ wait: true })
       assert.equal(flushed.summary?.sent, 2)
@@ -982,7 +995,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       await relay.start()
       const client = new RelayClient({ socketPath: paths.relaySocketPath })
 
-      await client.sendRealtime([
+      await pulse(paths, client, [
         {
           harness: 'pi',
           requests: [
@@ -1049,7 +1062,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
         }) as typeof import('node:child_process').spawn,
       })
 
-      const ok = await client.sendRealtime(
+      const ok = await pulse(paths, client,
         [
           {
             harness: 'claude-code',
@@ -1075,7 +1088,7 @@ describe('RelayServer, RelayClient & UpstreamWsIngestClient', () => {
       assert.deepEqual(spawnCalls[0]?.args, [fakeCliPath, 'relay', 'serve', '--quiet'])
 
       await waitFor(() => server.wsRealtimePayloads.length === 1)
-      assert.equal(server.wsRealtimePayloads[0]?.requests[0]?.requestId, 'as:1')
+      assert.equal(server.wsRealtimePayloads[0]?.requests[0]?.requestId, (await expectedIds(paths))('as:1', 'test'))
 
       assert.equal(await client.stop(), true)
       await state.spawnedRelay?.waitUntilStopped()
@@ -1098,7 +1111,7 @@ it('sends a turn larger than a WS frame via gzip HTTP and reuses the socket', as
     await client.close()
     await server.close()
   })
-  const turn = sampleTurn('long')
+  let turn = sampleTurn('long')
   const request = turn.requests[0]!
   turn.requests = Array.from({ length: 6000 }, (_, sequence) => ({
     ...request,
@@ -1106,11 +1119,12 @@ it('sends a turn larger than a WS frame via gzip HTTP and reuses the socket', as
     requestId: 'id' + sequence,
     sequence,
   }))
+  turn = encode(turn)
   assert.ok(Buffer.byteLength(JSON.stringify(turn)) > 2 * 1024 * 1024)
   assert.equal((await client.ingestTurn(turn)).acceptedRequests, 6000)
   const next = {
     ...turn,
-    turnId: 'next',
+    turnId: encode(sampleTurn('next')).turnId,
     requests: turn.requests.slice(0, 501),
   }
   assert.equal((await client.ingestTurn(next)).acceptedRequests, 501)

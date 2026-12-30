@@ -1,3 +1,4 @@
+import { identities } from './wire-fixture.js'
 import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -8,9 +9,8 @@ import * as zlib from 'node:zlib'
 import {
   DiskSpoolStore,
   FileCursorStore,
-  HarnessRegistry,
+  HarnessRegistry, loadReporterConfig, TelemetryReporter,
   resolveReporterPaths,
-  sanitizeTurnPayload,
   updateStoredConfig,
   upsertUpstreamConfig,
   type HarnessAdapter,
@@ -93,7 +93,11 @@ async function setup(t: TestContext, multi = false) {
       paths
     )
   const spool = new DiskSpoolStore(paths)
-  const cursors = new FileCursorStore(paths.cursorDir)
+  const config = await loadReporterConfig({ paths, env: {} })
+  const reporter = new TelemetryReporter({ config, spool, logger })
+  const ids = await identities(paths)
+  const secondary = multi ? await identities(paths, {}, 1) : ids
+  const cursors = new FileCursorStore(paths.cursorDir, { configDir: paths.configDir })
   const seen = new Set<string>()
   const calls: string[] = []
   const output: string[] = []
@@ -101,6 +105,7 @@ async function setup(t: TestContext, multi = false) {
   const fetchImpl: typeof fetch = async (input, init) => {
     const host = new URL(String(input)).hostname
     const payload = JSON.parse(String(init?.body))
+    if (payload.labels) return Response.json({ data: payload })
     const batch: Turn[] = payload.turns ?? [payload]
     calls.push(host)
     const failed = fault(batch, host)
@@ -134,7 +139,7 @@ async function setup(t: TestContext, multi = false) {
     })
   return {
     paths,
-    homeDir,
+    homeDir, ids, secondary, reporter,
     calls,
     seen,
     spool,
@@ -214,7 +219,7 @@ test('site-wide 500 pauses after two calls, leaves 100 pending and resumes after
 test('empty sync drains selected pending targets, dry-run and disabled leave them intact', async (t) => {
   const f = await setup(t, true)
   const empty = adapterFor([])
-  await f.spool.enqueue(turn('s', 'queued'), { targetUpstreams: ['default', 'secondary'] })
+  await f.reporter.enqueueTurns([turn('s', 'queued')])
   assert.equal((await f.sync(empty, { dryRun: true })).exitCode, 0)
   assert.equal((await f.sync(empty, { env: { TOKTAKEN_DISABLED: '1' } })).exitCode, 0)
   assert.equal(f.calls.length, 0)
@@ -242,7 +247,7 @@ test('partial progress never shadows full history, even with legacy cursor metad
   assert.equal(partial.totalTurns, 1)
   assert.equal(partial.exitCode, 0)
   assert.equal(await f.cursors.getSession('pi', 's'), null)
-  const window = new FileCursorStore(f.paths.cursorDir, { since })
+  const window = new FileCursorStore(f.paths.cursorDir, { configDir: f.paths.configDir, since })
   assert.equal((await window.getSession('pi', 's'))?.lastStepIndex, 1)
   assert.equal((await f.sync(adapter, { since })).totalTurns, 0)
   assert.equal(
@@ -257,7 +262,7 @@ test('partial progress never shadows full history, even with legacy cursor metad
   assert.equal((await f.sync(adapter)).totalTurns, 0)
   await f.cursors.setSessions('pi', [{ sessionId: 's', lastStepIndex: 0, updatedAt: recent }])
   assert.equal(
-    (await new FileCursorStore(f.paths.cursorDir).getSession('pi', 's'))?.lastStepIndex,
+    (await new FileCursorStore(f.paths.cursorDir, { configDir: f.paths.configDir }).getSession('pi', 's'))?.lastStepIndex,
     1
   )
 })
@@ -285,7 +290,7 @@ for (const status of [422, 500]) {
         ]
       )
       f.fail((batch, host) =>
-        host === 'secondary.test' && batch.some((item) => item.turnId === 'bad')
+        host === 'secondary.test' && batch.some((item) => item.turnId === f.secondary.id('bad'))
           ? new Response(null, { status })
           : undefined
       )
@@ -523,7 +528,7 @@ test('all seven adapters isolate partial progress, skip verified inputs and reco
     const sessionId = partial.partialCursorUpdates![0]!.sessionId
     assert.equal((await f.sync(adapter, { dataDir, since })).exitCode, 0, id)
     assert.equal(await f.cursors.getSession(id, sessionId), null, id)
-    assert.ok(await new FileCursorStore(f.paths.cursorDir, { since }).getSession(id, sessionId), id)
+    assert.ok(await new FileCursorStore(f.paths.cursorDir, { configDir: f.paths.configDir, since }).getSession(id, sessionId), id)
     assert.equal((await f.sync(adapter, { dataDir })).totalTurns, 1, id)
     assert.ok(await f.cursors.getSession(id, sessionId), id)
     const repeat = await f.sync(adapter, { dataDir })
@@ -576,13 +581,13 @@ test('all seven adapters isolate partial progress, skip verified inputs and reco
       return undefined
     })
     assert.equal((await f.sync(adapter, { dataDir })).totalTurns, 1, id)
-    assert.deepEqual(wire, reference.turns.slice(1).map(sanitizeTurnPayload), id)
+    assert.deepEqual(wire, reference.turns.slice(1).map(f.ids.turn), id)
     assert.equal((await f.sync(adapter, { dataDir })).adapterStats[0]?.scan?.skipped, 1, id)
     const original = events.map((row) => JSON.stringify(row)).join('\n') + '\n'
     await writeFile(file, id === 'deepseek-harness' ? zlib.zstdCompressSync(original) : original)
     wire.length = 0
     assert.equal((await f.sync(adapter, { dataDir })).totalTurns, 1, id)
-    assert.deepEqual(wire, reference.turns.slice(0, 1).map(sanitizeTurnPayload), id)
+    assert.deepEqual(wire, reference.turns.slice(0, 1).map(f.ids.turn), id)
   }
 })
 
@@ -595,7 +600,7 @@ test('singleton chunks allow one independent 500 probe across staging boundaries
   assert.equal(f.calls.length, 2)
   assert.equal(await f.cursors.getSession('pi', 'good'), null)
   f.fail((batch) =>
-    batch.some((item) => item.turnId === 'a') ? new Response(null, { status: 500 }) : undefined
+    batch.some((item) => item.turnId === f.ids.id('a')) ? new Response(null, { status: 500 }) : undefined
   )
   const isolated = await f.sync(adapter, { chunkSize: 1 })
   assert.equal(isolated.exitCode, 1)
@@ -604,27 +609,22 @@ test('singleton chunks allow one independent 500 probe across staging boundaries
   assert.equal((await f.cursors.getSession('pi', 'good'))?.lastStepIndex, 2)
 })
 
-test('a previous target ACK satisfies selective replay while its sibling remains pending', async (t) => {
+test('selective replay sends only its own V2 payload while a sibling remains pending', async (t) => {
   const f = await setup(t, true)
   const input = turn('s', 'a')
-  await f.spool.enqueue(input, {
-    deliveries: {
-      default: { status: 'sent', attempts: 0 },
-      secondary: { status: 'pending', attempts: 0 },
-    },
-  })
+  await f.reporter.enqueueTurns([input], { targetUpstreams: ['secondary'] })
   const result = await f.sync(adapterFor([input]), { targetUpstreams: ['default'] })
   assert.equal(result.exitCode, 0)
-  assert.equal(f.calls.length, 0)
+  assert.deepEqual(f.calls, ['primary.test'])
   assert.equal(await f.spool.count(), 1)
   assert.equal(await f.cursors.getSession('pi', 's'), null)
 })
 
 test('a deferred backlog item holds the same session even if its newer turn succeeds', async (t) => {
   const f = await setup(t)
-  await f.spool.enqueue(turn('same', 'old'), { targetUpstreams: ['default'] })
+  await f.reporter.enqueueTurns([turn('same', 'old')])
   f.fail((batch) =>
-    batch.some((item) => item.turnId === 'old') ? new Response(null, { status: 413 }) : undefined
+    batch.some((item) => item.turnId === f.ids.id('old')) ? new Response(null, { status: 413 }) : undefined
   )
   const result = await f.sync(adapterFor([turn('same', 'new'), turn('other', 'good')]))
   assert.equal(result.exitCode, 1)
