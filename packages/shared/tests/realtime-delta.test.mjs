@@ -75,3 +75,25 @@ test('stable keys support tied rows, multilingual renames, additions, and remova
   assert.deepEqual(Object.keys(patch).sort(), ['at', 'members'])
   assert.deepEqual(applyRealtimeDelta(org, { ...patch, ...delta }), renamed)
 })
+
+test('private project mappings change independently of ranking values and expire with their keys', () => {
+  const key = '0'.repeat(32)
+  const before = { ...baseline, projectNames: {} }
+  const added = {
+    ...baseline,
+    projectNames: { [key]: 'Same label' },
+    rankings: { devices: [], projects: [item(key)] },
+  }
+  const insert = verify(before, added)
+  assert.equal(insert.projects.upsert[0][2], '')
+  assert.deepEqual(insert.projectNames, added.projectNames)
+  const renamed = structuredClone(added)
+  renamed.rankings.projects[0].label = renamed.projectNames[key] = '备注'
+  assert.deepEqual(verify(added, renamed), { at, projectNames: renamed.projectNames })
+  assert.deepEqual(verify(renamed, before), { at, projects: { remove: [key] } })
+  const org = { ...baseline, rankings: { members: [item('1')] } }
+  assert.deepEqual(applyRealtimeDelta(org, insert), org)
+  const withoutNames = { ...insert, projectNames: undefined }
+  const pending = applyRealtimeDelta(before, withoutNames)
+  assert.equal(pending.rankings.projects[0].label, '项目 00000000')
+})

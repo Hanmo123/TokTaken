@@ -1,3 +1,4 @@
+import { isWireId, resolveProjectDisplayName } from './identity.js'
 import type {
   OverviewRealtimeMinutePoint,
   OverviewRealtimeRankingItem,
@@ -35,6 +36,7 @@ export interface RealtimeDelta {
   members?: RankingChanges
   devices?: RankingChanges
   projects?: RankingChanges
+  projectNames?: Record<string, string>
 }
 
 const metrics = ['totalTokens', 'estimatedCostUsd', 'requestCount', 'turnCount'] as const
@@ -57,7 +59,11 @@ export function slideRealtimeWindow(
   )
 }
 
-function diffRows(before: OverviewRealtimeRankingItem[], after: OverviewRealtimeRankingItem[]) {
+function diffRows(
+  before: OverviewRealtimeRankingItem[],
+  after: OverviewRealtimeRankingItem[],
+  mapped = false
+) {
   const old = new Map(before.map((item, index) => [item.key, { item, index }]))
   const upsert: RankingRow[] = []
   let lastUnchanged = -1
@@ -68,7 +74,9 @@ function diffRows(before: OverviewRealtimeRankingItem[], after: OverviewRealtime
     if (
       previous &&
       previous.index > lastUnchanged &&
-      (Object.keys(row) as (keyof typeof row)[]).every((k) => row[k] === previous.item[k])
+      (Object.keys(row) as (keyof typeof row)[]).every(
+        (k) => (mapped && k === 'label') || row[k] === previous.item[k]
+      )
     ) {
       lastUnchanged = previous.index
       continue
@@ -76,7 +84,7 @@ function diffRows(before: OverviewRealtimeRankingItem[], after: OverviewRealtime
     upsert.push([
       position,
       row.key,
-      row.label,
+      mapped ? '' : row.label,
       row.activeMinutes,
       Date.parse(row.lastBucketStart) / MINUTE_MS,
       row.latestTokens,
@@ -113,11 +121,20 @@ export function diffRealtime(
       delta.totals[key] = next.totals[key]
     }
   }
+  if (next.rankings.projects && next.projectNames) {
+    for (const [key, label] of Object.entries(next.projectNames)) {
+      if (previous.projectNames?.[key] !== label) (delta.projectNames ??= {})[key] = label
+    }
+  }
   const dimensions = next.rankings.members
     ? (['members'] as const)
     : (['devices', 'projects'] as const)
   for (const key of dimensions) {
-    const changes = diffRows(previous.rankings[key] ?? [], next.rankings[key]!)
+    const changes = diffRows(
+      previous.rankings[key] ?? [],
+      next.rankings[key]!,
+      key === 'projects' && !!next.projectNames
+    )
     if (changes) delta[key] = changes
   }
   return Object.keys(delta).length === 1 &&
@@ -183,16 +200,29 @@ export function applyRealtimeDelta(
     }
   }
   const { rankings } = previous
+  let projects = rankings.projects ? mergeRows(rankings.projects, delta.projects) : []
+  const projectNames =
+    rankings.projects && (previous.projectNames || delta.projectNames)
+      ? { ...previous.projectNames, ...delta.projectNames }
+      : undefined
+  if (projectNames) {
+    for (const key of delta.projects?.remove ?? []) delete projectNames[key]
+    projects = projects.map((row) => ({
+      ...row,
+      label: projectNames[row.key] ?? resolveProjectDisplayName(isWireId(row.key) ? row.key : null),
+    }))
+  }
   return {
     generatedAt: new Date(delta.at).toISOString(),
     windowMinutes: previous.windowMinutes,
     points,
     totals: { ...previous.totals, ...delta.totals },
+    ...(projectNames && { projectNames }),
     rankings: rankings.members
       ? { members: mergeRows(rankings.members, delta.members) }
       : {
           devices: mergeRows(rankings.devices, delta.devices),
-          projects: mergeRows(rankings.projects, delta.projects),
+          projects,
         },
   }
 }
