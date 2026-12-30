@@ -43,6 +43,10 @@ export interface TelemetryRealtimeIngestInput {
   harness?: string
   /** Optional project key used for per-project real-time rankings */
   projectKey?: string
+  /** V2: wire ID of the project. Replaces projectKey, which V2 clients never send. */
+  projectId?: string
+  /** V2 protocol discriminator. Each requestId then carries a session-scoped request wire ID. */
+  identityVersion?: 2
   /** 1..100 minimal request-level observations */
   requests: TelemetryRealtimeRequestItem[]
 }

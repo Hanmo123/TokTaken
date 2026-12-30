@@ -109,6 +109,10 @@ export interface TelemetryTurnIngestInput {
   harness: string
   harnessVersion?: string
   projectKey?: string
+  /** V2: wire ID of the project. Replaces projectKey, which V2 clients never send. */
+  projectId?: string
+  /** V2 protocol discriminator. sessionId, turnId, parentTurnId and requestId then carry wire IDs. */
+  identityVersion?: 2
   status?: TelemetryTurnStatus
   startedAt?: string
   endedAt: string

@@ -95,6 +95,10 @@
 
 **请求 ID 在设备范围内唯一。** 请求的规范值由会话规范值和请求规范值拼接而成，以 NUL 分隔，因此不同会话里相同的原始请求 ID 不会相撞，不依赖各 Harness 自身保证全局唯一。实时脉冲和完结记录必须用相同的拼接方式。以会话而不是 Turn 作为作用域，是因为实时脉冲发出时不一定已知 Turn ID，这一点需逐个采集器确认。
 
+**实时脉冲的 ID 规则。** 请求摘要在采集器内、会话 ID 仍可得的位置计算，脉冲直接携带摘要后的请求 ID。采集器在脉冲时刻拿不到与完结记录相同的原始请求 ID（例如缺少消息 ID 只能用字节偏移兜底）时，不发该条脉冲，宁可实时看板少一条，也不让同一请求在实时窗口里出现两次。缺失请求 ID 的补齐只在客户端做一次，服务端不再补齐。含 NUL、孤立代理码元或为空的 ID 视为无效，丢弃该条。父引用指向的不是 Turn（例如 Antigravity 的父会话 ID）时不作为 `parentTurnId` 上报，改用 `parentSessionId` 等身份标签。
+
+**标签白名单。** 定义在 `@toktaken/shared` 的 `TELEMETRY_PLAIN_TAG_KEYS` 与 `TELEMETRY_IDENTITY_TAG_DOMAINS`：普通标签只允许短枚举值，身份标签按映射域做摘要，其余键一律丢弃。
+
 ```text
 message = UTF8("toktaken" + NUL + "v2" + NUL + domain + NUL + canonicalValue)
 idBytes = HMAC-SHA256(maskKey, message)[0:16]
@@ -139,18 +143,18 @@ wireId  = lowercaseHex(idBytes)
 
 | 位置 | 方案 |
 |---|---|
-| Turn 明细 | `device_id` 保留 UUID，`session_id`、`turn_id`、可空 `parent_turn_id` 和可空 `project_id` 用 UUID。按 `occurred_at` 按月分区，幂等唯一键为 `(device_id, session_id, turn_id, occurred_at)` |
-| Request 明细 | `device_id`、`session_id`、`turn_id`、`request_id` 用 UUID，`project_id` 可空。按 `occurred_at` 按月分区，幂等唯一键为 `(device_id, request_id, occurred_at)` |
+| Turn 明细 | `device_id` 保留 UUID，`session_id`、`turn_id`、可空 `parent_turn_id` 和可空 `project_id` 用 UUID。幂等唯一键为 `(device_id, session_id, turn_id)` |
+| Request 明细 | `device_id`、`session_id`、`turn_id`、`request_id` 用 UUID，`project_id` 可空。幂等唯一键为 `(device_id, request_id)` |
 | Turn 的 1h 与 1d 汇总 | 项目分组键改为 UUID，保留用户、时间桶、设备、Harness、状态维度。主键包含不可空的 `has_project` 与 `project_id_norm`，无项目填 false 和全零值，合法全零 ID 使用 true |
 | 请求汇总 | 沿用现有维度，未包含项目维度的查询按现有规则回退明细，避免无依据扩大汇总基数 |
 | PostgreSQL 个人项目目录 | 按 `(owner_user_id, project_id)` 唯一，保存可空备注、可空提示、备注版本及更新时间，不保存模式。通过设备归属记录维护项目可见范围，按需批量读取 |
 | 未来 Doris 驱动 | 同一 16 字节按大端有符号补码映射至 LARGEINT。最高位为 1 时用无符号值减 2¹²⁸，读回负值时加回 2¹²⁸。使用 BigInt 和精确十进制传输，禁用 JS Number 中转 |
 
-PostgreSQL 的 UUID 仅作 16 字节容器，保留摘要的所有位。驱动统一把数据库返回的带连字符值转回小写 32 位 hex。不要强加 UUID 版本或 variant 校验。Turn 的逻辑唯一键仍为设备、会话、Turn 三元组，请求的逻辑唯一键为 `(device_id, request_id)`，与实时存储的键一致。物理唯一约束在此基础上加 `occurred_at`，见下文分区决定。
+PostgreSQL 的 UUID 仅作 16 字节容器，保留摘要的所有位。驱动统一把数据库返回的带连字符值转回小写 32 位 hex。不要强加 UUID 版本或 variant 校验。Turn 的逻辑唯一键仍为设备、会话、Turn 三元组，请求的逻辑唯一键为 `(device_id, request_id)`，与实时存储的键一致。物理唯一约束与逻辑键相同。
 
 **去重键统一。** 现状是持久化按 `(device_id, session_id, turn_id, request_id)` 去重，实时内存存储按 `(deviceId, requestId)` 去重，同一请求在两处可能被算成不同条数。v2 统一为后者，前提是 3.2 节的请求 ID 构造方式。
 
-**分区决定：按月分区，规范时间纳入唯一键。** 明细表按 `occurred_at` 做 PostgreSQL 原生按月范围分区，去重查找和写入只落在单个分区的索引上，保留策略用删除分区实现。分区表的唯一约束必须包含分区列，所以物理唯一键带 `occurred_at`。前提是同一条记录无论经哪条路径上报（WebSocket 完结、HTTP 回退、历史同步、重试），`occurred_at` 都逐毫秒相同：它必须由源日志中的事件时间确定，不得取采集或发送时刻，一次生成后重试原样复用。实时脉冲只进内存存储，不受此约束。固定契约阶段逐个采集器验证这一点，做不到的采集器先修正时间来源再接入。分区由服务端预建当月和后续月份，并设默认分区兜底异常时间。
+**分区决定：本版不按时间分区。** 分区表的唯一约束必须包含分区列，按 `occurred_at` 分区就要求同一条记录经任何路径上报时间都逐毫秒相同。采集器核查（`docs/telemetry-v2-collector-inventory.md`）显示七个采集器中六个做不到：缺时间时回退本机时钟，流式追加和后到事件会改变结束时间。去重是先到先得，时间一旦漂移就会静默重复计数，正确性优先于分区收益。因此明细表保持不分区，唯一键就是逻辑键。性能靠三点保证：定长 UUID 键缩小唯一索引，删除低使用率索引，分析查询走 1h 与 1d 汇总。规模增长到需要冷热分离时迁移 Doris，那里的去重模型不受此约束。
 
 **索引重新评估。** 现有 Turn 表 6 个、请求表 8 个索引，其中 `(harness, occurred_at)`、`(request_type, occurred_at)`、`(reasoning_effort, occurred_at)`、`(model, occurred_at)` 以低基数列开头，且这类查询多数已由汇总表承担。清库后用合成数据和 `EXPLAIN ANALYZE` 对照真实查询决定去留，候选组合为 `(owner_user_id, occurred_at)`、`(device_id, occurred_at)`、`(owner_user_id, project_id, occurred_at)`。没有查询命中的索引一律不建。
 
@@ -228,7 +232,7 @@ PostgreSQL 的 UUID 仅作 16 字节容器，保留摘要的所有位。驱动�
 
 | 阶段 | 交付 | 放行条件 |
 |---|---|---|
-| 1. 固定契约 | 字段语义、字素样例、跨语言向量、权限矩阵、各采集器 ID 生成规则清单、各采集器 `occurred_at` 确定性核查 | 所有采集入口对同一输入输出一致，实时与历史同步生成相同的请求 ID |
+| 1. 固定契约 | 字段语义、字素样例、跨语言向量、权限矩阵、各采集器 ID 生成规则清单、采集器清单 | 所有采集入口对同一输入输出一致，实时与历史同步生成相同的请求 ID |
 | 2. 服务端先行 | 清库并改表、新去重键与索引、v2 校验、`E_CLIENT_UPGRADE_REQUIRED`、存储适配、个人目录与权限、历史与实时分开限流 | 旧格式请求被尽早拒绝且不造成负载，个人界面无旧原名，组织及公开接口无项目细节 |
 | 3. 客户端与个人后台 | setup、密钥保护、`state/v2/`、统一采集入口、提示登记与 `labelRevision`、备注管理、实时映射和导出 | 新设备端到端验收，升级重置只执行一次，切换模式和编辑备注不改变任何统计 |
 | 4. 推广 | 分批启用、升级提示 | 无原文写入，确认生产负载与容量 |

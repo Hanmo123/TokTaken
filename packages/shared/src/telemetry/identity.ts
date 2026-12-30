@@ -102,3 +102,37 @@ export function resolveProjectDisplayName(
   if (!projectId) return '未归类项目'
   return entry?.alias || entry?.maskedLabel || `项目 ${projectId.slice(0, 8)}`
 }
+
+/**
+ * V2 tag allowlist. Any key not listed here is dropped by clients and rejected by the server.
+ * Plain tags carry short enum-like values. Identity tags carry a wire ID derived in the
+ * mapped domain ('agent' or 'session'), never the raw identifier.
+ */
+export const TELEMETRY_PLAIN_TAG_KEYS = [
+  'rawProvider',
+  'delegatedHarness',
+  'agent',
+  'terminationReason',
+  'speed',
+  'source',
+  'serviceTier',
+  'originator',
+  'modelRoute',
+  'api',
+] as const
+export const TELEMETRY_IDENTITY_TAG_DOMAINS = {
+  agentId: 'agent',
+  parentSessionId: 'session',
+  parentConversationId: 'session',
+  parentThreadId: 'session',
+} as const
+export const TELEMETRY_PLAIN_TAG_VALUE = /^[A-Za-z0-9._:\/@+-]{1,64}$/
+
+export function isAllowedTelemetryTag(key: string, value: unknown): boolean {
+  if (Object.hasOwn(TELEMETRY_IDENTITY_TAG_DOMAINS, key)) return isWireId(value)
+  return (
+    (TELEMETRY_PLAIN_TAG_KEYS as readonly string[]).includes(key) &&
+    typeof value === 'string' &&
+    TELEMETRY_PLAIN_TAG_VALUE.test(value)
+  )
+}
