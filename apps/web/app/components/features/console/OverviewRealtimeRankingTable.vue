@@ -3,6 +3,7 @@ import type {
   OverviewRealtimeRankingDimension,
   OverviewRealtimeRankings,
   OverviewRealtimeRankingStat,
+  WireId,
 } from '@toktaken/shared'
 import type { RealtimeMetric } from '~/lib/overview-charts'
 import { computed, ref, watch } from 'vue'
@@ -12,10 +13,20 @@ import {
   REALTIME_STAT_OPTIONS,
 } from '~/lib/overview-charts'
 
-const props = defineProps<{
-  rankings: OverviewRealtimeRankings
-  metric: RealtimeMetric
-  scope: 'personal' | 'organization'
+const props = withDefaults(
+  defineProps<{
+    rankings: OverviewRealtimeRankings
+    projectNames?: Record<string, string>
+    metric: RealtimeMetric
+    scope: 'personal' | 'organization'
+  }>(),
+  {
+    projectNames: undefined,
+  }
+)
+
+const emit = defineEmits<{
+  editProject: [projectId: WireId]
 }>()
 
 const personalDimension = ref<OverviewRealtimeRankingDimension>('device')
@@ -31,7 +42,13 @@ watch(
 )
 
 const rows = computed(() =>
-  buildRealtimeRankingRows(props.rankings, dimension.value, stat.value, props.metric)
+  buildRealtimeRankingRows(
+    props.rankings,
+    dimension.value,
+    stat.value,
+    props.metric,
+    props.scope === 'personal' ? props.projectNames : undefined
+  )
 )
 
 const emptyText = computed(() => {
@@ -75,14 +92,26 @@ const emptyText = computed(() => {
         <li
           v-for="(row, index) in rows"
           :key="row.key"
-          class="relative flex h-[34px] items-center justify-between gap-3"
+          class="relative flex h-[34px] items-center justify-between gap-2"
         >
-          <span
-            class="min-w-0 truncate text-sm font-medium text-foreground"
-            :title="row.label"
-          >
-            {{ row.label }}
-          </span>
+          <div class="flex min-w-0 flex-1 items-center gap-1">
+            <span
+              class="min-w-0 truncate text-sm font-medium text-foreground"
+              :title="row.label"
+            >
+              {{ row.label }}
+            </span>
+            <button
+              v-if="scope === 'personal' && row.projectId"
+              type="button"
+              class="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-(--md-sys-color-surface-container-high) hover:text-foreground"
+              :aria-label="`编辑「${row.label}」备注`"
+              title="编辑备注"
+              @click="emit('editProject', row.projectId)"
+            >
+              <GoogleIcon name="edit" :size="15" />
+            </button>
+          </div>
           <span
             class="ds-num shrink-0 text-sm text-foreground"
             :title="row.detailTitle"

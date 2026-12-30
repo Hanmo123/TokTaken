@@ -4,6 +4,7 @@ import type {
   TelemetryRealtimeWsServerMessage,
 } from '@toktaken/shared'
 import { applyRealtimeDelta, REALTIME_WS_DASHBOARD_PATH } from '@toktaken/shared'
+import { formatProjectDisplayName } from '~/lib/personal-projects'
 
 export type RealtimeWsTarget =
   { scope: 'personal' } | { scope: 'organization'; organizationId: number }
@@ -18,9 +19,29 @@ export type RealtimeWsSnapshotMessage = Extract<
 export type RealtimeSnapshotListener = (message: RealtimeWsSnapshotMessage) => void
 export type RealtimeStatusListener = (state: RealtimeWsConnectionState) => void
 
-/** Discard personal dimensions from older organization servers during rollout. */
+/** Discard personal dimensions and project mappings from organization realtime payloads. */
 export function organizationRealtimeView(data: OverviewRealtimeResponse): OverviewRealtimeResponse {
-  return { ...data, rankings: { members: data.rankings.members ?? [] } }
+  const { projectNames: _discarded, ...rest } = data
+  return { ...rest, rankings: { members: data.rankings.members ?? [] } }
+}
+
+/** Normalize personal realtime project labels via unified display rules (short-code fallback when unmapped). */
+export function personalRealtimeView(data: OverviewRealtimeResponse): OverviewRealtimeResponse {
+  const projects = data.rankings.projects
+  if (!projects) return data
+  const normalizedProjects = projects.map((row) => ({
+    ...row,
+    label: formatProjectDisplayName(row.key, {
+      displayName: data.projectNames?.[row.key] || row.label,
+    }),
+  }))
+  return {
+    ...data,
+    rankings: {
+      devices: data.rankings.devices ?? [],
+      projects: normalizedProjects,
+    },
+  }
 }
 
 export function resolveRealtimeWsUrl(apiBaseUrl: string): string {
@@ -118,7 +139,9 @@ export function mergeRealtimeFrame(
     )
       return null
     const data =
-      entry.target.scope === 'organization' ? organizationRealtimeView(message.data) : message.data
+      entry.target.scope === 'organization'
+        ? organizationRealtimeView(message.data)
+        : personalRealtimeView(message.data)
     return { ...message, data }
   }
   if (
@@ -134,10 +157,14 @@ export function mergeRealtimeFrame(
     message.version !== previous.version + 1
   )
     return 'resync'
+  const merged = applyRealtimeDelta(previous.data, message.data)
   return {
     ...previous,
     version: message.version,
-    data: applyRealtimeDelta(previous.data, message.data),
+    data:
+      entry.target.scope === 'organization'
+        ? organizationRealtimeView(merged)
+        : personalRealtimeView(merged),
   }
 }
 
@@ -169,6 +196,22 @@ export class RealtimeSubscriptionRegistry {
 
   clearBaselines(): void {
     for (const entry of this.entries.values()) delete entry.latest
+  }
+
+  removeScope(scope: 'personal' | 'organization', organizationId?: number): RealtimeSubscription | null {
+    const key = scope === 'personal' ? 'personal' : `organization:${organizationId}`
+    const entry = this.entries.get(key)
+    if (!entry) return null
+    delete entry.latest
+    this.entries.delete(key)
+    return entry
+  }
+
+  clearAll(): RealtimeSubscription[] {
+    const removed = [...this.entries.values()]
+    for (const entry of removed) delete entry.latest
+    this.entries.clear()
+    return removed
   }
 
   values() {
