@@ -14,6 +14,8 @@ import {
   type ReporterPaths,
   type ResolvedReporterConfig,
 } from '@toktaken/harness-core'
+import { CodexHarnessAdapter } from '@toktaken/harness-codex'
+import { codexReviewHint, readCodexHooks } from './codex-approval.js'
 import { runtimePath, runtimeWorks } from './runtime.js'
 import { formatFlushSummary } from './sync-runner.js'
 import {
@@ -478,16 +480,24 @@ export async function renderDoctorReport(options: {
     }
     const broken = status.hookRuntime === 'managed' && !runtimeHealth.get(version)
     const needsRepair = broken || status.hookRuntime === 'npx-cache'
+    const adapter = registry.get(status.harness)
+    const review =
+      status.installed && adapter instanceof CodexHarnessAdapter
+        ? codexReviewHint(await readCodexHooks(adapter))
+        : undefined
     const badge = needsRepair
       ? ui.badge('REPAIR', 'warn')
       : isOutdated
         ? ui.badge('OUTDATED', 'warn')
-        : status.installed
-          ? ui.badge('OK', 'success')
-          : status.detected
-            ? ui.badge('UNINSTALLED', 'warn')
-            : ui.badge('ABSENT', 'muted')
+        : review
+          ? ui.badge('REVIEW', 'warn')
+          : status.installed
+            ? ui.badge('OK', 'success')
+            : status.detected
+              ? ui.badge('UNINSTALLED', 'warn')
+              : ui.badge('ABSENT', 'muted')
     writeOut(`${ui.railLine(`${badge} ${ui.bold(status.harness)} ${ui.dim(`(${status.displayName})`)}`)}\n`)
+    if (review) writeOut(`${ui.statusLine('warn', review, 4)}\n`)
     if (isOutdated) {
       writeOut(
         `${ui.railLine(`    ${ui.yellow('⚠')} ${ui.yellow(`plugin version mismatch (${formatPluginVersionTransition(status, 'en')}) — run \`toktaken update\``)}`, 6)}\n`

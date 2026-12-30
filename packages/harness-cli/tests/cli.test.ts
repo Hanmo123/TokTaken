@@ -1530,7 +1530,8 @@ describe('toktaken CLI', () => {
       assert.equal(doctorCode, 0)
       assert.match(doctorOut, /\[OUTDATED\] antigravity-cli/)
       assert.match(doctorOut, /\[OUTDATED\] claude-code/)
-      assert.match(doctorOut, /\[OK\] codex/)
+      assert.match(doctorOut, /\[REVIEW\] codex/)
+      assert.match(doctorOut, /\/hooks/)
       assert.match(doctorOut, /plugin version mismatch/)
       assert.match(doctorOut, /检测到 2 个已安装的 Harness 插件与当前 CLI/)
 
