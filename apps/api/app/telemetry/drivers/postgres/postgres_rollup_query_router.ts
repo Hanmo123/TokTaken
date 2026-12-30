@@ -3,6 +3,7 @@ import {
   ACTIVE_OWNER_COUNT_SQL,
   selectBreakdownGroups,
 } from '#telemetry/drivers/postgres/postgres_breakdown_selection'
+import logger from '@adonisjs/core/services/logger'
 import type { QueryClientContract } from '@adonisjs/lucid/types/database'
 import {
   BUCKET_INTERVAL_SECONDS,
@@ -196,6 +197,7 @@ export function planRollupWindows(options: {
 export class PostgresRollupQueryRouter {
   private readonly safeTurnsTable: string
   private readonly safeRequestsTable: string
+  private hybridFallbackCount = 0
 
   constructor(
     private readonly connectionName: string,
@@ -232,6 +234,7 @@ export class PostgresRollupQueryRouter {
     const connection = db.connection(this.connectionName)
     const dirtyHoursMs = await this.loadDirtyHoursOrNull(connection, parsedRange, query.filters)
     if (dirtyHoursMs === null) {
+      this.recordDirtyHoursFallback()
       return this.fallback.querySummaryRaw(query)
     }
 
@@ -333,6 +336,7 @@ export class PostgresRollupQueryRouter {
     const connection = db.connection(this.connectionName)
     const dirtyHoursMs = await this.loadDirtyHoursOrNull(connection, parsedRange, query.filters)
     if (dirtyHoursMs === null) {
+      this.recordDirtyHoursFallback()
       return this.fallback.queryTimeSeriesRaw(query)
     }
 
@@ -449,6 +453,7 @@ export class PostgresRollupQueryRouter {
     const connection = db.connection(this.connectionName)
     const dirtyHoursMs = await this.loadDirtyHoursOrNull(connection, parsedRange, query.filters)
     if (dirtyHoursMs === null) {
+      this.recordDirtyHoursFallback()
       return this.fallback.queryBreakdownRaw(query)
     }
 
@@ -547,6 +552,7 @@ export class PostgresRollupQueryRouter {
     const connection = db.connection(this.connectionName)
     const dirtyHoursMs = await this.loadDirtyHoursOrNull(connection, parsedRange, query.filters)
     if (dirtyHoursMs === null) {
+      this.recordDirtyHoursFallback()
       return this.fallback.queryFilterValuesRaw(query)
     }
 
@@ -675,9 +681,8 @@ export class PostgresRollupQueryRouter {
     const bindings: SqlBindingValue[] = [floorFromIso, ceilToIso]
 
     if (filters?.ownerUserIds && filters.ownerUserIds.length > 0) {
-      const placeholders = filters.ownerUserIds.map(() => '?').join(', ')
-      clauses.push(`owner_user_id IN (${placeholders})`)
-      bindings.push(...filters.ownerUserIds)
+      clauses.push('owner_user_id = ANY(?::integer[])')
+      bindings.push(filters.ownerUserIds)
     }
 
     const limit = MAX_HYBRID_DIRTY_HOURS + 1
@@ -704,6 +709,20 @@ export class PostgresRollupQueryRouter {
       }
     }
     return dirtySet
+  }
+
+  private recordDirtyHoursFallback(): void {
+    this.hybridFallbackCount += 1
+    if (this.hybridFallbackCount === 1 || this.hybridFallbackCount % 100 === 0) {
+      logger.warn(
+        {
+          event: 'telemetry_rollup_hybrid_fallback',
+          count: this.hybridFallbackCount,
+          dirtyHourLimit: MAX_HYBRID_DIRTY_HOURS,
+        },
+        'PostgreSQL telemetry query fell back to raw facts after the dirty-hour cap'
+      )
+    }
   }
 
   private async executeSummaryRequestCluster(
@@ -1917,9 +1936,8 @@ function appendRollupEntityFilters(
   if (!filters) return
 
   if (filters.ownerUserIds && filters.ownerUserIds.length > 0) {
-    const placeholders = filters.ownerUserIds.map(() => '?').join(', ')
-    clauses.push(`${prefix}owner_user_id IN (${placeholders})`)
-    bindings.push(...filters.ownerUserIds)
+    clauses.push(`${prefix}owner_user_id = ANY(?::integer[])`)
+    bindings.push(filters.ownerUserIds)
   }
 
   if (allowDevices && filters.deviceIds && filters.deviceIds.length > 0) {

@@ -31,6 +31,8 @@ export interface DorisTelemetryDriverConfig {
 }
 
 export interface TelemetryRollupWorkerConfig {
+  /** Selects the consumer topology for this process */
+  mode: TelemetryRollupWorkerMode
   /** Whether to run the embedded periodic dirty-rollup worker inside the HTTP web process */
   enabled: boolean
   /** Poll interval in milliseconds between dirty-bucket flush passes */
@@ -38,6 +40,8 @@ export interface TelemetryRollupWorkerConfig {
   /** Maximum dirty hour buckets processed per tick */
   batchSize: number
 }
+
+export type TelemetryRollupWorkerMode = 'disabled' | 'embedded' | 'external'
 
 export interface TelemetryConfig {
   default: TelemetryStoreDriverName
@@ -48,11 +52,19 @@ export interface TelemetryConfig {
   }
 }
 
+const explicitWorkerMode = env.get('TELEMETRY_ROLLUP_WORKER_MODE')
+const legacyEmbeddedWorkerEnabled = env.get('TELEMETRY_EMBEDDED_ROLLUP_WORKER')
+const embeddedWorkerEnabledByDefault =
+  legacyEmbeddedWorkerEnabled ?? env.get('NODE_ENV') === 'development'
+const rollupWorkerMode: TelemetryRollupWorkerMode =
+  explicitWorkerMode ?? (embeddedWorkerEnabledByDefault ? 'embedded' : 'disabled')
+
 const telemetryConfig: TelemetryConfig = {
   default: env.get('TELEMETRY_STORE_DRIVER') ?? 'postgres',
 
   rollupWorker: {
-    enabled: env.get('TELEMETRY_EMBEDDED_ROLLUP_WORKER') ?? env.get('NODE_ENV') === 'development',
+    mode: rollupWorkerMode,
+    enabled: rollupWorkerMode === 'embedded',
     intervalMs: Math.max(250, env.get('TELEMETRY_ROLLUP_WORKER_INTERVAL_MS') ?? 5_000),
     batchSize: 100,
   },

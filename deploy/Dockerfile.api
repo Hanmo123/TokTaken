@@ -59,4 +59,7 @@ WORKDIR /app
 COPY --from=build --chown=node:node /out/app/ ./
 USER node
 EXPOSE 3333
-CMD ["sh", "-c", "node ace.js migration:run --force && exec node bin/server.js"]
+# Keep the existing migration-before-server behavior by default. Large schema
+# changes can use a separate one-off migration job and set this to false on API
+# replicas after that job succeeds.
+CMD ["sh", "-c", "if [ \"${RUN_MIGRATIONS_ON_START:-true}\" != \"false\" ]; then node ace.js migration:run --force || exit $?; fi; exec node bin/server.js"]

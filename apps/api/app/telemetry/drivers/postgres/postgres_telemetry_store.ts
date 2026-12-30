@@ -10,6 +10,7 @@ import {
   type BackfillRollupsResult,
   type FlushDirtyRollupsOptions,
   type FlushDirtyRollupsResult,
+  type RollupQueueStatus,
   type RealtimeSeedRecord,
   type RepriceTelemetryOptions,
   type RepriceTelemetryResult,
@@ -36,6 +37,7 @@ import {
 } from '#telemetry/drivers/postgres/postgres_query_builder'
 import { PostgresRollupQueryRouter } from '#telemetry/drivers/postgres/postgres_rollup_query_router'
 import {
+  POSTGRES_ROLLUP_TABLES,
   PostgresRollupRecomputer,
   floorToUtcHourIso,
   markDirtyHourBuckets,
@@ -1142,6 +1144,28 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
     options?: FlushDirtyRollupsOptions
   ): Promise<FlushDirtyRollupsResult> {
     return this.rollupRecomputer.flushDirtyRollups(options)
+  }
+
+  override async getRollupQueueStatus(): Promise<RollupQueueStatus> {
+    const result = await db.connection(this.config.connection).rawQuery(
+      `
+      SELECT
+        COUNT(*)::text AS dirty_bucket_count,
+        MIN(bucket_start) AS oldest_dirty_bucket_at,
+        MIN(first_dirty_at) AS oldest_enqueued_at
+      FROM "${POSTGRES_ROLLUP_TABLES.dirtyBuckets}"
+      `
+    )
+    const row = (result.rows?.[0] ?? {}) as Record<string, unknown>
+    const oldest = row.oldest_dirty_bucket_at
+    const enqueued = row.oldest_enqueued_at
+
+    return {
+      supported: true,
+      dirtyBucketCount: toSafeNumber(row.dirty_bucket_count),
+      oldestDirtyBucketAt: oldest === null || oldest === undefined ? null : toIsoString(oldest),
+      oldestEnqueuedAt: enqueued === null || enqueued === undefined ? null : toIsoString(enqueued),
+    }
   }
 
   override async backfillRollups(options?: BackfillRollupsOptions): Promise<BackfillRollupsResult> {

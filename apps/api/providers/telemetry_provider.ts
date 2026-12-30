@@ -1,4 +1,5 @@
 import type { ApplicationService } from '@adonisjs/core/types'
+import logger from '@adonisjs/core/services/logger'
 import telemetryConfig from '#config/telemetry'
 import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_contract'
 import DorisTelemetryStore from '#telemetry/drivers/doris/doris_telemetry_store'
@@ -38,14 +39,15 @@ export default class TelemetryProvider {
 
   async ready() {
     const workerConfig = telemetryConfig.rollupWorker
-    if (!workerConfig?.enabled || this.app.inTest || this.app.getEnvironment() !== 'web') {
+    if (!workerConfig || this.app.inTest || this.app.getEnvironment() !== 'web') {
       return
     }
 
-    const [store, logger] = await Promise.all([
-      this.app.container.make(TelemetryStoreContract),
-      this.app.container.make('logger'),
-    ])
+    if (workerConfig.mode !== 'embedded') {
+      return
+    }
+
+    const store = await this.app.container.make(TelemetryStoreContract)
 
     store.startEmbeddedRollupWorker({
       intervalMs: workerConfig.intervalMs,
@@ -54,6 +56,15 @@ export default class TelemetryProvider {
         logger.error({ err: error }, 'Embedded telemetry rollup worker tick failed')
       },
     })
+    logger.info(
+      {
+        event: 'telemetry_rollup_worker_started',
+        mode: workerConfig.mode,
+        intervalMs: workerConfig.intervalMs,
+        batchSize: workerConfig.batchSize,
+      },
+      'Embedded telemetry rollup consumer started'
+    )
   }
 
   async shutdown() {

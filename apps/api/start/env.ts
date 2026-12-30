@@ -49,6 +49,11 @@ export default await Env.create(new URL('../', import.meta.url), {
   // Pluggable Time-Series Telemetry Store
   TELEMETRY_STORE_DRIVER: Env.schema.enum.optional(['postgres', 'doris'] as const),
   TELEMETRY_EMBEDDED_ROLLUP_WORKER: Env.schema.boolean.optional(),
+  TELEMETRY_ROLLUP_WORKER_MODE: Env.schema.enum.optional([
+    'disabled',
+    'embedded',
+    'external',
+  ] as const),
   TELEMETRY_ROLLUP_WORKER_INTERVAL_MS: Env.schema.number.optional(),
   TELEMETRY_ROLLUP_READS_ENABLED: Env.schema.boolean.optional(),
 
