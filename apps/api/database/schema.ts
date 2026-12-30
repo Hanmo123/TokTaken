@@ -213,6 +213,36 @@ export class TelemetryDirtyBucketSchema extends BaseModel {
   declare revision: bigint | number
 }
 
+export class TelemetryProjectDeviceSchema extends BaseModel {
+  static $columns = ['deviceId', 'ownerUserId', 'projectId'] as const
+  $columns = TelemetryProjectDeviceSchema.$columns
+  @column()
+  declare deviceId: string
+  @column({ isPrimary: true })
+  declare ownerUserId: number
+  @column()
+  declare projectId: string
+}
+
+export class TelemetryProjectDirectorySchema extends BaseModel {
+  static $columns = ['alias', 'aliasVersion', 'labelRevision', 'maskedLabel', 'ownerUserId', 'projectId', 'updatedAt'] as const
+  $columns = TelemetryProjectDirectorySchema.$columns
+  @column()
+  declare alias: string | null
+  @column()
+  declare aliasVersion: bigint | number
+  @column()
+  declare labelRevision: bigint | number
+  @column()
+  declare maskedLabel: string | null
+  @column({ isPrimary: true })
+  declare ownerUserId: number
+  @column()
+  declare projectId: string
+  @column.dateTime({ autoCreate: true, autoUpdate: true })
+  declare updatedAt: DateTime
+}
+
 export class TelemetryRequestRollup1DSchema extends BaseModel {
   static $columns = ['bucketStart', 'cacheReadTokens', 'cacheSavingsNanoUsd', 'cacheWriteTokens', 'costNanoUsd', 'deviceId', 'errorCount', 'harness', 'inputTokens', 'model', 'outputTokens', 'ownerUserId', 'providerNorm', 'reasoningEffortNorm', 'reasoningTokens', 'requestCount', 'requestType', 'speedDurationSumMs', 'speedOutputTokensSum', 'status', 'totalTokens', 'turnCount', 'validDurationCount', 'validDurationSumMs', 'validTtftCount', 'validTtftSumMs'] as const
   $columns = TelemetryRequestRollup1DSchema.$columns
@@ -378,7 +408,7 @@ export class TelemetryTurnModelRollup1HSchema extends BaseModel {
 }
 
 export class TelemetryTurnRollup1DSchema extends BaseModel {
-  static $columns = ['bucketStart', 'cacheReadTokens', 'cacheSavingsNanoUsd', 'cacheWriteTokens', 'capped30MTurnDurationSumMs', 'costNanoUsd', 'deviceId', 'errorRequestCount', 'harness', 'inputTokens', 'outputTokens', 'ownerUserId', 'projectKeyNorm', 'rawTurnDurationSumMs', 'reasoningTokens', 'requestCount', 'status', 'totalTokens', 'turnCount', 'validTurnDurationCount'] as const
+  static $columns = ['bucketStart', 'cacheReadTokens', 'cacheSavingsNanoUsd', 'cacheWriteTokens', 'capped30MTurnDurationSumMs', 'costNanoUsd', 'deviceId', 'errorRequestCount', 'harness', 'hasProject', 'inputTokens', 'outputTokens', 'ownerUserId', 'projectIdNorm', 'rawTurnDurationSumMs', 'reasoningTokens', 'requestCount', 'status', 'totalTokens', 'turnCount', 'validTurnDurationCount'] as const
   $columns = TelemetryTurnRollup1DSchema.$columns
   @column({ isPrimary: true })
   declare bucketStart: DateTime
@@ -399,13 +429,15 @@ export class TelemetryTurnRollup1DSchema extends BaseModel {
   @column()
   declare harness: string
   @column()
+  declare hasProject: boolean
+  @column()
   declare inputTokens: bigint | number
   @column()
   declare outputTokens: bigint | number
   @column()
   declare ownerUserId: number
   @column()
-  declare projectKeyNorm: string
+  declare projectIdNorm: string
   @column()
   declare rawTurnDurationSumMs: bigint | number
   @column()
@@ -423,7 +455,7 @@ export class TelemetryTurnRollup1DSchema extends BaseModel {
 }
 
 export class TelemetryTurnRollup1HSchema extends BaseModel {
-  static $columns = ['bucketStart', 'cacheReadTokens', 'cacheSavingsNanoUsd', 'cacheWriteTokens', 'capped30MTurnDurationSumMs', 'costNanoUsd', 'deviceId', 'errorRequestCount', 'harness', 'inputTokens', 'outputTokens', 'ownerUserId', 'projectKeyNorm', 'rawTurnDurationSumMs', 'reasoningTokens', 'requestCount', 'status', 'totalTokens', 'turnCount', 'validTurnDurationCount'] as const
+  static $columns = ['bucketStart', 'cacheReadTokens', 'cacheSavingsNanoUsd', 'cacheWriteTokens', 'capped30MTurnDurationSumMs', 'costNanoUsd', 'deviceId', 'errorRequestCount', 'harness', 'hasProject', 'inputTokens', 'outputTokens', 'ownerUserId', 'projectIdNorm', 'rawTurnDurationSumMs', 'reasoningTokens', 'requestCount', 'status', 'totalTokens', 'turnCount', 'validTurnDurationCount'] as const
   $columns = TelemetryTurnRollup1HSchema.$columns
   @column({ isPrimary: true })
   declare bucketStart: DateTime
@@ -444,13 +476,15 @@ export class TelemetryTurnRollup1HSchema extends BaseModel {
   @column()
   declare harness: string
   @column()
+  declare hasProject: boolean
+  @column()
   declare inputTokens: bigint | number
   @column()
   declare outputTokens: bigint | number
   @column()
   declare ownerUserId: number
   @column()
-  declare projectKeyNorm: string
+  declare projectIdNorm: string
   @column()
   declare rawTurnDurationSumMs: bigint | number
   @column()

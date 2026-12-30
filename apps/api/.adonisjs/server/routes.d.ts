@@ -55,6 +55,9 @@ export type ScannedRoutes = {
     'analytics.modelsTools.personal': { paramsTuple?: []; params?: {} }
     'analytics.personal': { paramsTuple?: []; params?: {} }
     'analytics.organization': { paramsTuple: [ParamValue]; params: {'id': ParamValue} }
+    'telemetry.labels': { paramsTuple?: []; params?: {} }
+    'projects.index': { paramsTuple?: []; params?: {} }
+    'projects.update': { paramsTuple: [ParamValue]; params: {'projectId': ParamValue} }
     'ingest.realtime.store': { paramsTuple?: []; params?: {} }
     'ingest.turns.store': { paramsTuple?: []; params?: {} }
     'ingest.turns.storeBatch': { paramsTuple?: []; params?: {} }
@@ -91,6 +94,7 @@ export type ScannedRoutes = {
     'analytics.modelsTools.personal': { paramsTuple?: []; params?: {} }
     'analytics.personal': { paramsTuple?: []; params?: {} }
     'analytics.organization': { paramsTuple: [ParamValue]; params: {'id': ParamValue} }
+    'projects.index': { paramsTuple?: []; params?: {} }
   }
   HEAD: {
     'health.show': { paramsTuple?: []; params?: {} }
@@ -124,6 +128,7 @@ export type ScannedRoutes = {
     'analytics.modelsTools.personal': { paramsTuple?: []; params?: {} }
     'analytics.personal': { paramsTuple?: []; params?: {} }
     'analytics.organization': { paramsTuple: [ParamValue]; params: {'id': ParamValue} }
+    'projects.index': { paramsTuple?: []; params?: {} }
   }
   POST: {
     'auth.logout': { paramsTuple?: []; params?: {} }
@@ -141,6 +146,7 @@ export type ScannedRoutes = {
     'organizations.transferOwnership': { paramsTuple: [ParamValue]; params: {'id': ParamValue} }
     'organizations.leave': { paramsTuple: [ParamValue]; params: {'id': ParamValue} }
     'invitations.accept': { paramsTuple: [ParamValue]; params: {'token': ParamValue} }
+    'telemetry.labels': { paramsTuple?: []; params?: {} }
     'ingest.realtime.store': { paramsTuple?: []; params?: {} }
     'ingest.turns.store': { paramsTuple?: []; params?: {} }
     'ingest.turns.storeBatch': { paramsTuple?: []; params?: {} }
@@ -149,6 +155,7 @@ export type ScannedRoutes = {
     'account.profile.visibility': { paramsTuple?: []; params?: {} }
     'devices.update': { paramsTuple: [ParamValue]; params: {'id': ParamValue} }
     'organizations.members.updateRole': { paramsTuple: [ParamValue,ParamValue]; params: {'id': ParamValue,'userId': ParamValue} }
+    'projects.update': { paramsTuple: [ParamValue]; params: {'projectId': ParamValue} }
   }
   DELETE: {
     'devices.destroy': { paramsTuple: [ParamValue]; params: {'id': ParamValue} }

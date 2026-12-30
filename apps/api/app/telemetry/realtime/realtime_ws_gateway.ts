@@ -22,9 +22,15 @@ import { readBrowserUserId } from '#auth/session/browser_session'
 import type { AuthenticatedDeviceContext } from '#dtos/device_dto'
 import { InvalidDeviceKeyException } from '#exceptions/device_exception'
 import DomainException from '#exceptions/domain_exception'
-import { TelemetryPayloadValidationException } from '#exceptions/telemetry_exception'
+import {
+  validationMessage,
+  ClientUpgradeRequiredException,
+  TelemetryPayloadValidationException,
+  TelemetryRateLimitException,
+} from '#exceptions/telemetry_exception'
 import type OrganizationRepository from '#repositories/organization_repository'
 import UserRepository from '#repositories/user_repository'
+import { admission, IDENTITY_HEADER } from '#services/telemetry_admission'
 import type DeviceAuthService from '#services/device_auth_service'
 import type TelemetryAnalyticsService from '#services/telemetry_analytics_service'
 import type TelemetryIngestService from '#services/telemetry_ingest_service'
@@ -70,6 +76,7 @@ export default class RealtimeWsGateway {
   #sessionConfigPromise: Promise<ResolvedSessionConfig | null> | null = null
   readonly #unsubscribeDeviceInvalidation: () => void
   readonly #unsubscribeDirtyUsers: () => void
+  readonly #unsubscribeProjects: () => void
   readonly #unsubscribeMembership: () => void
 
   constructor(
@@ -108,6 +115,9 @@ export default class RealtimeWsGateway {
       }
     )
 
+    this.#unsubscribeProjects = appEmitter.on('project:changed', (owner) =>
+      this.#dashboard.projectChanged(owner)
+    )
     this.#unsubscribeMembership = appEmitter.on(
       'organization:memberRemoved',
       ({ organizationId, userId }) => {
@@ -180,6 +190,7 @@ export default class RealtimeWsGateway {
 
     this.#unsubscribeDeviceInvalidation()
     this.#unsubscribeDirtyUsers()
+    this.#unsubscribeProjects()
     this.#unsubscribeMembership()
 
     for (const detach of [...this.#detachCallbacks]) {
@@ -213,16 +224,18 @@ export default class RealtimeWsGateway {
 
   async #handleIngestUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
     let deviceContext: AuthenticatedDeviceContext
+    let clientVersion: string | null
     try {
       const authHeader = firstHeaderValue(req.headers['authorization'])
       const keyHeader = firstHeaderValue(req.headers['x-toktaken-device-key'])
       const rawKey = this.deviceAuthService.extractKeyFromHeaders(authHeader, keyHeader)
-      const clientVersion = this.deviceAuthService.extractClientVersionFromHeaders(
+      clientVersion = this.deviceAuthService.extractClientVersionFromHeaders(
         firstHeaderValue(req.headers[TOKTAKEN_CLIENT_VERSION_HEADER]),
         firstHeaderValue(req.headers['user-agent'])
       )
       deviceContext = await this.deviceAuthService.authenticate(rawKey, extractClientIp(req), {
         clientVersion,
+        deferHeartbeat: true,
       })
     } catch {
       rejectUpgrade(socket, 401, 'Unauthorized')
@@ -235,11 +248,32 @@ export default class RealtimeWsGateway {
 
     this.#ingestWss.handleUpgrade(req, socket, head, (ws) => {
       this.#ingestWss.emit('connection', ws, req)
-      this.#onIngestConnection(ws, deviceContext)
+      try {
+        admission.preflight(
+          deviceContext.deviceId,
+          firstHeaderValue(req.headers[IDENTITY_HEADER]),
+          clientVersion
+        )
+      } catch {
+        ws.on('error', () => {})
+        ws.close(1008, 'E_CLIENT_UPGRADE_REQUIRED')
+        return
+      }
+      this.#onIngestConnection(ws, deviceContext, () =>
+        this.deviceAuthService.heartbeat(
+          deviceContext.deviceId,
+          extractClientIp(req),
+          clientVersion
+        )
+      )
     })
   }
 
-  #onIngestConnection(ws: WebSocket, deviceContext: AuthenticatedDeviceContext): void {
+  #onIngestConnection(
+    ws: WebSocket,
+    deviceContext: AuthenticatedDeviceContext,
+    heartbeat: () => void
+  ): void {
     let deviceSockets = this.#ingestSocketsByDeviceId.get(deviceContext.deviceId)
     if (!deviceSockets) {
       deviceSockets = new Set<WebSocket>()
@@ -262,7 +296,8 @@ export default class RealtimeWsGateway {
     })
 
     ws.on('message', (rawData, isBinary) => {
-      void this.#handleIngestMessage(ws, deviceContext, rawData, isBinary)
+      if (ws.readyState === WebSocket.OPEN)
+        void this.#handleIngestMessage(ws, deviceContext, rawData, isBinary, heartbeat)
     })
   }
 
@@ -270,21 +305,37 @@ export default class RealtimeWsGateway {
     ws: WebSocket,
     deviceContext: AuthenticatedDeviceContext,
     rawData: RawData,
-    isBinary: boolean
+    isBinary: boolean,
+    heartbeat: () => void
   ): Promise<void> {
     if (isBinary) {
       sendJson(ws, {
         type: 'error',
+        retryable: false,
         code: 'E_INVALID_JSON',
         message: 'Binary WebSocket frames are not supported.',
       } satisfies TelemetryIngestWsServerMessage)
       return
     }
 
-    const parsed = parseJsonObject(rawData)
+    const raw = frameText(rawData)
+    try {
+      admission.checkLargeFrame(deviceContext.deviceId, raw)
+    } catch {
+      sendJson(ws, {
+        type: 'error',
+        code: 'E_CLIENT_UPGRADE_REQUIRED',
+        message: 'A v2-compatible client is required.',
+        retryable: false,
+      })
+      ws.close(1008, 'E_CLIENT_UPGRADE_REQUIRED')
+      return
+    }
+    const parsed = parseJsonObject(raw)
     if (!parsed) {
       sendJson(ws, {
         type: 'error',
+        retryable: false,
         code: 'E_INVALID_JSON',
         message: 'WebSocket message must be a valid JSON object.',
       } satisfies TelemetryIngestWsServerMessage)
@@ -293,6 +344,18 @@ export default class RealtimeWsGateway {
 
     const msgType = parsed.type
     if (msgType === 'ping') {
+      if (
+        Object.keys(parsed).some((key) => key !== 'type' && key !== 'ts') ||
+        (parsed.ts !== undefined && (typeof parsed.ts !== 'number' || !Number.isFinite(parsed.ts)))
+      ) {
+        sendJson(ws, {
+          type: 'error',
+          code: 'E_VALIDATION_ERROR',
+          message: 'Invalid ping frame.',
+          retryable: false,
+        })
+        return
+      }
       const ts = typeof parsed.ts === 'number' && Number.isFinite(parsed.ts) ? parsed.ts : undefined
       sendJson(ws, {
         type: 'pong',
@@ -306,12 +369,20 @@ export default class RealtimeWsGateway {
         typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) ? parsed.seq : undefined
 
       try {
+        admission.verify(deviceContext.deviceId, parsed.payload)
+        admission.consume(deviceContext.deviceId, 'realtime')
+        if (
+          Object.keys(parsed).some((k) => !['type', 'payload', 'seq'].includes(k)) ||
+          (parsed.seq !== undefined && seq === undefined)
+        )
+          throw new TelemetryPayloadValidationException('Invalid realtime frame.')
         const validated = await ingestRealtimeValidator.validate(parsed.payload)
         const acceptedRequests = this.telemetryIngestService.ingestRealtime(
           validated,
           deviceContext
         )
 
+        heartbeat()
         if (seq !== undefined) {
           sendJson(ws, {
             type: 'realtime_ack',
@@ -320,21 +391,46 @@ export default class RealtimeWsGateway {
           } satisfies TelemetryIngestWsServerMessage)
         }
       } catch (error) {
+        if (error instanceof ClientUpgradeRequiredException) {
+          sendJson(ws, {
+            type: 'error',
+            seq,
+            code: 'E_CLIENT_UPGRADE_REQUIRED',
+            message: error.message,
+            retryable: false,
+          })
+          ws.close(1008, 'E_CLIENT_UPGRADE_REQUIRED')
+          return
+        }
         if (
           error instanceof vineErrors.E_VALIDATION_ERROR ||
           error instanceof TelemetryPayloadValidationException
         ) {
           sendJson(ws, {
             type: 'error',
+            retryable: false,
             ...(seq !== undefined ? { seq } : {}),
             code: 'E_VALIDATION_ERROR',
-            message: extractValidationMessage(error),
+            message: validationMessage(error),
+          } satisfies TelemetryIngestWsServerMessage)
+          return
+        }
+
+        if (error instanceof TelemetryRateLimitException) {
+          sendJson(ws, {
+            type: 'error',
+            ...(seq !== undefined ? { seq } : {}),
+            code: error.code ?? 'E_TELEMETRY_RATE_LIMITED',
+            message: error.message,
+            retryable: true,
+            retryAfterMs: error.retryAfterMs,
           } satisfies TelemetryIngestWsServerMessage)
           return
         }
 
         sendJson(ws, {
           type: 'error',
+          retryable: true,
           ...(seq !== undefined ? { seq } : {}),
           code: 'E_INTERNAL_ERROR',
           message: 'Failed to ingest realtime telemetry.',
@@ -344,9 +440,27 @@ export default class RealtimeWsGateway {
     }
 
     if (msgType === 'turns') {
+      try {
+        admission.verify(deviceContext.deviceId, parsed, true)
+      } catch {
+        const error = new ClientUpgradeRequiredException()
+        if (typeof parsed.seq === 'number' && Number.isFinite(parsed.seq)) {
+          sendJson(ws, classifyTurnsIngestError(parsed.seq, error))
+        } else {
+          sendJson(ws, {
+            type: 'error',
+            code: 'E_CLIENT_UPGRADE_REQUIRED',
+            message: error.message,
+            retryable: false,
+          })
+        }
+        ws.close(1008, 'E_CLIENT_UPGRADE_REQUIRED')
+        return
+      }
       if (typeof parsed.seq !== 'number' || !Number.isFinite(parsed.seq)) {
         sendJson(ws, {
           type: 'error',
+          retryable: false,
           code: 'E_VALIDATION_ERROR',
           message: 'Numeric "seq" is required for turns messages.',
         } satisfies TelemetryIngestWsServerMessage)
@@ -355,8 +469,12 @@ export default class RealtimeWsGateway {
 
       const seq = parsed.seq
       try {
+        admission.consume(deviceContext.deviceId, 'history')
+        if (Object.keys(parsed).some((k) => !['type', 'turns', 'seq'].includes(k)))
+          throw new TelemetryPayloadValidationException('Invalid turns frame.')
         const validated = await ingestTurnBatchValidator.validate({ turns: parsed.turns })
         const result = await this.telemetryIngestService.ingestTurnBatch(validated, deviceContext)
+        heartbeat()
         sendJson(ws, {
           type: 'turns_ack',
           seq,
@@ -370,6 +488,7 @@ export default class RealtimeWsGateway {
 
     sendJson(ws, {
       type: 'error',
+      retryable: false,
       code: 'E_UNSUPPORTED_MESSAGE_TYPE',
       message: 'Unsupported WebSocket message type.',
     } satisfies TelemetryIngestWsServerMessage)
@@ -510,7 +629,7 @@ export default class RealtimeWsGateway {
       return
     }
 
-    const parsed = parseJsonObject(rawData)
+    const parsed = parseJsonObject(frameText(rawData))
     if (!parsed) {
       sendJson(session.ws, {
         type: 'error',
@@ -690,16 +809,18 @@ function extractClientIp(req: IncomingMessage): string | null {
   return req.socket?.remoteAddress ?? null
 }
 
-function parseJsonObject(rawData: RawData): Record<string, unknown> | null {
+function frameText(rawData: RawData): string {
+  return typeof rawData === 'string'
+    ? rawData
+    : Buffer.isBuffer(rawData)
+      ? rawData.toString('utf8')
+      : Array.isArray(rawData)
+        ? Buffer.concat(rawData).toString('utf8')
+        : Buffer.from(rawData).toString('utf8')
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
   try {
-    const text =
-      typeof rawData === 'string'
-        ? rawData
-        : Buffer.isBuffer(rawData)
-          ? rawData.toString('utf8')
-          : Array.isArray(rawData)
-            ? Buffer.concat(rawData).toString('utf8')
-            : Buffer.from(rawData).toString('utf8')
     const parsed = JSON.parse(text) as unknown
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       return null
@@ -724,33 +845,27 @@ function sendJson(
   }
 }
 
-function extractValidationMessage(error: unknown): string {
-  if (error instanceof vineErrors.E_VALIDATION_ERROR) {
-    const messages = error.messages as unknown
-    if (Array.isArray(messages) && messages.length > 0) {
-      const first = messages[0] as { message?: string } | undefined
-      if (first && typeof first.message === 'string' && first.message.length > 0) {
-        return first.message
-      }
-    }
-    return error.message
-  }
-  if (error instanceof Error && error.message) {
-    return error.message
-  }
-  return 'Payload validation failed.'
-}
-
 function classifyTurnsIngestError(
   seq: number,
   error: unknown
 ): Extract<TelemetryIngestWsServerMessage, { type: 'turns_error' }> {
+  if (error instanceof TelemetryRateLimitException) {
+    return {
+      type: 'turns_error',
+      seq,
+      code: error.code ?? 'E_TELEMETRY_RATE_LIMITED',
+      message: error.message,
+      retryable: true,
+      retryAfterMs: error.retryAfterMs,
+    }
+  }
+
   if (error instanceof vineErrors.E_VALIDATION_ERROR) {
     return {
       type: 'turns_error',
       seq,
       code: 'E_VALIDATION_ERROR',
-      message: extractValidationMessage(error),
+      message: validationMessage(error),
       retryable: false,
     }
   }

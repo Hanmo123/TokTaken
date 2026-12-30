@@ -1,3 +1,4 @@
+import { aggregateTurn } from '#telemetry/aggregate_turn'
 import db from '@adonisjs/lucid/services/db'
 import {
   ACTIVE_OWNER_COUNT_SQL,
@@ -64,16 +65,19 @@ import {
   type TelemetryTurnIngestRecord,
   type TelemetryTurnIngestResponse,
   type TelemetryTurnRecord,
+  type WireId,
+  wireIdToUuid,
+  uuidToWireId,
 } from '@toktaken/shared'
 
-const REQUEST_INSERT_CHUNK_SIZE = 100
 const BATCH_INSERT_CHUNK_SIZE = 200
 const DEFAULT_RECENT_TURNS_LIMIT = 20
 
 const TURN_DIRECT_DIMENSION_SQL: Readonly<Partial<Record<TelemetryDimension, string>>> = {
   ownerUserId: 't.owner_user_id::text',
   deviceId: 't.device_id::text',
-  projectKey: "COALESCE(NULLIF(BTRIM(t.project_key), ''), 'unassigned')",
+  projectId:
+    "CASE WHEN t.project_id IS NULL THEN 'unassigned' ELSE REPLACE(t.project_id::text, '-', '') END",
   harness: 't.harness',
   harnessId: 't.harness',
 }
@@ -118,207 +122,108 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
   }
 
   async ingestTurn(record: TelemetryTurnIngestRecord): Promise<TelemetryTurnIngestResponse> {
-    const { turn, requests } = record
-
-    return db.connection(this.config.connection).transaction(async (trx) => {
-      const insertedTurns = await trx
-        .knexClient(this.config.turnsTable)
-        .insert(this.mapTurnRow(turn))
-        .onConflict(['device_id', 'session_id', 'turn_id'])
-        .ignore()
-        .returning('turn_id')
-
-      if (insertedTurns.length === 0) {
-        return {
-          turnId: turn.turnId,
-          sessionId: turn.sessionId,
-          deviceId: turn.deviceId,
-          acceptedRequests: 0,
-          duplicate: true,
-          driver: this.driverName,
-        }
-      }
-
-      if (requests.length > 0) {
-        for (let offset = 0; offset < requests.length; offset += REQUEST_INSERT_CHUNK_SIZE) {
-          const chunk = requests
-            .slice(offset, offset + REQUEST_INSERT_CHUNK_SIZE)
-            .map((req) => this.mapRequestRow(req))
-
-          await trx
-            .knexClient(this.config.requestsTable)
-            .insert(chunk)
-            .onConflict(['device_id', 'session_id', 'turn_id', 'request_id'])
-            .ignore()
-        }
-      }
-
-      const dirtyBuckets: DirtyHourBucketRef[] = [
-        {
-          ownerUserId: turn.ownerUserId,
-          hourBucketIso: floorToUtcHourIso(turn.occurredAt),
-        },
-        ...requests.map((req) => ({
-          ownerUserId: req.ownerUserId,
-          hourBucketIso: floorToUtcHourIso(req.occurredAt),
-        })),
-      ]
-      await markDirtyHourBuckets(trx, dirtyBuckets, turn.ingestedAt)
-
-      return {
-        turnId: turn.turnId,
-        sessionId: turn.sessionId,
-        deviceId: turn.deviceId,
-        acceptedRequests: requests.length,
-        duplicate: false,
-        driver: this.driverName,
-      }
-    })
+    const batch = await this.ingestTurnBatch([record])
+    return batch.results[0]!
   }
 
   async ingestTurnBatch(
-    records: readonly TelemetryTurnIngestRecord[]
+    records: readonly TelemetryTurnIngestRecord[],
+    onAccepted?: (accepted: TelemetryTurnIngestRecord[]) => void
   ): Promise<TelemetryTurnBatchIngestResponse> {
-    if (records.length === 0) {
-      return {
-        totalTurns: 0,
-        acceptedTurns: 0,
-        duplicateTurns: 0,
-        acceptedRequests: 0,
-        driver: this.driverName,
-        results: [],
-      }
-    }
-
-    const seenInBatch = new Set<string>()
-    const inBatchDuplicateIndices = new Set<number>()
-    const uniqueEntries: Array<{
-      index: number
-      key: string
-      record: TelemetryTurnIngestRecord
-    }> = []
-
-    for (const [index, record] of records.entries()) {
-      const key = buildTurnIdentityKey(
-        record.turn.deviceId,
-        record.turn.sessionId,
-        record.turn.turnId
-      )
-      if (seenInBatch.has(key)) {
-        inBatchDuplicateIndices.add(index)
-      } else {
-        seenInBatch.add(key)
-        uniqueEntries.push({ index, key, record })
-      }
-    }
-
-    return db.connection(this.config.connection).transaction(async (trx) => {
-      const insertedTurnKeys = new Set<string>()
-
-      for (let offset = 0; offset < uniqueEntries.length; offset += BATCH_INSERT_CHUNK_SIZE) {
-        const chunk = uniqueEntries
-          .slice(offset, offset + BATCH_INSERT_CHUNK_SIZE)
-          .map((entry) => this.mapTurnRow(entry.record.turn))
-
-        const insertedRows = (await trx
+    const accepted = new Map<number, TelemetryTurnIngestRecord>()
+    if (records.length)
+      await db.connection(this.config.connection).transaction(async (trx) => {
+        // Serialize writers for the same device only. A retried turn must never acquire
+        // new requests, and a retried request must never inflate another turn's totals.
+        for (const deviceId of [...new Set(records.map(({ turn }) => turn.deviceId))].sort()) {
+          await trx.rawQuery('SELECT pg_advisory_xact_lock(hashtextextended(?, 1))', [deviceId])
+        }
+        const identities = records.map(({ turn }) => [turn.deviceId, turn.sessionId, turn.turnId])
+        const existing = await trx
           .knexClient(this.config.turnsTable)
-          .insert(chunk)
-          .onConflict(['device_id', 'session_id', 'turn_id'])
-          .ignore()
-          .returning(['device_id', 'session_id', 'turn_id'])) as Array<{
-          device_id: string
-          session_id: string
-          turn_id: string
-        }>
-
-        for (const row of insertedRows) {
-          insertedTurnKeys.add(
-            buildTurnIdentityKey(String(row.device_id), String(row.session_id), String(row.turn_id))
+          .select('device_id', 'session_id', 'turn_id')
+          .whereIn(['device_id', 'session_id', 'turn_id'], identities)
+        const seen = new Set<string>()
+        for (const row of existing) {
+          seen.add(
+            buildTurnIdentityKey(
+              row.device_id,
+              uuidToWireId(row.session_id),
+              uuidToWireId(row.turn_id)
+            )
           )
         }
-      }
-
-      const requestsToInsert: Array<ReturnType<PostgresTelemetryStore['mapRequestRow']>> = []
-      const dirtyBuckets: DirtyHourBucketRef[] = []
-      let latestIngestedAt = new Date().toISOString()
-
-      for (const entry of uniqueEntries) {
-        if (!insertedTurnKeys.has(entry.key)) {
-          continue
+        const pending = new Map<number, TelemetryRequestRecord[]>()
+        const requests = new Map<string, { index: number; request: TelemetryRequestRecord }>()
+        for (const [index, { turn, requests: items }] of records.entries()) {
+          const key = buildTurnIdentityKey(turn.deviceId, turn.sessionId, turn.turnId)
+          if (seen.has(key)) continue
+          seen.add(key)
+          pending.set(index, [])
+          for (const request of items) {
+            const id = request.deviceId + ':' + request.requestId
+            if (!requests.has(id)) requests.set(id, { index, request })
+          }
         }
-        latestIngestedAt = entry.record.turn.ingestedAt
-        dirtyBuckets.push({
-          ownerUserId: entry.record.turn.ownerUserId,
-          hourBucketIso: floorToUtcHourIso(entry.record.turn.occurredAt),
-        })
-        for (const req of entry.record.requests) {
-          requestsToInsert.push(this.mapRequestRow(req))
-          dirtyBuckets.push({
-            ownerUserId: req.ownerUserId,
-            hourBucketIso: floorToUtcHourIso(req.occurredAt),
-          })
+        const candidates = [...requests.values()]
+        for (let offset = 0; offset < candidates.length; offset += BATCH_INSERT_CHUNK_SIZE) {
+          const chunk = candidates.slice(offset, offset + BATCH_INSERT_CHUNK_SIZE)
+          const inserted = await trx
+            .knexClient(this.config.requestsTable)
+            .insert(chunk.map(({ request }) => this.mapRequestRow(request)))
+            .onConflict(['device_id', 'request_id'])
+            .ignore()
+            .returning(['device_id', 'request_id'])
+          for (const row of inserted) {
+            const { index, request } = requests.get(
+              row.device_id + ':' + uuidToWireId(row.request_id)
+            )!
+            pending.get(index)!.push(request)
+          }
         }
-      }
-
-      for (let offset = 0; offset < requestsToInsert.length; offset += BATCH_INSERT_CHUNK_SIZE) {
-        const chunk = requestsToInsert.slice(offset, offset + BATCH_INSERT_CHUNK_SIZE)
-        await trx
-          .knexClient(this.config.requestsTable)
-          .insert(chunk)
-          .onConflict(['device_id', 'session_id', 'turn_id', 'request_id'])
-          .ignore()
-      }
-
-      if (dirtyBuckets.length > 0) {
-        await markDirtyHourBuckets(trx, dirtyBuckets, latestIngestedAt)
-      }
-
-      const results: TelemetryTurnIngestResponse[] = []
-      let acceptedTurns = 0
-      let duplicateTurns = 0
-      let acceptedRequests = 0
-
-      for (const [index, record] of records.entries()) {
-        const key = buildTurnIdentityKey(
-          record.turn.deviceId,
-          record.turn.sessionId,
-          record.turn.turnId
-        )
-        const isInserted = !inBatchDuplicateIndices.has(index) && insertedTurnKeys.has(key)
-
-        if (isInserted) {
-          acceptedTurns += 1
-          acceptedRequests += record.requests.length
-          results.push({
-            turnId: record.turn.turnId,
-            sessionId: record.turn.sessionId,
-            deviceId: record.turn.deviceId,
-            acceptedRequests: record.requests.length,
-            duplicate: false,
-            driver: this.driverName,
-          })
-        } else {
-          duplicateTurns += 1
-          results.push({
-            turnId: record.turn.turnId,
-            sessionId: record.turn.sessionId,
-            deviceId: record.turn.deviceId,
-            acceptedRequests: 0,
-            duplicate: true,
-            driver: this.driverName,
-          })
+        const dirty: DirtyHourBucketRef[] = []
+        for (const [index, items] of pending) {
+          if (!items.length) continue
+          const record = records[index]!
+          const turn =
+            items.length === record.requests.length
+              ? record.turn
+              : aggregateTurn(record.turn, items)
+          accepted.set(index, { turn, requests: items })
+          for (const event of [turn, ...items]) {
+            dirty.push({
+              ownerUserId: event.ownerUserId,
+              hourBucketIso: floorToUtcHourIso(event.occurredAt),
+            })
+          }
         }
-      }
-
-      return {
-        totalTurns: records.length,
-        acceptedTurns,
-        duplicateTurns,
-        acceptedRequests,
-        driver: this.driverName,
-        results,
-      }
-    })
+        if (accepted.size) {
+          const rows = [...accepted.values()].map(({ turn }) => this.mapTurnRow(turn))
+          for (let offset = 0; offset < rows.length; offset += BATCH_INSERT_CHUNK_SIZE) {
+            await trx
+              .knexClient(this.config.turnsTable)
+              .insert(rows.slice(offset, offset + BATCH_INSERT_CHUNK_SIZE))
+          }
+          await markDirtyHourBuckets(trx, dirty, records[0]!.turn.ingestedAt)
+        }
+      })
+    onAccepted?.([...accepted.values()])
+    const results = records.map(({ turn }, index) => ({
+      turnId: turn.turnId,
+      sessionId: turn.sessionId,
+      deviceId: turn.deviceId,
+      acceptedRequests: accepted.get(index)?.requests.length ?? 0,
+      duplicate: !accepted.has(index),
+      driver: this.driverName,
+    }))
+    return {
+      totalTurns: records.length,
+      acceptedTurns: accepted.size,
+      duplicateTurns: records.length - accepted.size,
+      acceptedRequests: results.reduce((sum, row) => sum + row.acceptedRequests, 0),
+      driver: this.driverName,
+      results,
+    }
   }
 
   async querySummary(query: TelemetrySummaryQuery): Promise<TelemetrySummaryMetrics> {
@@ -363,7 +268,6 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
             ELSE NULL
           END AS output_tokens_per_sec,
           COUNT(DISTINCT device_id)::bigint AS active_device_count,
-          COUNT(DISTINCT NULLIF(BTRIM(project_key), ''))::bigint AS active_project_count,
           COUNT(DISTINCT owner_user_id)::bigint AS active_user_count
         FROM ${this.safeRequestsTable}
         WHERE ${requestWhere.sql}
@@ -391,6 +295,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
           COUNT(*)::bigint AS turn_count,
           AVG(${turnDurationExpr}) FILTER (WHERE t.duration_ms > 0)::double precision AS avg_turn_duration_ms,
           COALESCE(SUM(${turnDurationExpr}) FILTER (WHERE t.duration_ms > 0), 0)::bigint AS total_turn_duration_ms,
+          COUNT(DISTINCT t.project_id)::bigint AS active_project_count,
           COUNT(DISTINCT t.owner_user_id) FILTER (WHERE t.duration_ms > 0)::bigint AS active_turn_duration_user_count
         FROM ${this.safeTurnsTable} t
         WHERE ${turnWhere.sql}
@@ -434,7 +339,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       totalTurnDurationMs: toSafeDurationMs(turnDurationRow.total_turn_duration_ms),
       activeTurnDurationUserCount: toSafeNumber(turnDurationRow.active_turn_duration_user_count),
       activeDeviceCount: toSafeNumber(row.active_device_count),
-      activeProjectCount: toSafeNumber(row.active_project_count),
+      activeProjectCount: toSafeNumber(turnDurationRow.active_project_count),
       activeUserCount: toSafeNumber(row.active_user_count),
     }
   }
@@ -919,7 +824,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         t.device_id::text AS device_id,
         t.harness,
         t.harness_version,
-        t.project_key,
+        t.project_id,
         t.status,
         t.started_at,
         t.ended_at,
@@ -936,7 +841,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         t.total_tokens
       FROM ${this.safeTurnsTable} t
       WHERE ${turnWhere.sql}
-      ORDER BY t.ended_at DESC, t.turn_id DESC
+      ORDER BY t.occurred_at DESC, t.turn_id DESC
       LIMIT ?
       `,
       [...turnWhere.bindings, limit]
@@ -961,7 +866,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         r.turn_id,
         r.model
       FROM ${this.safeRequestsTable} r
-      WHERE (r.device_id::text, r.session_id, r.turn_id) IN (${tuplePlaceholders})
+      WHERE (r.device_id, r.session_id, r.turn_id) IN (${tuplePlaceholders})
       ORDER BY r.model ASC
       `,
       tupleBindings
@@ -986,12 +891,12 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       const compositeKey = `${deviceId}:${sessionId}:${turnId}`
 
       return {
-        turnId,
-        sessionId,
+        turnId: uuidToWireId(turnId),
+        sessionId: uuidToWireId(sessionId),
         deviceId,
         harness: String(row.harness ?? ''),
         harnessVersion: row.harness_version ? String(row.harness_version) : null,
-        projectKey: row.project_key ? String(row.project_key) : null,
+        projectId: row.project_id ? uuidToWireId(String(row.project_id)) : null,
         status: String(row.status ?? 'completed'),
         startedAt: toNullableIsoString(row.started_at),
         endedAt: toIsoString(row.ended_at),
@@ -1095,7 +1000,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
         owner_user_id,
         request_id,
         occurred_at,
-        project_key,
+        project_id,
         harness,
         model,
         total_tokens,
@@ -1111,9 +1016,9 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
     return rows.map((row) => ({
       deviceId: String(row.device_id ?? ''),
       ownerUserId: toSafeNumber(row.owner_user_id),
-      requestId: String(row.request_id ?? ''),
+      requestId: uuidToWireId(String(row.request_id)),
       occurredAt: toIsoString(row.occurred_at),
-      projectKey: row.project_key ? String(row.project_key) : null,
+      projectId: row.project_id ? uuidToWireId(String(row.project_id)) : null,
       harness: row.harness ? String(row.harness) : null,
       model: String(row.model ?? ''),
       totalTokens: toSafeNumber(row.total_tokens),
@@ -1125,6 +1030,7 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
     deviceId: string
   ): Promise<{ deletedTurns: number; deletedRequests: number }> {
     return db.connection(this.config.connection).transaction(async (trx) => {
+      await trx.rawQuery('SELECT pg_advisory_xact_lock(hashtextextended(?, 1))', [deviceId])
       const purged = await this.rollupRecomputer.purgeDeviceAndMarkDirty(trx, deviceId)
       return {
         deletedTurns: purged.deletedTurns,
@@ -1217,15 +1123,12 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       ingested_at: turn.ingestedAt,
       device_id: turn.deviceId,
       owner_user_id: turn.ownerUserId,
-      organization_id: turn.organizationId,
-      scope_type: turn.scopeType,
-      scope_id: turn.scopeId,
-      session_id: turn.sessionId,
-      turn_id: turn.turnId,
-      parent_turn_id: turn.parentTurnId,
+      session_id: wireIdToUuid(turn.sessionId as WireId),
+      turn_id: wireIdToUuid(turn.turnId as WireId),
+      parent_turn_id: turn.parentTurnId ? wireIdToUuid(turn.parentTurnId as WireId) : null,
       harness: turn.harness,
       harness_version: turn.harnessVersion,
-      project_key: turn.projectKey,
+      project_id: turn.projectId ? wireIdToUuid(turn.projectId) : null,
       status: turn.status,
       started_at: turn.startedAt,
       ended_at: turn.endedAt,
@@ -1252,16 +1155,13 @@ export default class PostgresTelemetryStore extends TelemetryStoreContract {
       ingested_at: request.ingestedAt,
       device_id: request.deviceId,
       owner_user_id: request.ownerUserId,
-      organization_id: request.organizationId,
-      scope_type: request.scopeType,
-      scope_id: request.scopeId,
-      session_id: request.sessionId,
-      turn_id: request.turnId,
-      request_id: request.requestId,
+      session_id: wireIdToUuid(request.sessionId as WireId),
+      turn_id: wireIdToUuid(request.turnId as WireId),
+      request_id: wireIdToUuid(request.requestId as WireId),
       sequence: request.sequence,
       harness: request.harness,
       harness_version: request.harnessVersion,
-      project_key: request.projectKey,
+      project_id: request.projectId ? wireIdToUuid(request.projectId) : null,
       provider: request.provider,
       model: request.model,
       request_type: request.type,
