@@ -331,10 +331,22 @@ export async function renderStatusReport(options: {
     }
   }
 
-  for (const [name, info] of privacy) {
-    writeOut(ui.railLine(`${name} · project-name-mode=${info.projectNameMode} · 待清空项目提示 ${info.pendingClears}`) + '\n')
-    if (info.upgradeRequired) writeOut(ui.statusLine('warn', '已暂停上报，请升级 TokTaken 客户端。') + '\n')
-    if (info.projectNameMode === 'invalid') writeOut(ui.statusLine('warn', '已暂停上报，project-name-mode 必须为 partial 或 full。') + '\n')
+  if (privacy.size > 0) {
+    writeOut(
+      `${ui.note(
+        [...privacy].map(
+          ([name, info]) =>
+            `${name} · project-name-mode=${info.projectNameMode} · 待清空项目提示 ${info.pendingClears}`
+        ),
+        { title: '隐私模式', padBottom: false }
+      )}\n`
+    )
+    for (const [, info] of privacy) {
+      if (info.upgradeRequired)
+        writeOut(ui.statusLine('warn', '已暂停上报，请升级 TokTaken 客户端。') + '\n')
+      if (info.projectNameMode === 'invalid')
+        writeOut(ui.statusLine('warn', '已暂停上报，project-name-mode 必须为 partial 或 full。') + '\n')
+    }
   }
   writeOut(`${ui.railLine()}\n${ui.section('Harnesses')}\n`)
   for (const item of harnesses) {
@@ -479,7 +491,9 @@ export async function renderDoctorReport(options: {
   writeOut(`${ui.railLine()}\n${ui.section('Dead-letter diagnostics')}\n`)
   renderDeadLetters(deadLetters, writeOut, ui)
   if (deadLetters.repairable) {
-    writeOut(`${ui.railLine('Run `toktaken doctor --repair` to re-queue repairable records.')}\n`)
+    writeOut(
+      `${ui.note(['Run `toktaken doctor --repair` to re-queue repairable records.'], { padBottom: false })}\n`
+    )
   }
 
   const outdatedStatuses = getOutdatedHarnessStatuses(statuses)
@@ -571,7 +585,9 @@ export async function executeDeadLetterRepair(options: {
   const summary = `${report.repaired} repaired · ${report.skipped} skipped · ${report.unrepairable} unrepairable · ${report.failed} failed`
   writeOut(`${ui.railLine()}\n${ui.railLine(summary)}\n`)
   if (report.repaired) {
-    writeOut(`${ui.railLine('Run `toktaken flush` to deliver the recovered backlog.')}\n`)
+    writeOut(`${ui.note(['Run `toktaken flush` to deliver the recovered backlog.'])}\n`)
+  } else {
+    writeOut(`${ui.railLine()}\n`)
   }
   writeOut(`${ui.footer()}\n`)
   return report.failed ? 1 : 0

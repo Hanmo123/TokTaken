@@ -1165,7 +1165,7 @@ describe('toktaken CLI', () => {
       assert.match(syncAllOut, /Flush result: sent=2/)
       assert.deepEqual(receivedHarnesses.sort(), ['antigravity-cli', 'claude-code'])
 
-      // Re-run with liveProgress: true and includeReported: true to verify live TTY progress bars
+      // Re-run with liveProgress: true and includeReported: true to verify live TUI dashboard
       let liveOut = ''
       const liveResult = await runHistoricalSync({
         adapters: registry.list(),
@@ -1179,10 +1179,14 @@ describe('toktaken CLI', () => {
         },
       })
       assert.equal(liveResult.exitCode, 0)
-      assert.match(liveOut, /\r\x1b\[2K/)
-      assert.match(liveOut, /扫描 antigravity-cli/)
-      assert.match(liveOut, /扫描 claude-code/)
-      assert.match(liveOut, /上传进度/)
+      assert.match(liveOut, /\x1b\[\?2026h/)
+      assert.match(liveOut, /\x1b\[\d+A\r/)
+      assert.match(liveOut, /\x1b\[\?25l/)
+      assert.match(liveOut, /\x1b\[\?25h/)
+      assert.match(liveOut, /数据源扫描/)
+      assert.match(liveOut, /antigravity-cli/)
+      assert.match(liveOut, /claude-code/)
+      assert.match(liveOut, /数据上报/)
       assert.match(liveOut, /100% · 2\/2 · 剩余 0/)
       await assert.rejects(access(paths.relaySocketPath))
     } finally {

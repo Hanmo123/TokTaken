@@ -210,9 +210,12 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<numbe
     }
 
     const primary = config.upstreams.find((u) => u.primary) ?? config.upstreams[0]!
-    writeOut(ui.railLine(`上游 ${primary.name} · 部分脱敏会将少量首尾字符发送到服务端。`) + '\n')
-    writeOut(ui.railLine('完全脱敏只发送项目标识，不发送名称字符。') + '\n')
-    writeOut(ui.railLine('两种模式都可以在个人控制台添加仅自己可见的备注。') + '\n')
+    writeOut(
+      `${ui.note(
+        ['部分脱敏仅发首尾字符，完全脱敏不发名称；均可在控制台备注'],
+        { title: `隐私说明 · ${primary.name}` }
+      )}\n`
+    )
     const mode = await prompts.select<'partial' | 'full'>({
       message: '你希望如何显示项目名？',
       defaultValue: primary.projectNameMode === 'full' ? 'full' : 'partial',
@@ -383,19 +386,20 @@ export async function runHarnessConfigurationStep(
     )
   }
 
-  writeOut(`${ui.railLine()}\n`)
   const { CodexHarnessAdapter } = await import('@toktaken/harness-codex')
   const { readCodexHooks, reviewCodexHooks } = await import('./codex-approval.js')
   const codex = registry.get('codex')
   const codexInstalled = statusMap.get('codex')?.installed
   const keepCodex = codexInstalled && codex instanceof CodexHarnessAdapter &&
     (await readCodexHooks(codex))?.every(hook => hook.status === 'trusted')
-  writeOut(`${ui.railLine('勾选并确认后，TokTaken 将读取本机会话，向已启用的服务器上报模型、Token、耗时、项目和会话标识等用量数据，不发送对话正文。')}\n`)
-  writeOut(`${ui.railLine('Codex 和 Claude Code 在工具调用后（PostToolUse）、回合结束（Stop）、子代理结束（SubagentStop）和会话结束（SessionEnd）上报。')}\n`)
-  writeOut(`${ui.railLine('Antigravity 在调用后和回合结束时、Pi 在消息和任务结束或关闭时、OpenCode 在步骤结束、会话空闲或执行结束时上报。')}\n`)
-  if (codex) {
-    writeOut(`${ui.railLine('勾选 Codex 即同意安装 App 与 CLI 共用的 TokTaken 插件，并授权本机执行上述四条上报命令，不再另行询问。')}\n`)
-  }
+  const disclosureItems = [
+    '仅上报模型/Token/耗时/标识等用量数据，不发送对话正文',
+    '触发时机：PostToolUse / Stop / SubagentStop / SessionEnd 等会话事件',
+    ...(codex
+      ? ['勾选 Codex 即同意安装共用插件并授权执行上述命令']
+      : []),
+  ]
+  writeOut(`${ui.note(disclosureItems, { title: '上报说明' })}\n`)
   const selectedIds = await prompts.multiSelect({
     message: '请选择要配置上报插件的 Harness',
     hint: '↑/↓ 移动 · Space 勾选 · A 全选 · Enter 确认 · Esc 取消',
